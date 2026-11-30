@@ -48,6 +48,9 @@ func RegisterAdminRoutes(
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
 
+		// ToolGateway 容器渠道批量同步
+		registerToolGatewayRoutes(admin, h)
+
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
 
@@ -441,6 +444,13 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/exchange-setup-token-code", h.Admin.OAuth.ExchangeSetupTokenCode)
 		accounts.POST("/cookie-auth", h.Admin.OAuth.CookieAuth)
 		accounts.POST("/setup-token-cookie-auth", h.Admin.OAuth.SetupTokenCookieAuth)
+	}
+}
+
+func registerToolGatewayRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	toolGateway := admin.Group("/tool-gateway")
+	{
+		toolGateway.POST("/cells/sync", h.Admin.Account.SyncToolGatewayCells)
 	}
 }
 

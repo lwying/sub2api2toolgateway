@@ -1870,7 +1870,27 @@ export default {
       linkCopied: 'Link Copied',
       needsReauth: 'Re-auth Required',
       rateLimited: 'Rate Limited',
-      usageError: 'Fetch Error'
+      usageError: 'Fetch Error',
+      toolGatewayImport: {
+        menuLabel: 'Batch Import ToolGateway Cells',
+        title: 'Batch Import ToolGateway Cells',
+        description: 'Paste or upload the standard JSON bundle exported from Node Admin to idempotently create or update ToolGateway channels by (node_id, cell_id).',
+        admissionNotice: 'Safety note: Newly created or key-rotated cells still require clean-volume admission per deploy/toolgateway.md before serving live sessions.',
+        uploadFile: 'Choose JSON File',
+        targetGroupLabel: 'Target Anthropic Group',
+        targetGroupHint: 'Overrides target_group_id in the JSON bundle when selected.',
+        usePayloadGroup: 'Use target_group_id from JSON',
+        jsonLabel: 'Node Admin Export JSON',
+        jsonPlaceholder: 'Paste JSON containing schema_version: 1, node_id, ingress_base_url, cells[]...',
+        invalidJson: 'Invalid JSON or missing required fields (node_id, ingress_base_url, cells)',
+        missingGroup: 'Select a target Anthropic group or provide a valid target_group_id in JSON',
+        previewSummary: 'Parsed node {node} ({url}) with {count} cell item(s)',
+        submit: 'Import Now',
+        submitting: 'Syncing...',
+        resultTitle: 'ToolGateway Batch Sync Result',
+        resultSummary: 'Created {created}, updated {updated}, skipped {skipped} unregistered keyless item(s)',
+        successToast: 'ToolGateway cells synced (created {created}, updated {updated})'
+      }
     },
 
     // Scheduled Tests

@@ -1,0 +1,93 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+type stubToolGatewaySyncAdminService struct {
+	service.AdminService
+	calls int
+	last  *service.ToolGatewaySyncInput
+}
+
+func (s *stubToolGatewaySyncAdminService) SyncToolGatewayCells(_ context.Context, input *service.ToolGatewaySyncInput) (*service.ToolGatewaySyncResult, error) {
+	s.calls++
+	s.last = input
+	items := make([]service.ToolGatewaySyncItemResult, 0, len(input.Cells))
+	for i, c := range input.Cells {
+		sched := true
+		if c.Schedulable != nil {
+			sched = *c.Schedulable
+		}
+		items = append(items, service.ToolGatewaySyncItemResult{
+			CellID:      c.CellID,
+			AccountID:   int64(200 + i),
+			Name:        c.Name,
+			Schedulable: sched,
+			Action:      "created",
+		})
+	}
+	return &service.ToolGatewaySyncResult{
+		NodeID:  input.NodeID,
+		Created: len(items),
+		Items:   items,
+	}, nil
+}
+
+func TestToolGatewaySyncHandlerContract(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubToolGatewaySyncAdminService{}
+	h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	// 1. Restricted scoped principal without FullAccess is denied 403.
+	wDenied := httptest.NewRecorder()
+	cDenied, _ := gin.CreateTestContext(wDenied)
+	reqDenied := httptest.NewRequest(http.MethodPost, "/api/v1/admin/tool-gateway/cells/sync", strings.NewReader(`{"schema_version":1}`))
+	reqDenied = reqDenied.WithContext(adminaccess.WithPrincipal(reqDenied.Context(), &adminaccess.Principal{
+		KeyID:  "1",
+		Policy: adminaccess.Policy{FullAccess: false},
+	}))
+	cDenied.Request = reqDenied
+	h.SyncToolGatewayCells(cDenied)
+	require.Equal(t, http.StatusForbidden, wDenied.Code)
+	require.Equal(t, 0, svc.calls)
+
+	// 2. Valid 3-cell sync bundle succeeds and omits plaintext api_key in response.
+	body := `{
+		"schema_version": 1,
+		"node_id": "us-node-01",
+		"ingress_base_url": "https://198.51.100.10:8443",
+		"target_group_id": 3,
+		"cells": [
+			{"cell_id":"cell-01","name":"us-node-01/cell-01","api_key":"agw_secret_1","concurrency":1,"schedulable":true},
+			{"cell_id":"cell-02","name":"us-node-01/cell-02","api_key":"agw_secret_2","concurrency":1,"schedulable":false},
+			{"cell_id":"cell-03","name":"us-node-01/cell-03","api_key":"agw_secret_3","concurrency":1,"schedulable":true}
+		]
+	}`
+	wOK := httptest.NewRecorder()
+	cOK, _ := gin.CreateTestContext(wOK)
+	cOK.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/tool-gateway/cells/sync", strings.NewReader(body))
+	cOK.Request.Header.Set("Content-Type", "application/json")
+	h.SyncToolGatewayCells(cOK)
+	require.Equal(t, http.StatusOK, wOK.Code, wOK.Body.String())
+	require.NotContains(t, wOK.Body.String(), "agw_secret_")
+
+	var envelope struct {
+		Code int                           `json:"code"`
+		Data service.ToolGatewaySyncResult `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wOK.Body.Bytes(), &envelope))
+	require.Equal(t, 0, envelope.Code)
+	require.Equal(t, 3, envelope.Data.Created)
+	require.False(t, envelope.Data.Items[1].Schedulable)
+}

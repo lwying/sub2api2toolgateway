@@ -1841,6 +1841,26 @@ export default {
         totalUpstreamErrors: '30天上游错误',
         usageTrend: '30天费用与请求趋势',
         noData: '该账号暂无使用数据'
+      },
+      toolGatewayImport: {
+        menuLabel: '批量导入 ToolGateway 容器',
+        title: '批量导入 ToolGateway 容器渠道',
+        description: '粘贴或上传计算节点 Node Admin 导出的标准 JSON 渠道包，按 (node_id, cell_id) 幂等创建或更新 ToolGateway 渠道。',
+        admissionNotice: '安全提示：新建或轮换密钥后的容器仍需按 deploy/toolgateway.md 完成干净数据卷准入核验后方可接纳真实会话。',
+        uploadFile: '选择 JSON 文件',
+        targetGroupLabel: '绑定目标 Anthropic 分组',
+        targetGroupHint: '如选择分组，将覆盖 JSON 包内的 target_group_id。',
+        usePayloadGroup: '使用 JSON 包内分组 ID',
+        jsonLabel: 'Node Admin 导出 JSON',
+        jsonPlaceholder: '粘贴包含 schema_version: 1, node_id, ingress_base_url, cells[] 的 JSON...',
+        invalidJson: 'JSON 格式无效或缺少必填字段（node_id、ingress_base_url、cells）',
+        missingGroup: '请选择目标 Anthropic 分组或在 JSON 中提供有效的 target_group_id',
+        previewSummary: '已解析节点 {node}（{url}），共 {count} 个容器条目',
+        submit: '立即幂等导入',
+        submitting: '正在同步...',
+        resultTitle: 'ToolGateway 批量同步结果',
+        resultSummary: '新增 {created} 个，更新 {updated} 个，跳过未注册无密钥条目 {skipped} 个',
+        successToast: 'ToolGateway 容器渠道同步完成（新增 {created}，更新 {updated}）'
       }
     },
 

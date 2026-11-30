@@ -721,6 +721,46 @@ export async function syncFromCrs(params: {
   return data
 }
 
+export interface ToolGatewaySyncCellInput {
+  cell_id: string
+  name?: string
+  api_key?: string
+  concurrency?: number
+  schedulable?: boolean
+  reason?: string
+}
+
+export interface ToolGatewaySyncInput {
+  schema_version: number
+  node_id: string
+  ingress_base_url: string
+  target_group_id: number
+  cells: ToolGatewaySyncCellInput[]
+}
+
+export interface ToolGatewaySyncItemResult {
+  cell_id: string
+  account_id?: number
+  name?: string
+  schedulable: boolean
+  action: 'created' | 'updated' | 'skipped_unregistered' | string
+  credential_updated?: boolean
+  message?: string
+}
+
+export interface ToolGatewaySyncResult {
+  node_id: string
+  created: number
+  updated: number
+  skipped: number
+  items: ToolGatewaySyncItemResult[]
+}
+
+export async function syncToolGatewayCells(payload: ToolGatewaySyncInput): Promise<ToolGatewaySyncResult> {
+  const { data } = await apiClient.post<ToolGatewaySyncResult>('/admin/tool-gateway/cells/sync', payload)
+  return data
+}
+
 export async function exportData(options?: {
   ids?: number[]
   filters?: {
@@ -1190,6 +1230,7 @@ export const accountsAPI = {
   bulkUpdate,
   previewFromCrs,
   syncFromCrs,
+  syncToolGatewayCells,
   exportData,
   importData,
   importCodexSession,

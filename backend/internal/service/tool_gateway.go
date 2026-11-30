@@ -19,16 +19,26 @@ func (a *Account) IsToolGateway() bool {
 	return a != nil && a.Platform == PlatformAnthropic && a.Type == AccountTypeAPIKey && a.Extra["tool_gateway_mode"] == true
 }
 
+func parseNodeIngressOrigin(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return nil, errors.New("ToolGateway requires a Node Ingress HTTPS origin")
+	}
+	if ip, ipErr := netip.ParseAddr(u.Hostname()); ipErr == nil {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() || ip.Zone() != "" {
+			return nil, errors.New("invalid Node Ingress address")
+		}
+	}
+	return u, nil
+}
+
 func (a *Account) cellOrigin() (*url.URL, error) {
 	id, _ := a.Extra["cell_id"].(string)
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(a.GetCredential("api_key")) == "" {
 		return nil, errors.New("ToolGateway requires a Cell ID and Cell API key")
 	}
-	u, err := url.Parse(strings.TrimSpace(a.GetCredential("base_url")))
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
-		return nil, errors.New("ToolGateway requires a Node Ingress HTTPS origin")
-	}
-	return u, nil
+	return parseNodeIngressOrigin(a.GetCredential("base_url"))
 }
 
 func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Account, body []byte, path string, r *CellRoute) (*http.Response, error) {
@@ -43,9 +53,6 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 	// private URLs. Only a named static IP may opt into private routing.
 	ip, ipErr := netip.ParseAddr(u.Hostname())
 	ip = ip.Unmap()
-	if ipErr == nil && (ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() || ip.Zone() != "") {
-		return nil, errors.New("invalid Node Ingress address")
-	}
 	privateNode := false
 	if ipErr == nil && (ip.IsPrivate() || ip.IsLoopback()) && s.cfg.Security.URLAllowlist.Enabled && s.cfg.Security.URLAllowlist.AllowPrivateHosts {
 		for _, host := range s.cfg.Security.URLAllowlist.UpstreamHosts {
