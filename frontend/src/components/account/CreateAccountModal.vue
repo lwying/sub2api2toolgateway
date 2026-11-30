@@ -1519,6 +1519,7 @@
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
             v-model="apiKeyBaseUrl"
+            data-testid="account-base-url"
             type="text"
             class="input"
             :placeholder="apiKeyBaseUrlPlaceholder"
@@ -3398,6 +3399,7 @@
         </div>
       </div>
 
+      <ToolGatewayFields v-if="form.platform === 'anthropic' && accountCategory === 'apikey'" v-model:enabled="toolGatewayEnabled" v-model:cell="cellId" />
       <!-- Anthropic API Key 自动透传开关 -->
       <div
         v-if="form.platform === 'anthropic' && accountCategory === 'apikey'"
@@ -4137,6 +4139,7 @@
 </template>
 
 <script setup lang="ts">
+import ToolGatewayFields from './ToolGatewayFields.vue'
 import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -4779,6 +4782,8 @@ const codexFingerprintModeOptions = computed(() => [
   { value: 'full' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintFull') },
 ])
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
+const toolGatewayEnabled = ref(false)
+const cellId = ref('')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
@@ -5740,6 +5745,8 @@ const resetForm = () => {
   codexCLIOnlyEnabled.value = false
   codexCLIOnlyAppServerEnabled.value = false
   codexFingerprintMode.value = 'off'
+  toolGatewayEnabled.value = false
+  cellId.value = ''
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
@@ -5895,6 +5902,10 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
   }
 
   const extra: Record<string, unknown> = { ...(base || {}) }
+  if (toolGatewayEnabled.value) {
+    extra.tool_gateway_mode = true
+    extra.cell_id = cellId.value
+  }
   if (anthropicPassthroughEnabled.value) {
     extra.anthropic_passthrough = true
   } else {
@@ -6173,6 +6184,11 @@ const handleSubmit = async () => {
     return
   }
 
+  const isCell = form.platform === 'anthropic' && toolGatewayEnabled.value
+  if (isCell && (!apiKeyBaseUrl.value.trim() || apiKeyBaseUrl.value.trim().replace(/\/+$/, '') === 'https://api.anthropic.com')) {
+    appStore.showError('ToolGateway: Node Ingress HTTPS URL required')
+    return
+  }
   // Determine default base URL based on platform
   const defaultBaseUrl =
     form.platform === 'openai'

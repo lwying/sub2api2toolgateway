@@ -22,6 +22,17 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return fmt.Errorf("parse request: empty request")
 	}
+	if account.IsToolGateway() {
+		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens")
+		if err == nil {
+			defer resp.Body.Close()
+			err = s.writeCellJSON(ctx, c, account, resp)
+		}
+		if err != nil && !c.Writer.Written() {
+			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Node Ingress request failed")
+		}
+		return err
+	}
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
 	// 凭据只能走其他协议的 OAuth 账号同理，且必须在取 token、建请求之前拦下。

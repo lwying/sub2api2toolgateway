@@ -261,6 +261,23 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it('creates a ToolGateway account with a Cell ID', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
+    await wrapper.get('[data-tour="account-form-name"]').setValue('node cell')
+    await wrapper.get('input[type="password"]').setValue('test-cell-key')
+    await wrapper.get('[data-testid="tool-gateway-mode"]').setValue(true)
+    await wrapper.get('[data-testid="tool-gateway-cell"]').setValue('cell-01')
+    await wrapper.get('#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="account-base-url"]').setValue('https://node.example:8443')
+    await wrapper.get('#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0][0]).toMatchObject({extra:{tool_gateway_mode:true, cell_id:'cell-01'},credentials:{base_url:'https://node.example:8443',api_key:'test-cell-key'}})
+    wrapper.unmount()
+  })
+
   it('can create a passthrough account with model filtering enabled', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')

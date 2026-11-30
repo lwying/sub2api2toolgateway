@@ -250,6 +250,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
 	}
 
+	return s.finishAnthropicPassthrough(ctx, c, account, input, resp)
+}
+
+// Both API-key transports use the same response parser and billing result.
+func (s *GatewayService) finishAnthropicPassthrough(ctx context.Context, c *gin.Context, account *Account, input anthropicPassthroughForwardInput, resp *http.Response) (*ForwardResult, error) {
+	var err error
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
@@ -836,6 +842,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		var raw json.RawMessage
 		if err := json.Unmarshal(body, &raw); err != nil {
+			if account.IsToolGateway() {
+				return nil, errors.New("invalid Node Ingress response")
+			}
 			return nil, invalidNonStreamingJSONFailoverError(ctx, s.rateLimitService, resp, account, body, err)
 		}
 	}
