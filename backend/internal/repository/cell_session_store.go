@@ -115,7 +115,7 @@ func (s *cellPinStore) GroupMode(ctx context.Context, group int64, session strin
 	return service.CellGroupOrdinary, nil
 }
 func (s *cellPinStore) CellIDs(ctx context.Context, group int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id FROM accounts a JOIN account_groups g ON g.account_id=a.id WHERE g.group_id=$1 AND a.deleted_at IS NULL AND `+sqlCellMember, group)
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id FROM accounts a WHERE ($1::bigint=0 OR EXISTS (SELECT 1 FROM account_groups g WHERE g.group_id=$1 AND g.account_id=a.id)) AND a.deleted_at IS NULL AND `+sqlCellMember, group)
 	if err != nil {
 		return nil, err
 	}

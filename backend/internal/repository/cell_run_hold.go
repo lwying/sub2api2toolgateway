@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"time"
 
@@ -17,6 +18,13 @@ func (s *cellPinStore) Admitted(ctx context.Context, account int64, target [32]b
 	return ok, err
 }
 
+// Hash collisions only serialize unrelated requests. The full digest remains
+// the identity in all ownership and reservation predicates.
+func lockCellSession(ctx context.Context, tx *sql.Tx, d [32]byte) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(binary.BigEndian.Uint64(d[:8])))
+	return err
+}
+
 // Begin reserves the destination without granting a permanent owner or a 30d
 // route. A lost connection leaves its reservation intact. Operators may reconcile
 // an unknown run, but HTTP cancellation, a cache miss and clock time cannot.
@@ -27,6 +35,11 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 	}
 	defer tx.Rollback()
 	d := sha256.Sum256([]byte(p.Key.ID))
+	// Serialize even a missing owner/route. The same transaction-scoped lock is
+	// taken by Begin, Accept and Finish; no lock is held during upstream I/O.
+	if err = lockCellSession(ctx, tx, d); err != nil {
+		return err
+	}
 	// Recheck admission and current destination in the same transaction as the hold.
 	var admitted int
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
@@ -79,17 +92,17 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 		if !bound {
 			return service.ErrCellBusy
 		}
-		row, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET fence=$6,fresh_hold=false WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4 AND session_digest=$5 AND NOT provisional`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence)
-		if err != nil {
-			return err
-		}
-		n, err = row.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
+		var match int
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM tool_gateway_run_holds WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4 AND session_digest=$5 AND NOT provisional FOR UPDATE`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:]).Scan(&match)
+		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellBusy
 		}
+		if err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_posts(fence,account_id) VALUES($1,$2)`, p.Fence, p.Account); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -103,10 +116,19 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 	}
 	defer tx.Rollback()
 	d := sha256.Sum256([]byte(p.Key.ID))
+	// Serialize even a missing owner/route. The same transaction-scoped lock is
+	// taken by Begin, Accept and Finish; no lock is held during upstream I/O.
+	if err = lockCellSession(ctx, tx, d); err != nil {
+		return err
+	}
 	var exp time.Time
 	if !p.CountOnly || p.New {
 		var confirmed int
-		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds SET provisional=false WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4 AND session_digest=$5 AND fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
+		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET provisional=false,
+          fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
+          terminal_seen=CASE WHEN t.ordinal>=h.accepted_order THEN false ELSE h.terminal_seen END,
+          accepted_order=GREATEST(h.accepted_order,t.ordinal)
+          FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellUnavailable
 		}
@@ -140,9 +162,45 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 	}
 	return s.cache(ctx, p.Key, p.Account, exp)
 }
+
+// Complete just this POST. A rejected overlap cannot cancel an earlier success.
+// Tool waits keep the hold; uncertain outcomes keep their unresolved POST. A
+// verified later terminal can retire older POSTs, never newer in-flight work.
 func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
-	// A refusal only releases this POST's fresh hold. It cannot terminate an older
-	// Run waiting for a tool result. A late terminal reply cannot release a newer fence.
-	_, err := s.db.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds WHERE account_id=$1 AND target_digest=$2 AND fence=$3 AND (NOT $4::boolean OR fresh_hold)`, p.Account, p.Target[:], p.Fence, rejected)
-	return err
+	terminal := !rejected
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	d := sha256.Sum256([]byte(p.Key.ID))
+	if err = lockCellSession(ctx, tx, d); err != nil {
+		return err
+	}
+	var ordinal int64
+	err = tx.QueryRowContext(ctx, `DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h WHERE t.fence=$1 AND t.account_id=$2 AND h.account_id=t.account_id AND h.target_digest=$3 AND h.group_id=$4 AND h.user_id=$5 AND h.session_digest=$6 RETURNING t.ordinal`, p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:]).Scan(&ordinal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if terminal {
+		var latest int64
+		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=true WHERE account_id=$1 AND fence=$2 AND accepted_order=$3 RETURNING accepted_order`, p.Account, p.Fence, ordinal).Scan(&latest)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_posts WHERE account_id=$1 AND ordinal<$2`, p.Account, latest)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE account_id=$1 AND target_digest=$2 AND (terminal_seen OR accepted_order=0 AND fresh_hold) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id)`, p.Account, p.Target[:])
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }

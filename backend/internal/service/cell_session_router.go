@@ -82,10 +82,14 @@ func (s *GatewayService) HasCellGroup(ctx context.Context, id *int64, session st
 // Exclude registered Cell accounts from ordinary scheduling, including group
 // fallbacks. The final transport guard also catches concurrent reconfiguration.
 func (s *GatewayService) ordinaryExclusions(ctx context.Context, gid *int64, prior map[int64]struct{}) (map[int64]struct{}, error) {
-	if s.cellPins == nil || gid == nil {
+	if s.cellPins == nil {
 		return prior, nil
 	}
-	ids, err := s.cellPins.CellIDs(ctx, *gid)
+	group := int64(0)
+	if gid != nil {
+		group = *gid
+	}
+	ids, err := s.cellPins.CellIDs(ctx, group)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +247,16 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 				if !s.eligibleCell(ctx, k, a, model) {
 					continue
 				}
-				admitted, err := s.cellPins.Admitted(ctx, a.ID, cellTarget(a))
+				// Candidate snapshots deliberately omit some target identity fields.
+				// Only the authoritative account is trusted for admission and dispatch.
+				latest, err := s.cellAccount(ctx, a.ID)
+				if err != nil {
+					return nil, err
+				}
+				if !s.eligibleCell(ctx, k, latest, model) {
+					continue
+				}
+				admitted, err := s.cellPins.Admitted(ctx, latest.ID, cellTarget(latest))
 				if err != nil {
 					return nil, err
 				}
@@ -258,11 +271,7 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 				if !slot.Acquired {
 					continue
 				}
-				latest, err := s.cellAccount(ctx, a.ID)
-				if err != nil || !s.eligibleCell(ctx, k, latest, model) {
-					slot.ReleaseFunc()
-					continue
-				}
+
 				route, err := s.reserveCell(ctx, k, latest, slot.ReleaseFunc, count, true)
 				if errors.Is(err, ErrCellBusy) {
 					continue

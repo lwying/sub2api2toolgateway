@@ -15,6 +15,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCellCompatibilityAdaptersNeverDispatch(t *testing.T) {
+	a := newAnthropicAPIKeyAccountForTest()
+	a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "test"}
+	for _, kind := range []string{"chat", "responses"} {
+		t.Run(kind, func(t *testing.T) {
+			u := &anthropicHTTPUpstreamRecorder{err: errors.New("unexpected dispatch")}
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: u}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/"+kind, nil)
+			var err error
+			switch kind {
+			case "chat":
+				_, err = svc.ForwardAsChatCompletions(context.Background(), c, a, []byte(`{"model":"claude-sonnet-4.5","messages":[{"role":"user","content":"test"}]}`), nil)
+			default:
+				_, err = svc.ForwardAsResponses(context.Background(), c, a, []byte(`{"model":"claude-sonnet-4.5","input":"test"}`), nil)
+			}
+			require.ErrorIs(t, err, ErrCellUnavailable)
+			require.Nil(t, u.lastReq)
+		})
+	}
+}
+
 func TestToolGatewayRefusesExpiredProxy(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)

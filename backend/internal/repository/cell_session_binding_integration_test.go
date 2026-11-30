@@ -14,13 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A cache eviction must not reassign the session. Neither a different customer
-// nor an obsolete account may extend the winner's lifetime.
 func admitFixtureCell(t *testing.T, id int64) {
 	t.Helper()
 	_, err := integrationDB.Exec(`INSERT INTO tool_gateway_cell_admissions(account_id,target_digest) SELECT id,tool_gateway_target_digest(credentials,extra) FROM accounts WHERE id=$1`, id)
 	require.NoError(t, err)
 }
+
+// A cache eviction must not reassign the session. Neither a different customer
+// nor an obsolete account may extend the winner's lifetime.
 func TestCellSessionPersistentWinner(t *testing.T) {
 	l := newCellRoutingLab(t)
 	ctx := context.Background()

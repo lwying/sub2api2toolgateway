@@ -142,6 +142,30 @@ func TestCellPublicPlatformDispatchRejectsPinnedHistory(t *testing.T) {
 	}
 }
 
+func TestCellRejectedOverlapPreservesAcceptedResponse(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	l.up.mode.Store(1)
+	r, err := l.route(ctx, id, false)
+	require.NoError(t, err)
+	r.Selection.ReleaseFunc()
+	s := NewCellPinStore(integrationDB, integrationRedis)
+	var digest []byte
+	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&digest))
+	a := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: r.Selection.Account.ID, Target: [32]byte(digest), Fence: uuid.NewString()}
+	b := a
+	b.Fence = uuid.NewString()
+	require.NoError(t, s.Begin(ctx, a, true))
+	require.NoError(t, s.Begin(ctx, b, true))
+	require.NoError(t, s.Finish(ctx, b, true))
+	require.NoError(t, s.Accept(ctx, a))
+	require.NoError(t, s.Finish(ctx, a, false))
+	var n int
+	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1`, a.Account).Scan(&n))
+	require.Zero(t, n)
+}
+
 func TestCellStaleResponseCannotClearNewHold(t *testing.T) {
 	l := newCellRoutingLab(t)
 	ctx := context.Background()
@@ -156,9 +180,11 @@ func TestCellStaleResponseCannotClearNewHold(t *testing.T) {
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&target))
 	old := service.CellPost{Key: k, Account: r.Selection.Account.ID, Target: [32]byte(target), Fence: uuid.NewString()}
 	require.NoError(t, s.Begin(ctx, old, true))
+	require.NoError(t, s.Accept(ctx, old))
 	newer := old
 	newer.Fence = uuid.NewString()
 	require.NoError(t, s.Begin(ctx, newer, true))
+	require.NoError(t, s.Accept(ctx, newer))
 	require.NoError(t, s.Finish(ctx, old, false))
 	var fence string
 	require.NoError(t, integrationDB.QueryRow(`SELECT fence FROM tool_gateway_run_holds WHERE account_id=$1`, old.Account).Scan(&fence))

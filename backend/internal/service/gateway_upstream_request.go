@@ -47,6 +47,10 @@ func checkAnthropicMessagesCredential(account *Account) error {
 }
 
 func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, []byte, error) {
+	if account.IsToolGateway() {
+		return nil, nil, ErrCellUnavailable
+	} // Cell keys are only sent by requestCell.
+
 	if err := checkAnthropicMessagesCredential(account); err != nil {
 		return nil, nil, err
 	}

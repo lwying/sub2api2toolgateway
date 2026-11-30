@@ -82,6 +82,35 @@ func (l cellRoutingLab) route(ctx context.Context, id string, history bool) (*se
 	}
 	return route, nil
 }
+func TestCellRoutingWarmSchedulerProjection(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := context.Background()
+	cl := testEntClient(t)
+	accounts := NewAccountRepository(cl, integrationDB, nil)
+	groups := NewGroupRepository(cl, integrationDB)
+	cache := NewSchedulerCache(integrationRedis)
+	bucket := service.SchedulerBucket{GroupID: l.group, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeMixed}
+	candidates, err := accounts.GetByIDs(ctx, l.ids)
+	require.NoError(t, err)
+	rows := make([]service.Account, len(candidates))
+	for i, a := range candidates {
+		rows[i] = *a
+	}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, rows))
+	snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, snapshot, 2)
+	snap := service.NewSchedulerSnapshotService(cache, nil, accounts, groups, &config.Config{})
+	l.gateway = service.NewGatewayService(accounts, groups, nil, nil, nil, nil, nil, nil, &config.Config{}, snap, service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30)), nil, nil, nil, nil, l.up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	l.gateway.SetCellPins(NewCellPinStore(integrationDB, integrationRedis))
+	route, err := l.route(ctx, uuid.NewString(), false)
+	require.NoError(t, err)
+	route.Selection.ReleaseFunc()
+}
+
 func TestCellRoutingDurableAndExclusive(t *testing.T) {
 	l := newCellRoutingLab(t)
 	ctx := context.Background()
