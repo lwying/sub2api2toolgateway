@@ -22,12 +22,13 @@ type CellWaiter interface {
 // CellPost identifies the exact admitted POST. Fence protects a newer segment
 // against late completion/cleanup from an older HTTP request.
 type CellPost struct {
-	Key       CellSessionKey
-	Account   int64
-	Target    [32]byte
-	Fence     string
-	CountOnly bool
-	New       bool
+	Continuation bool
+	Key          CellSessionKey
+	Account      int64
+	Target       [32]byte
+	Fence        string
+	CountOnly    bool
+	New          bool
 }
 
 type CellGroupMode int

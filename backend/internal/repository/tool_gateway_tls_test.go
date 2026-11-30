@@ -35,7 +35,9 @@ func TestToolGatewayRefusesUnlistedPrivateNode(t *testing.T) {
 
 func TestToolGatewayControlledCA(t *testing.T) {
 	node := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "test-cell", r.Header.Get("X-Api-Key"))
+		if r.Header.Get("X-Api-Key") != "test-cell" {
+			t.Error("wrong Cell credential at TLS receiver")
+		}
 		w.Write([]byte(`{"input_tokens":3}`))
 	}))
 	defer node.Close()
@@ -58,6 +60,21 @@ func TestToolGatewayControlledCA(t *testing.T) {
 	err := gw.ForwardCountTokens(context.Background(), c, a, p)
 	require.NoError(t, err)
 	require.Equal(t, `{"input_tokens":3}`, w.Body.String())
+	// The production dispatch path must open sealed rows only for the bound origin.
+	cfg.Totp.EncryptionKeyConfigured = true
+	cfg.Totp.EncryptionKey = "3434343434343434343434343434343434343434343434343434343434343434"
+	enc, err := NewAESEncryptor(cfg)
+	require.NoError(t, err)
+	sealed, err := enc.Encrypt("test-cell")
+	require.NoError(t, err)
+	a.Credentials = map[string]any{"base_url": node.URL, "cell_key_ciphertext": sealed, "cell_target_digest": service.CellTargetDigest(node.URL, "one", "test-cell")}
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/messages/count_tokens", nil)
+	require.NoError(t, gw.ForwardCountTokens(context.Background(), c, a, p))
+	require.Equal(t, `{"input_tokens":3}`, w.Body.String())
+	a.Extra["cell_id"] = "other"
+	require.Error(t, gw.ForwardCountTokens(context.Background(), c, a, p))
 	// Same host, same account ID, ordinary channel: the Cell CA must not leak from the cached transport.
 	req, _ := http.NewRequest("GET", node.URL, nil)
 	resp, err := upstream.Do(req, "", a.ID, 1)

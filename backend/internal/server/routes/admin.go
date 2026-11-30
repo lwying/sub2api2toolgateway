@@ -3,6 +3,7 @@ package routes
 
 import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -18,7 +19,7 @@ func RegisterAdminRoutes(
 	auditLog middleware.AuditLogMiddleware,
 	stepUpAuth middleware.StepUpAuthMiddleware,
 	settingService *service.SettingService,
-	panelRateLimiter *middleware.PanelRateLimiter,
+	panelRateLimiter *middleware.PanelRateLimiter, budgets ...*pkghttputil.BodyMemoryBudget,
 ) {
 	// 插件 UI 使用短时能力 URL，仅提供经过安装校验的静态资源。
 	v1.GET("/plugin-ui/:token/*path", h.Admin.Plugin.ServeUIAsset)
@@ -49,7 +50,7 @@ func RegisterAdminRoutes(
 		registerAccountRoutes(admin, h, stepUpAuth)
 
 		// ToolGateway 容器渠道批量同步
-		registerToolGatewayRoutes(admin, h)
+		registerToolGatewayRoutes(admin, h, budgets...)
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
@@ -447,10 +448,10 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 	}
 }
 
-func registerToolGatewayRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerToolGatewayRoutes(admin *gin.RouterGroup, h *handler.Handlers, budgets ...*pkghttputil.BodyMemoryBudget) {
 	toolGateway := admin.Group("/tool-gateway")
 	{
-		toolGateway.POST("/cells/sync", h.Admin.Account.SyncToolGatewayCells)
+		toolGateway.POST("/cells/sync", middleware.RequestBodyLimit(1<<20, budgets...), h.Admin.Account.SyncToolGatewayCells)
 	}
 }
 

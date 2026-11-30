@@ -26,9 +26,12 @@ func RegisterGatewayRoutes(
 	opsService *service.OpsService,
 	settingService *service.SettingService,
 	compositeResolver *service.CompositeRouteResolver,
-	cfg *config.Config,
+	cfg *config.Config, budgets ...*pkghttputil.BodyMemoryBudget,
 ) {
 	bodyMemoryBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)
+	if len(budgets) > 0 {
+		bodyMemoryBudget = budgets[0]
+	}
 	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize, bodyMemoryBudget)
 	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize, bodyMemoryBudget)
 	// 分组链上的中间件（白名单、字段歧义检查、合成路由）会在 handler 之前读完

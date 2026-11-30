@@ -1,0 +1,222 @@
+//go:build integration
+
+package repository
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/gin-gonic/gin"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestToolGatewaySyncPostgres(t *testing.T) {
+	ctx := t.Context()
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	other := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	r := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	r2 := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
+	require.NoError(t, err)
+	node := uuid.NewString()
+	url := "https://" + node + ".example"
+	ready := true
+	off := false
+	batch := service.ToolGatewaySyncInput{SchemaVersion: 1, NodeID: node, IngressBaseURL: url, TargetGroupID: group.ID, Cells: []service.ToolGatewaySyncCellInput{{CellID: "c1", Name: "first", APIKey: "fixture-one", Concurrency: 2, Schedulable: &off}, {CellID: "c2", Name: "second", APIKey: "fixture-two", Schedulable: &ready}, {CellID: "c3", Name: "third", APIKey: "fixture-three", Schedulable: &ready}}}
+	// Two independent repository instances start the same registration simultaneously.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for _, repo := range []service.ToolGatewaySyncRepository{r, r2} {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; _, e := repo.ApplyToolGatewaySync(ctx, &batch, enc); errs <- e }()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+	var count int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select count(*) from accounts where extra->>'node_id'=$1`, node).Scan(&count))
+	require.Equal(t, 3, count)
+	var id int64
+	var credential []byte
+	var digest string
+	var sched bool
+	read := func() {
+		t.Helper()
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `select id,credentials::text,encode(tool_gateway_target_digest(credentials,extra),'hex'),schedulable from accounts where extra->>'node_id'=$1 and extra->>'cell_id'='c1'`, node).Scan(&id, &credential, &digest, &sched))
+	}
+	read()
+	require.False(t, sched)
+	if strings.Contains(string(credential), "fixture-one") {
+		t.Fatal("plaintext persisted")
+	}
+	require.Equal(t, service.CellTargetDigest(url, "c1", "fixture-one"), digest)
+	before := digest
+	var fields map[string]string
+	require.NoError(t, json.Unmarshal(credential, &fields))
+	opened, err := enc.Decrypt(fields["cell_key_ciphertext"])
+	require.NoError(t, err)
+	if opened != "fixture-one" {
+		t.Fatal("wrong decrypted key")
+	}
+	_, err = integrationDB.ExecContext(ctx, `update accounts set temp_unschedulable_until=now()+interval '1 hour' where id=$1`, id)
+	require.NoError(t, err)
+	status := batch
+	status.Cells = []service.ToolGatewaySyncCellInput{{CellID: "c1", Name: "must-not-rename", Concurrency: 9, Schedulable: &ready, Reason: "ready"}}
+	rot := batch
+	rot.Cells = []service.ToolGatewaySyncCellInput{{CellID: "c1", Name: "first", Concurrency: 2, APIKey: "fixture-rotated", Schedulable: &ready}}
+	done := make(chan error, 1)
+	go func() { _, e := r.ApplyToolGatewaySync(ctx, &status, nil); done <- e }()
+	_, err = r2.ApplyToolGatewaySync(ctx, &rot, enc)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	read()
+	require.True(t, sched)
+	require.NotEqual(t, before, digest)
+	require.Equal(t, service.CellTargetDigest(url, "c1", "fixture-rotated"), digest)
+	var preserved bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select name='first' and concurrency=2 and temp_unschedulable_until>now() from accounts where id=$1`, id).Scan(&preserved))
+	require.True(t, preserved)
+	raw, _ := hex.DecodeString(digest)
+	var admitted bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select exists(select 1 from tool_gateway_cell_admissions where account_id=$1 and target_digest=$2)`, id, raw).Scan(&admitted))
+	require.False(t, admitted)
+	stale := status
+	stale.TargetGroupID = other.ID
+	_, err = r.ApplyToolGatewaySync(ctx, &stale, nil)
+	require.Error(t, err)
+	alias := batch
+	alias.NodeID += "-other"
+	_, err = r.ApplyToolGatewaySync(ctx, &alias, enc)
+	require.Error(t, err)
+	collision := batch
+	collision.IngressBaseURL = "https://another.example"
+	_, err = r.ApplyToolGatewaySync(ctx, &collision, enc)
+	require.Error(t, err)
+	missing := status
+	missing.Cells = []service.ToolGatewaySyncCellInput{{CellID: "absent", Schedulable: &off}}
+	ack, err := r.ApplyToolGatewaySync(ctx, &missing, nil)
+	require.NoError(t, err)
+	require.Equal(t, "skipped_unregistered", ack.Items[0].Action)
+	// A different node importing the same origin/Cell concurrently must not
+	// leave a second account. The group lock and durable indexes arbitrate.
+	aliasRace := batch
+	aliasRace.Cells = []service.ToolGatewaySyncCellInput{{CellID: "alias", Name: "alias", APIKey: "test-alias"}}
+	aliasOther := aliasRace
+	aliasOther.NodeID += "-alias"
+	aliasOther.IngressBaseURL += ":443"
+	race := make(chan error, 2)
+	var barrier = make(chan struct{})
+	for _, b := range []service.ToolGatewaySyncInput{aliasRace, aliasOther} {
+		go func() { <-barrier; _, e := r.ApplyToolGatewaySync(ctx, &b, enc); race <- e }()
+	}
+	close(barrier)
+	e1, e2 := <-race, <-race
+	require.True(t, (e1 == nil) != (e2 == nil))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select count(*) from accounts where credentials->>'base_url'=$1 and extra->>'cell_id'='alias'`, url).Scan(&count))
+	require.Equal(t, 1, count)
+	// A status notification cannot adopt a legacy manual account. Explicit
+	// registration seals the old key while preserving that key's target digest.
+	legacyKey := "fixture-manual"
+	legacy := mustCreateAccount(t, integrationEntClient, &service.Account{Name: uuid.NewString(), Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "legacy"}, Credentials: map[string]any{"base_url": url, "api_key": legacyKey}})
+	legacyBundle := batch
+	legacyBundle.Cells = []service.ToolGatewaySyncCellInput{{CellID: "legacy", Schedulable: &off}}
+	lr, e := r.ApplyToolGatewaySync(ctx, &legacyBundle, nil)
+	require.NoError(t, e)
+	require.Equal(t, 1, lr.Skipped)
+	legacyBundle.Cells[0].APIKey = legacyKey
+	legacyBundle.Cells[0].Name = "legacy"
+	lr, e = r.ApplyToolGatewaySync(ctx, &legacyBundle, enc)
+	require.NoError(t, e)
+	require.Equal(t, legacy.ID, lr.Items[0].AccountID)
+	var sealedOK bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select not (credentials ? 'api_key') and credentials ? 'cell_key_ciphertext' and encode(tool_gateway_target_digest(credentials,extra),'hex')=$2 from accounts where id=$1`, legacy.ID, service.CellTargetDigest(url, "legacy", legacyKey)).Scan(&sealedOK))
+	require.True(t, sealedOK)
+	ordinary := mustCreateAccount(t, integrationEntClient, &service.Account{Name: uuid.NewString(), Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: "disabled"})
+	_, err = integrationDB.ExecContext(ctx, `insert into account_groups(account_id,group_id)values($1,$2)`, ordinary.ID, other.ID)
+	require.NoError(t, err)
+	_, err = r.ApplyToolGatewaySync(context.Background(), &stale, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "MIXED_GROUP")
+
+}
+
+func TestCellDrainingOnlyAllowsExistingRunContinuation(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := t.Context()
+	session := uuid.NewString()
+	l.up.mode.Store(1)
+	first, err := l.route(ctx, session, false)
+	require.NoError(t, err)
+	first.Selection.ReleaseFunc()
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET schedulable=false,extra=extra||'{"sync_reason":"draining_inflight"}'::jsonb WHERE id IN ($1,$2)`, l.ids[0], l.ids[1])
+	require.NoError(t, err)
+	_, err = l.route(ctx, uuid.NewString(), false)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	_, err = l.route(ctx, session, false)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	l.up.mode.Store(0)
+	next, err := l.route(ctx, session, true)
+	require.NoError(t, err)
+	require.Equal(t, first.Selection.Account.ID, next.Selection.Account.ID)
+	next.Selection.ReleaseFunc()
+	_, err = l.route(ctx, session, true)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+}
+
+// Pass a real Node Admin export to this test for cross-checkout interop. CI
+// without the other checkout still exercises the HTTP contract with a fixture.
+func TestToolGatewaySyncHTTPImportPostgres(t *testing.T) {
+	g := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cfg := &config.Config{Totp: config.TotpConfig{EncryptionKeyConfigured: true, EncryptionKey: strings.Repeat("34", 32)}}
+	repo := NewAdminAccountRepository(integrationEntClient, integrationDB, nil)
+	groups := NewAdminGroupRepository(integrationEntClient, integrationDB)
+	svc := service.NewAdminService(cfg, nil, groups, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	var body = map[string]any{"schema_version": 1, "node_id": uuid.NewString(), "ingress_base_url": "https://interop.example", "cells": []map[string]any{{"cell_id": "fixture", "api_key": "fixture-import", "schedulable": false}}}
+	if p := os.Getenv("S307_TEST_EXPORT"); p != "" {
+		raw, err := os.ReadFile(p)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &body))
+	}
+	body["target_group_id"] = g.ID
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/api/v1/admin/tool-gateway/cells/sync", bytes.NewReader(raw))
+		h.SyncToolGatewayCells(c)
+		require.Equal(t, 200, w.Code)
+		var reply struct {
+			Code int
+			Data service.ToolGatewaySyncResult
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+		require.Zero(t, reply.Code)
+		require.Equal(t, body["node_id"], reply.Data.NodeID)
+		for _, it := range reply.Data.Items {
+			require.Len(t, it.KeySHA256, 64)
+		}
+		if i == 0 {
+			require.Positive(t, reply.Data.Created)
+		} else {
+			require.Zero(t, reply.Data.Created)
+			require.Positive(t, reply.Data.Updated)
+		}
+	}
+}

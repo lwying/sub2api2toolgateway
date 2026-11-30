@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -90,4 +91,28 @@ func TestToolGatewaySyncHandlerContract(t *testing.T) {
 	require.Equal(t, 0, envelope.Code)
 	require.Equal(t, 3, envelope.Data.Created)
 	require.False(t, envelope.Data.Items[1].Schedulable)
+}
+
+func TestToolGatewaySyncIngressLimits(t *testing.T) {
+	svc := &stubToolGatewaySyncAdminService{}
+	h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		budget int64
+		want   int
+	}{{"request limit", strings.Repeat(" ", maxToolGatewaySyncBodyBytes+1), 0, 413}, {"instance budget", "{}", 1, 503}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			req := httptest.NewRequest("POST", "/", strings.NewReader(tc.body))
+			req.ContentLength = -1
+			ctx, end := pkghttputil.WithRequestBodyMemoryBudget(req.Context(), pkghttputil.NewBodyMemoryBudget(tc.budget))
+			defer end()
+			c.Request = req.WithContext(ctx)
+			h.SyncToolGatewayCells(c)
+			require.Equal(t, tc.want, w.Code)
+			require.Zero(t, svc.calls)
+		})
+	}
 }

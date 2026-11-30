@@ -35,7 +35,7 @@ func parseNodeIngressOrigin(raw string) (*url.URL, error) {
 
 func (a *Account) cellOrigin() (*url.URL, error) {
 	id, _ := a.Extra["cell_id"].(string)
-	if strings.TrimSpace(id) == "" || strings.TrimSpace(a.GetCredential("api_key")) == "" {
+	if strings.TrimSpace(id) == "" || (strings.TrimSpace(a.GetCredential("api_key")) == "" && a.GetCredential("cell_key_ciphertext") == "") {
 		return nil, errors.New("ToolGateway requires a Cell ID and Cell API key")
 	}
 	return parseNodeIngressOrigin(a.GetCredential("base_url"))
@@ -66,6 +66,17 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		ctx = WithHTTPUpstreamPublicHostsOnly(ctx)
 	}
 	key := a.GetCredential("api_key")
+	if encrypted := a.GetCredential("cell_key_ciphertext"); encrypted != "" {
+		cipher, err := cellKeyCipher(s.cfg)
+		if err != nil {
+			return nil, err
+		}
+		key, err = cipher.Decrypt(encrypted)
+		id, _ := a.Extra["cell_id"].(string)
+		if err != nil || key == "" || cellDigest(a.GetCredential("base_url"), id, key) != cellTarget(a) {
+			return nil, errors.New("Cell credential binding unavailable")
+		}
+	}
 	u.Path = path
 	u.RawQuery = c.Request.URL.RawQuery
 	u.ForceQuery = c.Request.URL.ForceQuery

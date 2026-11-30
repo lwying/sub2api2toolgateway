@@ -1,6 +1,9 @@
 package admin
 
 import (
+	"encoding/json"
+	"errors"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"net/http"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
@@ -28,9 +31,36 @@ func (h *AccountHandler) SyncToolGatewayCells(c *gin.Context) {
 		return
 	}
 
+	if c.Request.ContentLength > maxToolGatewaySyncBodyBytes {
+		response.Error(c, 413, "sync payload too large")
+		return
+	}
+	if enc := c.GetHeader("Content-Encoding"); enc != "" && enc != "identity" {
+		response.Error(c, 415, "unsupported sync payload encoding")
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxToolGatewaySyncBodyBytes)
+	raw, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+	var limit *http.MaxBytesError
+	switch {
+	case errors.As(err, &limit) || len(raw) > maxToolGatewaySyncBodyBytes:
+		response.Error(c, 413, "sync payload too large")
+		return
+	case errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget):
+		c.Header("Retry-After", "1")
+		response.Error(c, 503, "sync ingress busy")
+		return
+	case err != nil:
+		response.BadRequest(c, "invalid sync body")
+		return
+	}
+	if err = pkghttputil.ReserveRequestBodyMemory(c.Request.Context(), int64(len(raw))*2); err != nil {
+		c.Header("Retry-After", "1")
+		response.Error(c, 503, "sync ingress busy")
+		return
+	}
 	var input service.ToolGatewaySyncInput
-	if err := c.ShouldBindJSON(&input); err != nil {
+	if json.Unmarshal(raw, &input) != nil {
 		response.BadRequest(c, "Invalid ToolGateway sync payload")
 		return
 	}

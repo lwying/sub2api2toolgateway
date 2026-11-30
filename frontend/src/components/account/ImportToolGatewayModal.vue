@@ -239,17 +239,27 @@ const handleSubmit = async () => {
 
   submitting.value = true
   try {
-    const syncResult = await adminAPI.accounts.syncToolGatewayCells({
-      ...parsed,
-      target_group_id: targetGroupId
-    })
-    result.value = syncResult
-    appStore.showSuccess(
-      t('admin.accounts.toolGatewayImport.successToast', {
-        created: syncResult.created,
-        updated: syncResult.updated
+    const ids = new Set(parsed.cells.map((cell) => cell.cell_id.trim()))
+    if (ids.size !== parsed.cells.length) {
+      validationError.value = t('admin.accounts.toolGatewayImport.invalidJson')
+      return
+    }
+    const combined: ToolGatewaySyncResult = {
+      node_id: parsed.node_id, created: 0, updated: 0, skipped: 0, items: []
+    }
+    for (let i = 0; i < parsed.cells.length; i += 200) {
+      const part = await adminAPI.accounts.syncToolGatewayCells({
+        ...parsed, target_group_id: targetGroupId, cells: parsed.cells.slice(i, i + 200)
       })
-    )
+      combined.created += part.created
+      combined.updated += part.updated
+      combined.skipped += part.skipped
+      combined.items.push(...part.items)
+    }
+    result.value = combined
+    const { created, updated, skipped } = combined
+    if (skipped) appStore.showWarning(t('admin.accounts.toolGatewayImport.resultSummary', { created, updated, skipped }))
+    else appStore.showSuccess(t('admin.accounts.toolGatewayImport.successToast', { created, updated }))
     emit('synced')
   } catch (err) {
     validationError.value = extractApiErrorMessage(err)

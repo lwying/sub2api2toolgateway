@@ -40,7 +40,7 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 	gw.SetCellPins(NewCellPinStore(integrationDB, integrationRedis))
 	lab := cellRoutingLab{up: up, gateway: gw, key: key, group: group.ID}
 	for i := range 2 {
-		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
+		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprintf("g%d-c%d", group.ID, i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
 		admitFixtureCell(t, a.ID)
 		lab.ids = append(lab.ids, a.ID)

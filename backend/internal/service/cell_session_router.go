@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"math"
 	"net/http"
@@ -41,7 +42,18 @@ func (s *GatewayService) CloseCellRoute(ctx context.Context, r *CellRoute) {
 
 func cellTarget(a *Account) [32]byte {
 	id, _ := a.Extra["cell_id"].(string)
-	return sha256.Sum256([]byte(a.GetCredential("base_url") + "\x00" + id + "\x00" + a.GetCredential("api_key")))
+	if a.GetCredential("cell_key_ciphertext") != "" && a.GetCredential("api_key") == "" {
+		var digest [32]byte
+		raw, err := hex.DecodeString(a.GetCredential("cell_target_digest"))
+		if err == nil && len(raw) == len(digest) {
+			copy(digest[:], raw)
+		}
+		return digest
+	}
+	return cellDigest(a.GetCredential("base_url"), id, a.GetCredential("api_key"))
+}
+func cellDigest(origin, id, key string) [32]byte {
+	return sha256.Sum256([]byte(origin + "\x00" + id + "\x00" + key))
 }
 
 // Only a route minted for this exact session, operation and destination may dispatch.
@@ -142,7 +154,7 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 		return nil, err
 	}
 	if winner != 0 {
-		return s.boundCell(ctx, k, winner, model, count)
+		return s.boundCell(ctx, k, winner, model, count, req.Continuation)
 	}
 	if req.Continuation {
 		return nil, ErrCellSessionOwner
@@ -171,8 +183,16 @@ func (s *GatewayService) cellAccount(ctx context.Context, id int64) (*Account, e
 	}
 	return s.getSchedulableAccount(ctx, id)
 }
-func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int64, model string, count bool) (*CellRoute, error) {
+func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int64, model string, count, continuation bool) (*CellRoute, error) {
 	a, err := s.cellAccount(ctx, id)
+	// Local maintenance closes fresh admission, not an existing confirmed
+	// Run. Begin rechecks the exact non-provisional hold in PostgreSQL. Other
+	// unavailability, owner, digest, quota and cooldown checks stay intact.
+	if err == nil && a != nil && continuation && !count && !a.Schedulable && a.Extra["sync_reason"] == "draining_inflight" {
+		candidate := *a
+		candidate.Schedulable = true
+		a = &candidate
+	}
 	if err != nil || !s.eligibleCell(ctx, k, a, model) {
 		return nil, ErrCellUnavailable
 	}
@@ -185,10 +205,10 @@ func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int
 	if err != nil || !slot.Acquired {
 		return nil, ErrCellUnavailable
 	}
-	return s.reserveCell(ctx, k, a, slot.ReleaseFunc, count, false)
+	return s.reserveCell(ctx, k, a, slot.ReleaseFunc, count, false, continuation)
 }
-func (s *GatewayService) reserveCell(ctx context.Context, k CellSessionKey, a *Account, release func(), count, fresh bool) (*CellRoute, error) {
-	post := CellPost{Key: k, Account: a.ID, Target: cellTarget(a), Fence: uuid.NewString(), CountOnly: count, New: fresh}
+func (s *GatewayService) reserveCell(ctx context.Context, k CellSessionKey, a *Account, release func(), count, fresh, continuation bool) (*CellRoute, error) {
+	post := CellPost{Key: k, Account: a.ID, Target: cellTarget(a), Fence: uuid.NewString(), CountOnly: count, New: fresh, Continuation: continuation}
 	if err := s.cellPins.Begin(ctx, post, !fresh); err != nil {
 		release()
 		return nil, err
@@ -230,7 +250,7 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 			return nil, err
 		}
 		if winner != 0 {
-			return s.boundCell(ctx, k, winner, model, count)
+			return s.boundCell(ctx, k, winner, model, count, false)
 		}
 		first, err := w.First(ctx)
 		if err != nil {
@@ -272,7 +292,7 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 					continue
 				}
 
-				route, err := s.reserveCell(ctx, k, latest, slot.ReleaseFunc, count, true)
+				route, err := s.reserveCell(ctx, k, latest, slot.ReleaseFunc, count, true, false)
 				if errors.Is(err, ErrCellBusy) {
 					continue
 				}

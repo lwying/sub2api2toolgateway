@@ -1,6 +1,7 @@
 package routes
 
 import (
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler"
@@ -20,13 +21,13 @@ var mcpRateLimitOptions = ratelimit.RateLimitOptions{FailureMode: ratelimit.Rate
 // routes in a private router, preserving ownership checks, guards and audit.
 func RegisterMCPRoutes(v1 *gin.RouterGroup, h *handler.Handlers, audit middleware.AuditLogMiddleware,
 	stepUp middleware.StepUpAuthMiddleware, settings *service.SettingService,
-	limiter *middleware.PanelRateLimiter, allowedOrigins []string, redisClient *redis.Client,
+	limiter *middleware.PanelRateLimiter, allowedOrigins []string, redisClient *redis.Client, budgets ...*pkghttputil.BodyMemoryBudget,
 ) {
 	inner := gin.New()
 	inner.Use(gin.Recovery())
 	api := inner.Group("/api/v1")
 	RegisterUserRoutes(api, h, middleware.JWTAuthMiddleware(managementmcp.DispatchAuth(false)), audit, settings, limiter)
-	RegisterAdminRoutes(api, h, middleware.AdminAuthMiddleware(managementmcp.DispatchAuth(true)), audit, stepUp, settings, limiter)
+	RegisterAdminRoutes(api, h, middleware.AdminAuthMiddleware(managementmcp.DispatchAuth(true)), audit, stepUp, settings, limiter, budgets...)
 	transport := managementmcp.NewHandler(inner, allowedOrigins)
 	var handlers []gin.HandlerFunc
 	if redisClient != nil {

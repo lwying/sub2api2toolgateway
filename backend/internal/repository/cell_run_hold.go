@@ -43,7 +43,7 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 	// Recheck admission and current destination in the same transaction as the hold.
 	var admitted int
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
- WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.schedulable AND a.status='active' AND `+sqlCellMember+` FOR SHARE OF c,a,g`, p.Account, p.Key.Group, p.Target[:]).Scan(&admitted)
+ WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.status='active' AND (a.schedulable OR ($4 AND a.extra->>'sync_reason'='draining_inflight' AND EXISTS (SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$5 AND h.session_digest=$6 AND NOT h.provisional))) AND `+sqlCellMember+` FOR SHARE OF c,a,g`, p.Account, p.Key.Group, p.Target[:], bound && p.Continuation && !p.CountOnly, p.Key.User, d[:]).Scan(&admitted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return service.ErrCellUnavailable
 	}
