@@ -562,6 +562,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 						}
 					case "message_stop":
 						c.Set(cellTerminalKey, cellEndsTurn(cellReason))
+						c.Set(cellToolWaitKey, cellReason == "tool_use")
 					}
 				}
 				if anthropicStreamEventIsTerminal("", trimmed) {
@@ -862,7 +863,10 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	if account.IsToolGateway() {
-		c.Set(cellTerminalKey, gjson.GetBytes(body, "type").String() == "message" && cellEndsTurn(gjson.GetBytes(body, "stop_reason").String()))
+		message := gjson.GetBytes(body, "type").String() == "message"
+		reason := gjson.GetBytes(body, "stop_reason").String()
+		c.Set(cellTerminalKey, message && cellEndsTurn(reason))
+		c.Set(cellToolWaitKey, message && reason == "tool_use")
 	}
 	usage := parseClaudeUsageFromResponseBody(body)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {

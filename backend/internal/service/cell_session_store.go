@@ -43,6 +43,7 @@ type CellPinStore interface {
 	Begin(context.Context, CellPost, bool) error
 	Accept(context.Context, CellPost) error
 	Finish(context.Context, CellPost, bool) error
+	ToolWait(context.Context, CellPost) error
 	Join(ctx context.Context, groupID int64, capacity int) (CellWaiter, error)
 	Wake(context.Context, int64) error
 	Lookup(context.Context, CellSessionKey) (int64, error)

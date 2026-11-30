@@ -55,10 +55,7 @@ func TestCellHoldSurvivesToolWaitAndDisconnect(t *testing.T) {
 			_, err = l.route(ctx, session, true)
 			require.ErrorIs(t, err, service.ErrCellResponseWritten)
 			expectBusy()
-			l.up.mode.Store(2)
-			_, err = l.route(ctx, session, true)
-			require.Error(t, err)
-			expectBusy()
+
 			l.up.mode.Store(0)
 			next, err := l.route(ctx, session, true)
 			require.NoError(t, err)
@@ -67,6 +64,16 @@ func TestCellHoldSurvivesToolWaitAndDisconnect(t *testing.T) {
 			fresh, err := l.route(ctx, uuid.NewString(), false)
 			require.NoError(t, err)
 			fresh.Selection.ReleaseFunc()
+			l.up.mode.Store(2)
+			_, err = l.route(ctx, session, true)
+			require.Error(t, err)
+			expectBusy()
+			// A later terminal cannot settle a different POST's unknown outcome.
+			l.up.mode.Store(0)
+			next, err = l.route(ctx, session, true)
+			require.NoError(t, err)
+			next.Selection.ReleaseFunc()
+			expectBusy()
 		})
 	}
 }
@@ -164,6 +171,30 @@ func TestCellRejectedOverlapPreservesAcceptedResponse(t *testing.T) {
 	var n int
 	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1`, a.Account).Scan(&n))
 	require.Zero(t, n)
+}
+
+func TestCellTerminalDoesNotDiscardAnUnresolvedPOST(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := context.Background()
+	id := uuid.NewString()
+	l.up.mode.Store(1)
+	r, err := l.route(ctx, id, false)
+	require.NoError(t, err)
+	r.Selection.ReleaseFunc()
+	s := NewCellPinStore(integrationDB, integrationRedis)
+	var target []byte
+	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&target))
+	earlier := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: r.Selection.Account.ID, Target: [32]byte(target), Fence: uuid.NewString()}
+	later := earlier
+	later.Fence = uuid.NewString()
+	require.NoError(t, s.Begin(ctx, earlier, true))
+	require.NoError(t, s.Begin(ctx, later, true))
+	require.NoError(t, s.Accept(ctx, later))
+	require.NoError(t, s.Finish(ctx, later, false))
+	var pending int
+	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM tool_gateway_run_posts WHERE fence=$1`, earlier.Fence).Scan(&pending))
+	require.Equal(t, 1, pending)
+	require.NoError(t, s.Finish(ctx, earlier, true))
 }
 
 func TestCellStaleResponseCannotClearNewHold(t *testing.T) {

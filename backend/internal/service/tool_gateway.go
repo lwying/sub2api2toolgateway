@@ -167,7 +167,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	if resp.StatusCode >= 300 {
 		// Only a definite request refusal can discard a fresh reservation. A 409
 		// means the Cell itself reports busy; never infer that run is finished.
-		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 {
+		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode == 409 && p.CellRoute != nil && !p.CellRoute.post.New) {
 			_ = s.finishCellPost(ctx, p.CellRoute, true)
 		}
 		if err := s.writeCellJSON(ctx, c, a, resp); err != nil {
@@ -182,6 +182,13 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		p.OnUpstreamAccepted()
 	}
 	result, err := s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
+	if err == nil && p.CellRoute != nil && c.GetBool(cellToolWaitKey) {
+		mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if e := s.cellPins.ToolWait(mark, p.CellRoute.post); e != nil {
+			slog.Warn("cell_tool_wait_hold_failed", "account_id", a.ID)
+		}
+	}
 	if err == nil && c.GetBool(cellTerminalKey) {
 		if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", a.ID)
@@ -190,6 +197,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	return result, err
 }
 
+const cellToolWaitKey = "tool_gateway_tool_wait_observed"
 const cellTerminalKey = "tool_gateway_terminal_observed"
 
 func cellEndsTurn(reason string) bool {

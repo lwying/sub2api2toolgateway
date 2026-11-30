@@ -126,7 +126,7 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 		var confirmed int
 		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET provisional=false,
           fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
-          terminal_seen=CASE WHEN t.ordinal>=h.accepted_order THEN false ELSE h.terminal_seen END,
+          terminal_seen=false,
           accepted_order=GREATEST(h.accepted_order,t.ordinal)
           FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -164,10 +164,14 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 }
 
 // Complete just this POST. A rejected overlap cannot cancel an earlier success.
-// Tool waits keep the hold; uncertain outcomes keep their unresolved POST. A
-// verified later terminal can retire older POSTs, never newer in-flight work.
+// A later terminal can retire a previous proven tool wait, not another unresolved POST.
+func (s *cellPinStore) ToolWait(ctx context.Context, p service.CellPost) error {
+	return s.completePost(ctx, p, false, true)
+}
 func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
-	terminal := !rejected
+	return s.completePost(ctx, p, !rejected, false)
+}
+func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, terminal, waiting bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -185,20 +189,19 @@ func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected 
 	if err != nil {
 		return err
 	}
-	if terminal {
-		var latest int64
-		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=true WHERE account_id=$1 AND fence=$2 AND accepted_order=$3 RETURNING accepted_order`, p.Account, p.Fence, ordinal).Scan(&latest)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if waiting {
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false WHERE account_id=$1`, p.Account)
+		if err != nil {
 			return err
 		}
-		if err == nil {
-			_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_posts WHERE account_id=$1 AND ordinal<$2`, p.Account, latest)
-			if err != nil {
-				return err
-			}
+	}
+	if terminal {
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=true WHERE account_id=$1 AND fence=$2 AND accepted_order=$3`, p.Account, p.Fence, ordinal)
+		if err != nil {
+			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE account_id=$1 AND target_digest=$2 AND (terminal_seen OR accepted_order=0 AND fresh_hold) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id)`, p.Account, p.Target[:])
+	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE account_id=$1 AND target_digest=$2 AND (terminal_seen OR accepted_order=0 AND fresh_hold AND provisional) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id)`, p.Account, p.Target[:])
 	if err != nil {
 		return err
 	}
