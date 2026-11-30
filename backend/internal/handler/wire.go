@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"context"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"log/slog"
+	"time"
 
 	"github.com/google/wire"
 )
@@ -114,7 +117,17 @@ func ProvideGatewayHandler(
 	settingService *service.SettingService,
 	coordinator *securityaudit.Coordinator,
 	geminiCachedContentService *service.GeminiCachedContentService,
+	cellPins service.CellPinStore,
+	wheel *service.TimingWheelService,
 ) *GatewayHandler {
+	gatewayService.SetCellPins(cellPins)
+	wheel.ScheduleRecurring("tool_gateway_prune_expired", time.Minute, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := cellPins.Prune(ctx); err != nil {
+			slog.Warn("tool_gateway_prune_failed")
+		}
+	})
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
 		errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)

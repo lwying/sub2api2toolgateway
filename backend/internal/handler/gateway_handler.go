@@ -291,6 +291,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	defer inflightRelease()
 
+	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, reqModel)
+	if !ok {
+		return
+	}
+	if cellRoute != nil {
+		defer cellRoute.Selection.ReleaseFunc()
+	}
+
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
 	parsedReq.GroupID = apiKey.GroupID
 
@@ -318,6 +326,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		platform = apiKey.Group.Platform
 	}
 	sessionKey := sessionHash
+	if cellRoute != nil {
+		sessionKey = ""
+	} // durable binding replaces all soft-sticky reads/writes
 	if platform == service.PlatformGemini && sessionHash != "" {
 		sessionKey = "gemini:" + sessionHash
 	}
@@ -688,7 +699,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Bool("has_bound_session", hasBoundSession),
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
-			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			var selection *service.AccountSelectionResult
+			if cellRoute != nil {
+				selection = cellRoute.Selection
+			} else {
+				selection, err = h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			}
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
@@ -816,6 +832,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 终检与准入后绑定使用选号结果携带的门（见 responses 同名注释）。
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
+			if cellRoute != nil && (vetoed || !latest.IsToolGateway() || !latest.IsSchedulable()) {
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
+				return // deferred release; never re-enter selection on a pinned request
+			}
 			if vetoed {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
@@ -835,10 +855,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			account = latest
 			selection.Account = latest
 			// 记录本请求注册过会话槽的账号（profit 准入后账号已定）
-			sessionSlotAccounts[account.ID] = account
+			if cellRoute == nil {
+				sessionSlotAccounts[account.ID] = account
+			}
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
-			if selection.ProfitGateActive() || !selection.Acquired {
+			if cellRoute == nil && (selection.ProfitGateActive() || !selection.Acquired) {
 				if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, currentAPIKey.GroupID, sessionKey, account.ID); err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}
@@ -1094,6 +1116,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
+					if cellRoute != nil {
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
+						return
+					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -1177,6 +1203,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			submitForwardUsage(result)
+			if cellRoute != nil {
+				if err := h.gatewayService.RenewCellRoute(requestCtx, cellRoute); err != nil {
+					reqLog.Warn("gateway.cell_pin_renew_failed", zap.Int64("account_id", account.ID))
+				}
+			}
 			// 转发成功，会话槽保持既有空闲超时语义
 			upstreamServedSession = true
 			return
@@ -2290,7 +2321,17 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// 选择支持该模型的账号
-	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
+	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, parsedReq.Model)
+	if !ok {
+		return
+	}
+	var account *service.Account
+	if cellRoute != nil {
+		defer cellRoute.Selection.ReleaseFunc()
+		account = cellRoute.Selection.Account
+	} else {
+		account, err = h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
+	}
 	if err != nil {
 		reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
 		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
@@ -2313,8 +2354,15 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		// 错误响应已在 ForwardCountTokens 中处理
 		// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）
-		h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+		if cellRoute == nil {
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+		}
 		return
+	}
+	if cellRoute != nil && c.Writer.Status() >= 200 && c.Writer.Status() < 300 {
+		if err := h.gatewayService.RenewCellRoute(c.Request.Context(), cellRoute); err != nil {
+			reqLog.Warn("gateway.cell_pin_renew_failed", zap.Int64("account_id", account.ID))
+		}
 	}
 }
 

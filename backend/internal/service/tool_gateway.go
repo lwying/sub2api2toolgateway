@@ -112,6 +112,10 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 // A Cell may return a protocol status and operation ID; committing 200 before
 // selection makes it impossible to relay either. Ordinary groups keep their ping.
 func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *APIKey, model string) bool {
+	if s.cellPins != nil && key.GroupID != nil {
+		dedicated, err := s.cellPins.IsCellGroup(ctx, *key.GroupID)
+		return err == nil && !dedicated
+	}
 	platform, forced, err := s.resolvePlatform(ctx, key.GroupID, key.Group, model)
 	if err != nil {
 		return false
