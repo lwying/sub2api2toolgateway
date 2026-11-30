@@ -235,6 +235,7 @@ gateway:
   # an Anthropic API Key account with the Node Ingress HTTPS origin and Cell key.
   # Private node IPs also require security.url_allowlist.enabled, allow_private_hosts,
   # and an exact upstream_hosts IP entry. No plaintext or redirect fallback.
+  # Each verified Cell must also be admitted separately; see deploy/toolgateway.md.
   tool_gateway_ca_file: ""
   # Minimum max_output_tokens when converting Chat Completions or Anthropic requests to Responses (minimum 16, default 128)
   # Chat Completions 或 Anthropic 请求转换为 Responses 时的最小 max_output_tokens（最小 16，默认 128）

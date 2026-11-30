@@ -19,12 +19,34 @@ type CellWaiter interface {
 	Close()
 }
 
+// CellPost identifies the exact admitted POST. Fence protects a newer segment
+// against late completion/cleanup from an older HTTP request.
+type CellPost struct {
+	Key       CellSessionKey
+	Account   int64
+	Target    [32]byte
+	Fence     string
+	CountOnly bool
+	New       bool
+}
+
+type CellGroupMode int
+
+const (
+	CellGroupOrdinary CellGroupMode = iota
+	CellGroupDedicated
+	CellGroupMixed
+)
+
 type CellPinStore interface {
+	Admitted(context.Context, int64, [32]byte) (bool, error)
+	Begin(context.Context, CellPost, bool) error
+	Accept(context.Context, CellPost) error
+	Finish(context.Context, CellPost, bool) error
 	Join(ctx context.Context, groupID int64, capacity int) (CellWaiter, error)
 	Wake(context.Context, int64) error
 	Lookup(context.Context, CellSessionKey) (int64, error)
-	Claim(context.Context, CellSessionKey, int64) (int64, error)
-	Renew(context.Context, CellSessionKey, int64) error
-	IsCellGroup(context.Context, int64) (bool, error)
+	GroupMode(context.Context, int64, string) (CellGroupMode, error)
+	CellIDs(context.Context, int64) ([]int64, error)
 	Prune(context.Context) error
 }

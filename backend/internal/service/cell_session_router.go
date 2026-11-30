@@ -2,13 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"math"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/google/uuid"
 )
 
 var ErrCellUnavailable = errors.New("当前会话绑定的专属运行容器正在维护或网络保护中，请稍后重试或新建对话")
@@ -20,22 +23,93 @@ func (s *GatewayService) SetCellPins(store CellPinStore) { s.cellPins = store }
 type CellRoute struct {
 	Key       CellSessionKey
 	Selection *AccountSelectionResult
+	post      CellPost
+	sent      atomic.Bool
 }
 
-func (s *GatewayService) RenewCellRoute(ctx context.Context, r *CellRoute) error {
+// CloseCellRoute releases only this HTTP slot. A reservation never sent to the
+// node can be cancelled; once sent, only trusted response evidence can clear it.
+func (s *GatewayService) CloseCellRoute(ctx context.Context, r *CellRoute) {
+	if r == nil {
+		return
+	}
+	if !r.sent.Load() {
+		_ = s.finishCellPost(ctx, r, true)
+	}
+	r.Selection.ReleaseFunc()
+}
+
+func cellTarget(a *Account) [32]byte {
+	id, _ := a.Extra["cell_id"].(string)
+	return sha256.Sum256([]byte(a.GetCredential("base_url") + "\x00" + id + "\x00" + a.GetCredential("api_key")))
+}
+
+// Only a route minted for this exact session, operation and destination may dispatch.
+func (s *GatewayService) validateCellDispatch(p *ParsedRequest, a *Account, h http.Header, count bool) error {
+	if s.cellPins == nil {
+		return nil
+	}
+	r := p.CellRoute
+	if r == nil || len(h.Values(claudeCodeSessionHeader)) != 1 || h.Get(claudeCodeSessionHeader) != r.post.Key.ID || r.post.Account != a.ID || r.post.Target != cellTarget(a) || r.post.CountOnly != count {
+		return ErrCellUnavailable
+	}
+	return nil
+}
+func (s *GatewayService) finishCellPost(ctx context.Context, r *CellRoute, rejected bool) error {
+	if r == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	return s.cellPins.Renew(ctx, r.Key, r.Selection.Account.ID)
+	return s.cellPins.Finish(ctx, r.post, rejected)
+}
+func (s *GatewayService) acceptCellPost(ctx context.Context, r *CellRoute) error {
+	if r == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.cellPins.Accept(ctx, r.post)
+}
+func (s *GatewayService) HasCellGroup(ctx context.Context, id *int64, session string) (bool, error) {
+	if s == nil || s.cellPins == nil || id == nil {
+		return false, nil
+	}
+	mode, err := s.cellPins.GroupMode(ctx, *id, session)
+	return mode == CellGroupDedicated, err
+}
+
+// Exclude registered Cell accounts from ordinary scheduling, including group
+// fallbacks. The final transport guard also catches concurrent reconfiguration.
+func (s *GatewayService) ordinaryExclusions(ctx context.Context, gid *int64, prior map[int64]struct{}) (map[int64]struct{}, error) {
+	if s.cellPins == nil || gid == nil {
+		return prior, nil
+	}
+	ids, err := s.cellPins.CellIDs(ctx, *gid)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return prior, nil
+	}
+	out := make(map[int64]struct{}, len(prior)+len(ids))
+	for id := range prior {
+		out[id] = struct{}{}
+	}
+	for _, id := range ids {
+		out[id] = struct{}{}
+	}
+	return out, nil
 }
 
 // nil route, nil error is reserved for ordinary groups. An ownership, storage,
 // health or capacity failure in a Cell group must never reach legacy selection.
-func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http.Header, body []byte, model string) (*CellRoute, error) {
+func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http.Header, body []byte, model string, count bool) (*CellRoute, error) {
 	if s.cellPins == nil || key == nil || key.GroupID == nil {
 		return nil, nil
 	}
 	groupID := *key.GroupID
-	dedicated, err := s.cellPins.IsCellGroup(ctx, groupID)
+	dedicated, err := s.HasCellGroup(ctx, &groupID, header.Get(claudeCodeSessionHeader))
 	if err != nil {
 		return nil, ErrCellUnavailable
 	}
@@ -64,12 +138,12 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 		return nil, err
 	}
 	if winner != 0 {
-		return s.boundCell(ctx, k, winner, model)
+		return s.boundCell(ctx, k, winner, model, count)
 	}
 	if req.Continuation {
 		return nil, ErrCellSessionOwner
 	}
-	return s.newCell(ctx, k, model, forced)
+	return s.newCell(ctx, k, model, forced, count)
 }
 func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *Account, model string) bool {
 	if a == nil || !a.IsToolGateway() || !s.isAccountInGroup(a, &k.Group) || !a.IsSchedulable() || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isModelSupportedByAccountWithContext(ctx, a, model) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
@@ -93,7 +167,7 @@ func (s *GatewayService) cellAccount(ctx context.Context, id int64) (*Account, e
 	}
 	return s.getSchedulableAccount(ctx, id)
 }
-func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int64, model string) (*CellRoute, error) {
+func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int64, model string, count bool) (*CellRoute, error) {
 	a, err := s.cellAccount(ctx, id)
 	if err != nil || !s.eligibleCell(ctx, k, a, model) {
 		return nil, ErrCellUnavailable
@@ -107,17 +181,22 @@ func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int
 	if err != nil || !slot.Acquired {
 		return nil, ErrCellUnavailable
 	}
-	return s.cellRoute(ctx, k, a, slot.ReleaseFunc), nil
+	return s.reserveCell(ctx, k, a, slot.ReleaseFunc, count, false)
 }
-func (s *GatewayService) cellRoute(ctx context.Context, k CellSessionKey, a *Account, release func()) *CellRoute {
-	return &CellRoute{k, attachSelectionProfitGate(ctx, &AccountSelectionResult{Account: a, Acquired: true, ReleaseFunc: sync.OnceFunc(func() {
+func (s *GatewayService) reserveCell(ctx context.Context, k CellSessionKey, a *Account, release func(), count, fresh bool) (*CellRoute, error) {
+	post := CellPost{Key: k, Account: a.ID, Target: cellTarget(a), Fence: uuid.NewString(), CountOnly: count, New: fresh}
+	if err := s.cellPins.Begin(ctx, post, !fresh); err != nil {
 		release()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		return nil, err
+	}
+	return &CellRoute{Key: k, post: post, Selection: attachSelectionProfitGate(ctx, &AccountSelectionResult{Account: a, Acquired: true, ReleaseFunc: sync.OnceFunc(func() {
+		release()
+		wake, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = s.cellPins.Wake(ctx, k.Group)
-	})})}
+		_ = s.cellPins.Wake(wake, k.Group)
+	})})}, nil
 }
-func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model string, forced bool) (*CellRoute, error) {
+func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model string, forced, count bool) (*CellRoute, error) {
 	if s.concurrencyService == nil {
 		return nil, ErrCellUnavailable
 	}
@@ -147,7 +226,7 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 			return nil, err
 		}
 		if winner != 0 {
-			return s.boundCell(ctx, k, winner, model)
+			return s.boundCell(ctx, k, winner, model, count)
 		}
 		first, err := w.First(ctx)
 		if err != nil {
@@ -164,6 +243,13 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 				if !s.eligibleCell(ctx, k, a, model) {
 					continue
 				}
+				admitted, err := s.cellPins.Admitted(ctx, a.ID, cellTarget(a))
+				if err != nil {
+					return nil, err
+				}
+				if !admitted {
+					continue
+				}
 				healthy = true
 				slot, err := s.concurrencyService.AcquireAccountSlot(ctx, a.ID, 1)
 				if err != nil {
@@ -177,19 +263,14 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 					slot.ReleaseFunc()
 					continue
 				}
-				id, err := s.cellPins.Claim(ctx, k, a.ID)
-				if err != nil {
-					slot.ReleaseFunc()
-					return nil, err
+				route, err := s.reserveCell(ctx, k, latest, slot.ReleaseFunc, count, true)
+				if errors.Is(err, ErrCellBusy) {
+					continue
 				}
-				if id != a.ID {
-					slot.ReleaseFunc()
-					if id <= 0 {
-						return nil, ErrCellUnavailable
-					}
-					return s.boundCell(ctx, k, id, model)
+				if errors.Is(err, ErrCellUnavailable) {
+					continue
 				}
-				return s.cellRoute(ctx, k, latest, slot.ReleaseFunc), nil
+				return route, err
 			}
 			if !healthy {
 				return nil, ErrCellUnavailable

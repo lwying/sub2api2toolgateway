@@ -6,16 +6,20 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
 type cellRoutingLab struct {
+	up      *cellHTTPRecorder
 	gateway *service.GatewayService
 	key     *service.APIKey
 	ids     []int64
@@ -31,12 +35,14 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 	user := mustCreateUser(t, cl, &service.User{})
 	key := mustCreateApiKey(t, cl, &service.APIKey{UserID: user.ID, GroupID: &group.ID})
 	key.Group = group
-	gw := service.NewGatewayService(accounts, NewGroupRepository(cl, integrationDB), nil, nil, nil, nil, nil, nil, &config.Config{}, nil, service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30)), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	up := &cellHTTPRecorder{}
+	gw := service.NewGatewayService(accounts, NewGroupRepository(cl, integrationDB), nil, nil, nil, nil, nil, nil, &config.Config{}, nil, service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30)), nil, nil, nil, nil, up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	gw.SetCellPins(NewCellPinStore(integrationDB, integrationRedis))
-	lab := cellRoutingLab{gateway: gw, key: key, group: group.ID}
+	lab := cellRoutingLab{up: up, gateway: gw, key: key, group: group.ID}
 	for i := range 2 {
-		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"api_key": "fixture", "base_url": "https://node.example"}})
+		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
+		admitFixtureCell(t, a.ID)
 		lab.ids = append(lab.ids, a.ID)
 	}
 	return lab
@@ -56,7 +62,25 @@ func (l cellRoutingLab) route(ctx context.Context, id string, history bool) (*se
 	if history {
 		body = `{"messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`
 	}
-	return l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "claude-sonnet-4.5")
+	count := l.up.count.Load()
+	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "claude-sonnet-4.5", count)
+	if err != nil || route == nil {
+		return route, err
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+	c.Request.Header = hdr
+	p := &service.ParsedRequest{CellRoute: route, Stream: l.up.stream.Load(), Model: "claude-sonnet-4.5", Body: service.NewRequestBodyRef([]byte(body))}
+	if count {
+		err = l.gateway.ForwardCountTokens(ctx, c, route.Selection.Account, p)
+	} else {
+		_, err = l.gateway.Forward(ctx, c, route.Selection.Account, p)
+	}
+	if err != nil {
+		route.Selection.ReleaseFunc()
+		return nil, err
+	}
+	return route, nil
 }
 func TestCellRoutingDurableAndExclusive(t *testing.T) {
 	l := newCellRoutingLab(t)
@@ -150,6 +174,41 @@ func TestCellRoutingExpiredSessionCannotInheritRetainedHistory(t *testing.T) {
 	r, err = l.route(ctx, session, false)
 	require.NoError(t, err)
 	r.Selection.ReleaseFunc()
+}
+
+func TestCellRoutingRefusesRetargetedAccount(t *testing.T) {
+	for _, field := range []string{"api_key", "base_url", "cell_id"} {
+		t.Run(field, func(t *testing.T) {
+			l := newCellRoutingLab(t)
+			ctx := context.Background()
+			session := uuid.NewString()
+			r, err := l.route(ctx, session, false)
+			require.NoError(t, err)
+			r.Selection.ReleaseFunc()
+			col := "credentials"
+			value := "new-fixture-key"
+			if field == "base_url" {
+				value = "https://other.example"
+			}
+			if field == "cell_id" {
+				col = "extra"
+				value = "other-cell"
+			}
+			_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET `+col+`=`+col+` || jsonb_build_object($1::text,$2::text) WHERE id=$3`, field, value, r.Selection.Account.ID)
+			require.NoError(t, err)
+			for _, cold := range []bool{false, true} {
+				if cold {
+					require.NoError(t, integrationRedis.Del(ctx, fmt.Sprintf("tg_pin:%d:%s", l.group, session)).Err())
+				}
+				next, err := l.route(ctx, session, true)
+				if next != nil {
+					next.Selection.ReleaseFunc()
+				}
+				require.ErrorIs(t, err, service.ErrCellUnavailable)
+				require.Nil(t, next)
+			}
+		})
+	}
 }
 
 func TestCellRoutingBoundDoesNotFollowChangedPlatform(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -30,7 +31,7 @@ func (a *Account) cellOrigin() (*url.URL, error) {
 	return u, nil
 }
 
-func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Account, body []byte, path string) (*http.Response, error) {
+func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Account, body []byte, path string, r *CellRoute) (*http.Response, error) {
 	u, err := a.cellOrigin()
 	if err != nil {
 		return nil, err
@@ -85,6 +86,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 			return nil, errors.New("empty Cell proxy")
 		}
 	}
+	if r != nil {
+		r.sent.Store(true)
+	}
 	resp, err := s.httpUpstream.Do(req, proxy, a.ID, a.Concurrency)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
@@ -111,9 +115,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 // CanStartMessagesWaitStream is queried only on the first pre-selection heartbeat.
 // A Cell may return a protocol status and operation ID; committing 200 before
 // selection makes it impossible to relay either. Ordinary groups keep their ping.
-func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *APIKey, model string) bool {
+func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *APIKey, model, session string) bool {
 	if s.cellPins != nil && key.GroupID != nil {
-		dedicated, err := s.cellPins.IsCellGroup(ctx, *key.GroupID)
+		dedicated, err := s.HasCellGroup(ctx, key.GroupID, session)
 		return err == nil && !dedicated
 	}
 	platform, forced, err := s.resolvePlatform(ctx, key.GroupID, key.Group, model)
@@ -151,19 +155,47 @@ func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *A
 }
 
 func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context, a *Account, p *ParsedRequest, start time.Time) (*ForwardResult, error) {
-	resp, err := s.requestCell(ctx, c, a, p.Body.Bytes(), "/v1/messages")
+	if err := s.validateCellDispatch(p, a, c.Request.Header, false); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": ErrCellUnavailable.Error()}})
+		return nil, ErrCellResponseWritten
+	}
+	resp, err := s.requestCell(ctx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		// Only a definite request refusal can discard a fresh reservation. A 409
+		// means the Cell itself reports busy; never infer that run is finished.
+		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 {
+			_ = s.finishCellPost(ctx, p.CellRoute, true)
+		}
 		if err := s.writeCellJSON(ctx, c, a, resp); err != nil {
 			return nil, err
 		}
 		return nil, ErrCellResponseWritten
 	}
+	if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
+		return nil, ErrCellUnavailable
+	}
 	if p.OnUpstreamAccepted != nil {
 		p.OnUpstreamAccepted()
 	}
-	return s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
+	result, err := s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
+	if err == nil && c.GetBool(cellTerminalKey) {
+		if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+			slog.Warn("cell_terminal_hold_release_failed", "account_id", a.ID)
+		}
+	}
+	return result, err
+}
+
+const cellTerminalKey = "tool_gateway_terminal_observed"
+
+func cellEndsTurn(reason string) bool {
+	switch reason {
+	case "end_turn", "max_tokens", "stop_sequence", "refusal", "model_context_window_exceeded":
+		return true
+	}
+	return false
 }

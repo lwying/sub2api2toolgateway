@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,7 +25,9 @@ import (
 
 type cellHTTPRecorder struct {
 	service.HTTPUpstream
-	calls [2]atomic.Int32
+	calls         [2]atomic.Int32
+	mode          atomic.Int32
+	stream, count atomic.Bool
 }
 
 func (u *cellHTTPRecorder) Do(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
@@ -35,7 +38,28 @@ func (u *cellHTTPRecorder) Do(r *http.Request, _ string, _ int64, _ int) (*http.
 	u.calls[i].Add(1)
 	h := http.Header{}
 	h.Set("X-Request-Id", uuid.NewString())
-	return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"type":"message","model":"claude-sonnet-4.5","usage":{"input_tokens":3,"output_tokens":1}}`))}, nil
+	reason := "end_turn"
+	status := 200
+	switch u.mode.Load() {
+	case 1:
+		reason = "tool_use"
+	case 2:
+		return nil, errors.New("fixture transport unavailable")
+	case 3:
+		status = 503
+	case 4:
+		status = 409
+	}
+	body := fmt.Sprintf(`{"type":"message","stop_reason":%q,"model":"claude-sonnet-4.5","usage":{"input_tokens":3,"output_tokens":1}}`, reason)
+	if u.stream.Load() {
+		h.Set("Content-Type", "text/event-stream")
+		body = fmt.Sprintf(`data: {"type":"message_delta","delta":{"stop_reason":%q}}
+
+data: {"type":"message_stop"}
+
+`, reason)
+	}
+	return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	ctx := context.Background()
@@ -60,9 +84,10 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	for i := range 2 {
 		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"base_url": "https://cell.example", "api_key": fmt.Sprintf("fixture-%d", i)}})
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
+		admitFixtureCell(t, a.ID)
 		ids[a.ID] = i
 	}
-	session := uuid.NewString()
+	session := strings.Repeat("x",220)+uuid.NewString() // exact 256-byte Cell wire limit
 	post := func(id, role string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -116,6 +141,6 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	require.EqualValues(t, 2, up.calls[i].Load())
 	require.EqualValues(t, 0, up.calls[1-i].Load())
 	var n int
-	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM usage_logs WHERE user_id=$1`, user.ID).Scan(&n))
+	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM usage_logs WHERE user_id=$1 AND session_id=$2`, user.ID,session).Scan(&n))
 	require.Equal(t, 2, n)
 }

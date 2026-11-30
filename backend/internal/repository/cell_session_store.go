@@ -37,6 +37,9 @@ func (s *cellPinStore) cache(ctx context.Context, k service.CellSessionKey, id i
 	ms := exp.UnixMilli()
 	return cacheCellPin.Run(ctx, s.redis, []string{pinKey(k)}, fmt.Sprintf("%d:%d:%d", k.User, id, ms), ms).Err()
 }
+
+// Lookup returns a confirmed route. A provisional hold reports busy, never a
+// reusable binding, until first response acceptance or explicit reconciliation.
 func (s *cellPinStore) Lookup(ctx context.Context, k service.CellSessionKey) (int64, error) {
 	v, err := s.redis.Get(ctx, pinKey(k)).Result()
 	if err == nil {
@@ -63,7 +66,19 @@ func (s *cellPinStore) Lookup(ctx context.Context, k service.CellSessionKey) (in
 		ON b.group_id=$1 AND b.session_id=$2 AND b.user_id=o.user_id AND b.expires_at>clock_timestamp()
 		WHERE o.session_digest=$3`, k.Group, k.ID, digest[:]).Scan(&owner, &route, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+		// A first POST in another group may still be in flight (no permanent
+		// owner yet). Do not allocate or resend while its outcome is unknown.
+		err = s.db.QueryRowContext(ctx, `SELECT user_id FROM tool_gateway_run_holds WHERE session_digest=$1`, digest[:]).Scan(&owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if owner != k.User {
+			return 0, service.ErrCellSessionOwner
+		}
+		return 0, service.ErrCellBusy
 	}
 	if err != nil {
 		return 0, err
@@ -79,57 +94,41 @@ func (s *cellPinStore) Lookup(ctx context.Context, k service.CellSessionKey) (in
 	}
 	return route.Int64, nil
 }
-func (s *cellPinStore) Claim(ctx context.Context, k service.CellSessionKey, candidate int64) (int64, error) {
-	// Commit global ownership and the group route together *before* forwarding.
-	// A cache write is only a projection; it cannot pick a different winner.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+
+// Reuse one predicate in both mode detection and ordinary-candidate exclusions.
+// Keep its bool/Anthropic/API-key semantics identical to Account.IsToolGateway.
+const sqlCellMember = `(a.platform='anthropic' AND a.type='apikey' AND COALESCE(a.extra @> '{"tool_gateway_mode":true}'::jsonb,false))`
+
+func (s *cellPinStore) GroupMode(ctx context.Context, group int64, session string) (service.CellGroupMode, error) {
+	var cells, ordinary, route bool
+	err := s.db.QueryRowContext(ctx, `WITH members AS (SELECT `+sqlCellMember+` AS cell FROM accounts a JOIN account_groups g ON g.account_id=a.id WHERE g.group_id=$1 AND a.deleted_at IS NULL)
+ SELECT EXISTS(SELECT 1 FROM members WHERE cell),EXISTS(SELECT 1 FROM members WHERE NOT cell), EXISTS(SELECT 1 FROM tool_gateway_session_bindings WHERE group_id=$1 AND session_id=$2 AND expires_at>now()) OR EXISTS(SELECT 1 FROM tool_gateway_run_holds WHERE group_id=$1 AND session_digest=sha256(convert_to($2,'UTF8')))`, group, session).Scan(&cells, &ordinary, &route)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	digest := sha256.Sum256([]byte(k.ID))
-	if _, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_session_owners(session_digest,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, digest[:], k.User); err != nil {
-		return 0, err
+	if route || cells && !ordinary {
+		return service.CellGroupDedicated, nil
 	}
-	var owner int64
-	if err = tx.QueryRowContext(ctx, `SELECT user_id FROM tool_gateway_session_owners WHERE session_digest=$1`, digest[:]).Scan(&owner); err != nil {
-		return 0, err
+	if cells {
+		return service.CellGroupMixed, nil
 	}
-	if owner != k.User {
-		return 0, service.ErrCellSessionOwner
-	}
-	var exp time.Time
-	winner := candidate
-	err = tx.QueryRowContext(ctx, `INSERT INTO tool_gateway_session_bindings AS b(group_id,session_id,user_id,account_id,expires_at)
-		VALUES($1,$2,$3,$4,clock_timestamp()+interval '720 hours') ON CONFLICT(group_id,session_id) DO UPDATE
-		SET account_id=excluded.account_id, expires_at=excluded.expires_at,created_at=now(),updated_at=now()
-		WHERE b.user_id=excluded.user_id AND b.expires_at<=clock_timestamp() RETURNING expires_at`, k.Group, k.ID, k.User, candidate).Scan(&exp)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = tx.QueryRowContext(ctx, `SELECT account_id,expires_at FROM tool_gateway_session_bindings WHERE group_id=$1 AND session_id=$2 AND user_id=$3 AND expires_at>clock_timestamp()`, k.Group, k.ID, k.User).Scan(&winner, &exp)
-	}
-	if err != nil {
-		return 0, err
-	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
-	if err = s.cache(ctx, k, winner, exp); err != nil {
-		return 0, err
-	}
-	return winner, nil
+	return service.CellGroupOrdinary, nil
 }
-func (s *cellPinStore) Renew(ctx context.Context, k service.CellSessionKey, id int64) error {
-	var exp time.Time
-	err := s.db.QueryRowContext(ctx, `UPDATE tool_gateway_session_bindings SET expires_at=clock_timestamp()+interval '720 hours',updated_at=clock_timestamp() WHERE group_id=$1 AND session_id=$2 AND user_id=$3 AND account_id=$4 AND expires_at>clock_timestamp() RETURNING expires_at`, k.Group, k.ID, k.User, id).Scan(&exp)
+func (s *cellPinStore) CellIDs(ctx context.Context, group int64) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id FROM accounts a JOIN account_groups g ON g.account_id=a.id WHERE g.group_id=$1 AND a.deleted_at IS NULL AND `+sqlCellMember, group)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return s.cache(ctx, k, id, exp)
-}
-func (s *cellPinStore) IsCellGroup(ctx context.Context, group int64) (bool, error) {
-	var yes bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_groups ag JOIN accounts a ON ag.account_id=a.id WHERE ag.group_id=$1 AND a.deleted_at IS NULL AND a.platform='anthropic' AND a.type='apikey' AND a.extra @> '{"tool_gateway_mode":true}'::jsonb) OR EXISTS(SELECT 1 FROM tool_gateway_session_bindings WHERE group_id=$1 AND expires_at>now())`, group).Scan(&yes)
-	return yes, err
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 func (s *cellPinStore) Prune(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM tool_gateway_session_bindings WHERE ctid IN (SELECT ctid FROM tool_gateway_session_bindings WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)`)

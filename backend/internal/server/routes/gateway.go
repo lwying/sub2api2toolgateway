@@ -70,6 +70,9 @@ func RegisterGatewayRoutes(
 		return domain.UsesOpenAIGateway(getGroupPlatform(c))
 	}
 	countTokensHandler := func(c *gin.Context) {
+		if isOpenAIResponsesCompatibleGatewayPlatform(c) && !h.Gateway.AllowOtherMessagesPlatform(c) {
+			return
+		}
 		switch platform := getGroupPlatform(c); {
 		case platform == service.PlatformGrok:
 			h.OpenAIGateway.GrokCountTokens(c)
@@ -211,6 +214,9 @@ func RegisterGatewayRoutes(
 		// /v1/messages: auto-route based on group platform
 		gateway.POST("/messages", func(c *gin.Context) {
 			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
+				if !h.Gateway.AllowOtherMessagesPlatform(c) {
+					return
+				}
 				h.OpenAIGateway.Messages(c)
 				return
 			}

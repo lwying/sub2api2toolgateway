@@ -31,7 +31,12 @@ func TestCellSessionRequestContract(t *testing.T) {
 			require.Equal(t, original, raw)
 		})
 	}
-	for _, values := range [][]string{nil, {""}, {" leading"}, {"a\tb"}, {"a", "a"}, {strings.Repeat("x", 257)}, {strings.Repeat("x", 256)}} {
+	h := http.Header{}
+	h.Set(claudeCodeSessionHeader, strings.Repeat("x", 256))
+	r, err := ParseCellSessionRequest(h, []byte(`{"messages":[]}`))
+	require.NoError(t, err)
+	require.Len(t, r.ID, 256)
+	for _, values := range [][]string{nil, {""}, {" leading"}, {"a\tb"}, {"a", "a"}, {strings.Repeat("x", 257)}} {
 		_, err := ParseCellSessionRequest(http.Header{"X-Claude-Code-Session-Id": values}, []byte(`{"messages":[]}`))
 		require.Error(t, err)
 	}

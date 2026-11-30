@@ -254,7 +254,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 1. 首先获取用户并发槽位
 	userSlots := *h.concurrencyHelper
-	userSlots.canStartWaitStream = func() bool { return h.gatewayService.CanStartMessagesWaitStream(c.Request.Context(), apiKey, reqModel) }
+	userSlots.canStartWaitStream = func() bool {
+		return h.gatewayService.CanStartMessagesWaitStream(c.Request.Context(), apiKey, reqModel, c.GetHeader("X-Claude-Code-Session-Id"))
+	}
 	userReleaseFunc, err := userSlots.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.user_slot_acquire_failed", zap.Error(err))
@@ -291,12 +293,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	defer inflightRelease()
 
-	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, reqModel)
+	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, reqModel, false)
 	if !ok {
 		return
 	}
 	if cellRoute != nil {
-		defer cellRoute.Selection.ReleaseFunc()
+		defer h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
 	}
 
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
@@ -921,6 +923,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// ===== 用户消息串行队列 END =====
 
 			if account.IsToolGateway() {
+				attemptParsedReq.CellRoute = cellRoute
 				if err := attemptParsedReq.UseCellBody(cellBody); err != nil {
 					h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid Cell request body")
 					return
@@ -1012,6 +1015,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				submit := h.submitUsageRecordTask
 				if account.IsToolGateway() {
 					sessionID = service.ClaudeCodeSessionIDFromHeader(c)
+					if cellRoute != nil {
+						sessionID = cellRoute.Key.ID
+					}
 					submit = h.submitMandatoryUsageRecordTask
 				}
 				channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
@@ -1203,11 +1209,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			submitForwardUsage(result)
-			if cellRoute != nil {
-				if err := h.gatewayService.RenewCellRoute(requestCtx, cellRoute); err != nil {
-					reqLog.Warn("gateway.cell_pin_renew_failed", zap.Int64("account_id", account.ID))
-				}
-			}
 			// 转发成功，会话槽保持既有空闲超时语义
 			upstreamServedSession = true
 			return
@@ -2321,13 +2322,13 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// 选择支持该模型的账号
-	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, parsedReq.Model)
+	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, parsedReq.Model, true)
 	if !ok {
 		return
 	}
 	var account *service.Account
 	if cellRoute != nil {
-		defer cellRoute.Selection.ReleaseFunc()
+		defer h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
 		account = cellRoute.Selection.Account
 	} else {
 		account, err = h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
@@ -2344,6 +2345,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	setOpsSelectedAccount(c, account.ID, account.Platform)
 
 	if account.IsToolGateway() {
+		parsedReq.CellRoute = cellRoute
 		if err := parsedReq.UseCellBody(cellBody); err != nil {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid Cell request body")
 			return
@@ -2358,11 +2360,6 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 		}
 		return
-	}
-	if cellRoute != nil && c.Writer.Status() >= 200 && c.Writer.Status() < 300 {
-		if err := h.gatewayService.RenewCellRoute(c.Request.Context(), cellRoute); err != nil {
-			reqLog.Warn("gateway.cell_pin_renew_failed", zap.Int64("account_id", account.ID))
-		}
 	}
 }
 

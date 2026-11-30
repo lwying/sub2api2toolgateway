@@ -23,10 +23,24 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return fmt.Errorf("parse request: empty request")
 	}
 	if account.IsToolGateway() {
-		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens")
+		if err := s.validateCellDispatch(parsed, account, c.Request.Header, true); err != nil {
+			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
+			return err
+		}
+		// count_tokens cannot start a Run. Always release its own first reservation,
+		// even on a transport error; it can never delete a Messages fence.
+		if parsed.CellRoute != nil && parsed.CellRoute.post.New {
+			defer s.finishCellPost(ctx, parsed.CellRoute, false)
+		}
+		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens", parsed.CellRoute)
 		if err == nil {
 			defer resp.Body.Close()
-			err = s.writeCellJSON(ctx, c, account, resp)
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				err = s.acceptCellPost(ctx, parsed.CellRoute)
+			}
+			if err == nil {
+				err = s.writeCellJSON(ctx, c, account, resp)
+			}
 		}
 		if err != nil && !c.Writer.Written() {
 			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Node Ingress request failed")

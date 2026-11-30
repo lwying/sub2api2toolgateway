@@ -25,7 +25,7 @@ func ParseCellSessionRequest(header http.Header, body []byte) (CellSessionReques
 		return CellSessionRequest{}, errors.New("exactly one conversation identifier is required")
 	}
 	id := ids[0]
-	if id == "" || !utf8.ValidString(id) || len(id) > 256 || utf8.RuneCountInString(id) > 255 || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
+	if id == "" || !utf8.ValidString(id) || len(id) > 256 || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
 		return CellSessionRequest{}, errors.New("invalid conversation identifier")
 	}
 	r := CellSessionRequest{ID: id}

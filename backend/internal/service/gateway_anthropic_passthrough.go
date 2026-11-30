@@ -420,6 +420,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
+	cellReason := ""
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -552,6 +553,17 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
+				if account.IsToolGateway() {
+					switch gjson.Get(trimmed, "type").String() {
+					case "message_delta":
+						if v := gjson.Get(trimmed, "delta.stop_reason"); v.Exists() {
+							cellReason = v.String()
+							c.Set(cellTerminalKey, false)
+						}
+					case "message_stop":
+						c.Set(cellTerminalKey, cellEndsTurn(cellReason))
+					}
+				}
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
@@ -849,6 +861,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		}
 	}
 
+	if account.IsToolGateway() {
+		c.Set(cellTerminalKey, gjson.GetBytes(body, "type").String() == "message" && cellEndsTurn(gjson.GetBytes(body, "stop_reason").String()))
+	}
 	usage := parseClaudeUsageFromResponseBody(body)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)

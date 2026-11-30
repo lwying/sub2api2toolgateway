@@ -4,12 +4,31 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
-func (h *GatewayHandler) selectCellRoute(c *gin.Context, key *service.APIKey, body []byte, model string) (*service.CellRoute, bool) {
-	r, err := h.gatewayService.RouteCell(c.Request.Context(), key, c.Request.Header, body, model)
+// AllowOtherMessagesPlatform is called before the public router dispatches to a
+// different protocol handler. A reconfigured pinned group must fail closed.
+func (h *GatewayHandler) AllowOtherMessagesPlatform(c *gin.Context) bool {
+	if h == nil || h.gatewayService == nil {
+		return true
+	}
+	key, ok := middleware.GetAPIKeyFromContext(c)
+	if !ok || key == nil {
+		return true
+	}
+	dedicated, err := h.gatewayService.HasCellGroup(c.Request.Context(), key.GroupID, c.GetHeader("X-Claude-Code-Session-Id"))
+	if err != nil || dedicated {
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
+		return false
+	}
+	return true
+}
+
+func (h *GatewayHandler) selectCellRoute(c *gin.Context, key *service.APIKey, body []byte, model string, count bool) (*service.CellRoute, bool) {
+	r, err := h.gatewayService.RouteCell(c.Request.Context(), key, c.Request.Header, body, model, count)
 	if err == nil {
 		return r, true
 	}

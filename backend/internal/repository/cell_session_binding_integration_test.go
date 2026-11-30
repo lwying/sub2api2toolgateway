@@ -16,65 +16,82 @@ import (
 
 // A cache eviction must not reassign the session. Neither a different customer
 // nor an obsolete account may extend the winner's lifetime.
+func admitFixtureCell(t *testing.T, id int64) {
+	t.Helper()
+	_, err := integrationDB.Exec(`INSERT INTO tool_gateway_cell_admissions(account_id,target_digest) SELECT id,tool_gateway_target_digest(credentials,extra) FROM accounts WHERE id=$1`, id)
+	require.NoError(t, err)
+}
 func TestCellSessionPersistentWinner(t *testing.T) {
+	l := newCellRoutingLab(t)
 	ctx := context.Background()
 	s := NewCellPinStore(integrationDB, integrationRedis)
-	k := service.CellSessionKey{Group: 42, User: 73, ID: uuid.NewString()}
-	cacheKey := "tg_pin:42:" + k.ID
+	k := service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()}
+	cacheKey := pinKey(k)
+	// Race two different physical cells for one session. No durable owner or
+	// hot route is published by a provisional attempt. Exactly one may dispatch.
+	posts := make([]service.CellPost, 8)
+	for i := range posts {
+		id := l.ids[i%2]
+		var hash []byte
+		require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, id).Scan(&hash))
+		posts[i] = service.CellPost{Key: k, Account: id, Target: [32]byte(hash), Fence: uuid.NewString(), New: true}
+	}
 	var wg sync.WaitGroup
-	winners := make(chan int64, 8)
-	errs := make(chan error, 8)
-	for i := range 8 {
+	errs := make([]error, len(posts))
+	for i := range posts {
 		wg.Add(1)
-		go func() { defer wg.Done(); id, err := s.Claim(ctx, k, int64(200+i)); winners <- id; errs <- err }()
+		go func() { defer wg.Done(); errs[i] = s.Begin(ctx, posts[i], false) }()
 	}
 	wg.Wait()
-	close(winners)
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
-	}
-	var winner int64
-	for id := range winners {
-		if winner == 0 {
-			winner = id
+	var p service.CellPost
+	wins := 0
+	for i, err := range errs {
+		if err == nil {
+			wins++
+			p = posts[i]
+		} else {
+			require.ErrorIs(t, err, service.ErrCellBusy)
 		}
-		require.Equal(t, winner, id)
 	}
-	require.Positive(t, winner)
-	pTTL, err := integrationRedis.PTTL(ctx, cacheKey).Result()
-	require.NoError(t, err)
-	require.InDelta(t, (30 * 24 * time.Hour).Seconds(), pTTL.Seconds(), 5)
-	require.Error(t, s.Renew(ctx, k, winner+1000))
+	require.Equal(t, 1, wins)
+	require.Zero(t, integrationRedis.Exists(ctx, cacheKey).Val())
+	require.NoError(t, s.Accept(ctx, p))
+	require.NoError(t, s.Finish(ctx, p, false))
+	winner := p.Account
 	get := func() time.Time {
 		var exp time.Time
 		require.NoError(t, integrationDB.QueryRow(`SELECT expires_at FROM tool_gateway_session_bindings WHERE group_id=$1 AND session_id=$2`, k.Group, k.ID).Scan(&exp))
 		return exp
 	}
 	first := get()
-	require.WithinDuration(t, time.Now().Add(30*24*time.Hour), first, 5*time.Second)
+	require.WithinDuration(t, time.Now().Add(720*time.Hour), first, 5*time.Second)
+	require.InDelta(t, (720 * time.Hour).Seconds(), integrationRedis.PTTL(ctx, cacheKey).Val().Seconds(), 5)
 	for _, cold := range []bool{false, true} {
 		if cold {
 			require.NoError(t, integrationRedis.Del(ctx, cacheKey).Err())
 		}
-		other := k
-		other.User++
-		id, err := s.Lookup(ctx, other)
+		other := p
+		other.Key.User++
+		other.New = false
+		other.Fence = uuid.NewString()
+		id, err := s.Lookup(ctx, other.Key)
 		require.ErrorIs(t, err, service.ErrCellSessionOwner)
 		require.Zero(t, id)
-		_, err = s.Claim(ctx, other, 333)
-		require.ErrorIs(t, err, service.ErrCellSessionOwner)
-		require.Error(t, s.Renew(ctx, other, winner))
+		require.ErrorIs(t, s.Begin(ctx, other, true), service.ErrCellSessionOwner)
 		require.Equal(t, first, get())
 		id, err = s.Lookup(ctx, k)
 		require.NoError(t, err)
 		require.Equal(t, winner, id)
 		require.EqualValues(t, 1, integrationRedis.Exists(ctx, cacheKey).Val())
 	}
-	require.NoError(t, s.Renew(ctx, k, winner))
+	p.New = false
+	p.Fence = uuid.NewString()
+	require.NoError(t, s.Begin(ctx, p, true))
+	require.NoError(t, s.Accept(ctx, p))
 	require.True(t, get().After(first))
+	require.NoError(t, s.Finish(ctx, p, false))
 	require.NoError(t, integrationRedis.Del(ctx, cacheKey).Err())
-	_, err = integrationDB.Exec(`UPDATE tool_gateway_session_bindings SET expires_at=now()-interval '1 second' WHERE group_id=$1 AND session_id=$2`, k.Group, k.ID)
+	_, err := integrationDB.Exec(`UPDATE tool_gateway_session_bindings SET expires_at=now()-interval '1 second' WHERE group_id=$1 AND session_id=$2`, k.Group, k.ID)
 	require.NoError(t, err)
 	id, err := s.Lookup(ctx, k)
 	require.NoError(t, err)
