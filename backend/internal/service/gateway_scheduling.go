@@ -64,6 +64,11 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 		// 无分组时只使用原生 anthropic 平台
 		platform = PlatformAnthropic
 	}
+	var filterErr error
+	excludedIDs, filterErr = s.ordinaryExclusions(ctx, groupID, excludedIDs)
+	if filterErr != nil {
+		return nil, filterErr
+	}
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
@@ -113,6 +118,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	// 检查 Claude Code 客户端限制（可能会替换 groupID 为降级分组）
 	group, groupID, err := s.checkClaudeCodeRestriction(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	excludedIDs, err = s.ordinaryExclusions(ctx, groupID, excludedIDs)
 	if err != nil {
 		return nil, err
 	}

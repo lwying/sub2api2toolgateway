@@ -250,6 +250,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
 	}
 
+	return s.finishAnthropicPassthrough(ctx, c, account, input, resp)
+}
+
+// Both API-key transports use the same response parser and billing result.
+func (s *GatewayService) finishAnthropicPassthrough(ctx context.Context, c *gin.Context, account *Account, input anthropicPassthroughForwardInput, resp *http.Response) (*ForwardResult, error) {
+	var err error
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
@@ -414,6 +420,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
+	cellReason := ""
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -546,6 +553,18 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
+				if account.IsToolGateway() {
+					switch gjson.Get(trimmed, "type").String() {
+					case "message_delta":
+						if v := gjson.Get(trimmed, "delta.stop_reason"); v.Exists() {
+							cellReason = v.String()
+							c.Set(cellTerminalKey, false)
+						}
+					case "message_stop":
+						c.Set(cellTerminalKey, cellEndsTurn(cellReason))
+						c.Set(cellToolWaitKey, cellReason == "tool_use")
+					}
+				}
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
@@ -836,10 +855,19 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		var raw json.RawMessage
 		if err := json.Unmarshal(body, &raw); err != nil {
+			if account.IsToolGateway() {
+				return nil, errors.New("invalid Node Ingress response")
+			}
 			return nil, invalidNonStreamingJSONFailoverError(ctx, s.rateLimitService, resp, account, body, err)
 		}
 	}
 
+	if account.IsToolGateway() {
+		message := gjson.GetBytes(body, "type").String() == "message"
+		reason := gjson.GetBytes(body, "stop_reason").String()
+		c.Set(cellTerminalKey, message && cellEndsTurn(reason))
+		c.Set(cellToolWaitKey, message && reason == "tool_use")
+	}
 	usage := parseClaudeUsageFromResponseBody(body)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)

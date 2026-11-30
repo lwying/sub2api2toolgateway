@@ -318,6 +318,17 @@ func normalizeClaudeCodeLongContextModel(model string) string {
 // parseGatewayRequestBody 只做标量和 raw range 轻量解析，不恢复 system/messages 对象图。
 // validate 为 false 时要求调用方已经确认 body 是合法 JSON（见 ParseGatewayRequestValidated）。
 func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bool) error {
+	return parseGatewayBody(parsed, protocol, validate, true)
+}
+
+// UseCellBody installs the original JSON and rebuilds its derived fields without
+// applying provider model-name rewrites. The Cell owns the wire protocol.
+func (p *ParsedRequest) UseCellBody(body []byte) error {
+	p.Body = NewRequestBodyRef(body)
+	return parseGatewayBody(p, domain.PlatformAnthropic, true, false)
+}
+
+func parseGatewayBody(parsed *ParsedRequest, protocol string, validate, normalizeModel bool) error {
 	if parsed == nil || parsed.Body == nil {
 		return fmt.Errorf("empty request body")
 	}
@@ -341,7 +352,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 			return fmt.Errorf("invalid model field type")
 		}
 		parsed.Model = strings.Clone(fields.model.String())
-		if protocol == domain.PlatformAnthropic {
+		if normalizeModel && protocol == domain.PlatformAnthropic {
 			normalizedModel := normalizeClaudeCodeLongContextModel(parsed.Model)
 			if normalizedModel != parsed.Model {
 				normalizedBody, err := sjson.SetBytes(bodyBytes, "model", normalizedModel)
@@ -425,6 +436,8 @@ func DescribeInvalidJSON(body []byte) error {
 // 2. 将解析结果 ParsedRequest 传递给 Service 层
 // 3. 避免重复 json.Unmarshal，减少 CPU 和内存开销
 type ParsedRequest struct {
+	// CellRoute is server-created routing authorization, never populated from JSON.
+	CellRoute       *CellRoute
 	Body            *RequestBodyRef // 原始请求体引用（保留用于转发）；替换内容请走 ReplaceBody
 	Model           string          // 请求的模型名称
 	Stream          bool            // 是否为流式请求

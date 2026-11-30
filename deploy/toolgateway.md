@@ -1,0 +1,31 @@
+# ToolGateway cell admission and recovery
+
+ToolGateway is opt-in for Anthropic API-key accounts. The configured HTTPS Node Ingress origin, `extra.cell_id`, and Cell API key together identify the destination. The customer key is **not** the Cell key. A dedicated group has Cell members and no ordinary members. A mixed group sends new traffic to ordinary accounts; existing Cell routes stay pinned. No group fallback authorizes a Cell POST.
+
+## Before enabling a Cell
+
+1. Drain the old gateway and stop all writers that do not enforce session ownership. Apply the normal migrations. Admission is **empty by default**, including on upgrade. Older versions did not record authoritative native-history owners. Usage logs, an empty cache and missing billing records are not proof that a volume is clean.
+2. Identify the specific node, Cell, bound key and history volume through the private administrative plane. Admit only a fresh/verified-empty volume, or one whose retained sessions have been authoritatively reconciled to the same customer ownership records. If that proof is unavailable, keep the account disabled and use a clean Cell. Do not remove old history to make a check pass. Do not register aliases of one Cell as separate destinations.
+3. As an authorized database operator, explicitly register the **one reviewed account**, not its group or the whole installation. In the parameterized SQL below, `$1` is that account's numeric ID. The database computes the digest without returning credentials. Expect one inserted row; zero means no new admission was made.
+
+```sql
+INSERT INTO tool_gateway_cell_admissions(account_id, target_digest)
+SELECT id, tool_gateway_target_digest(credentials, extra)
+FROM accounts
+WHERE id = $1 AND deleted_at IS NULL AND platform = 'anthropic' AND type = 'apikey'
+  AND extra @> '{"tool_gateway_mode":true}'::jsonb
+  AND coalesce(extra->>'cell_id','') <> '' AND coalesce(credentials->>'api_key','') <> ''
+  AND coalesce(credentials->>'base_url','') <> ''
+ON CONFLICT DO NOTHING;
+```
+
+Editing the origin, Cell ID or Cell key invalidates the match. Do not update an old route to point at a newly configured destination. Provision a separately verified account/Cell; a session pinned to the unavailable old destination must not follow it. A known same-Cell credential rotation still requires explicit reconciliation rather than silently treating a new key as equivalent.
+
+## What persists
+
+- Before a first POST goes out, PostgreSQL reserves the session digest and destination. The reservation is **not** a renewable route or a permanent customer claim. On a successful upstream response the gateway commits permanent customer ownership and the 30-day group route before exposing response content, then fills Redis. A first `count_tokens` refusal does not create either record. A committed route survives Redis eviction. There is no distributed SQL/Redis transaction.
+- HTTP concurrency slots are distinct from Run occupancy. A `tool_use`, truncated stream, missing stop reason, or a lost Messages response does not prove that the Cell has stopped. Such a hold bars new sessions, persists across process restarts and Redis loss, and has no automatic timeout. The admitted original session with a confirmed binding may continue on the same Cell. A successful terminal JSON response, or an SSE terminal stop reason followed by `message_stop`, releases only the matching POST fence. Counting tokens never releases a Messages hold.
+- For an unconfirmed first request with an unknown outcome, do not resend just because no lasting route exists. For outages, retire/drain the Cell, then use the private Node Admin/Cell controls to establish the exact run/owner outcome. If native history was created, reconcile its customer ownership **before** releasing a provisional hold. Do not infer termination from age, HTTP disconnect, or Redis TTL. If no authoritative outcome can be established, keep the hold and use a different clean Cell for a new conversation.
+- After verified termination, an authorized operator may remove **only the inspected hold**, with the Cell offline and its admission disabled while reconciling. Match `account_id`, `target_digest` and `fence` exactly (e.g. `DELETE FROM tool_gateway_run_holds WHERE account_id=$1 AND target_digest=$2 AND fence=$3::uuid`); zero rows means the inspected state changed: stop, do not broaden the predicate. Leave `tool_gateway_session_owners` intact. Do not perform bulk releases or flush Redis. Re-admission requires the same checks above.
+
+Rollback to an older binary removes these protections. Drain and disable the channels before rollback; keep the tables and volumes. A code merge or successful fixture test does not deploy, register, or qualify any real Cell.

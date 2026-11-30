@@ -22,6 +22,31 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return fmt.Errorf("parse request: empty request")
 	}
+	if account.IsToolGateway() {
+		if err := s.validateCellDispatch(parsed, account, c.Request.Header, true); err != nil {
+			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
+			return err
+		}
+		// count_tokens cannot start a Run. Always release its own first reservation,
+		// even on a transport error; it can never delete a Messages fence.
+		if parsed.CellRoute != nil && parsed.CellRoute.post.New {
+			defer s.finishCellPost(ctx, parsed.CellRoute, false)
+		}
+		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens", parsed.CellRoute)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				err = s.acceptCellPost(ctx, parsed.CellRoute)
+			}
+			if err == nil {
+				err = s.writeCellJSON(ctx, c, account, resp)
+			}
+		}
+		if err != nil && !c.Writer.Written() {
+			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Node Ingress request failed")
+		}
+		return err
+	}
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
 	// 凭据只能走其他协议的 OAuth 账号同理，且必须在取 token、建请求之前拦下。

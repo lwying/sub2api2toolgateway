@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -781,6 +782,18 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 
 	// 缓存未命中或需要重建，创建新客户端
 	transport, err := buildUpstreamTransport(settings, parsedProxy, protocolMode)
+	if err == nil && profile == service.HTTPUpstreamProfileToolGateway && s.cfg != nil && s.cfg.Gateway.ToolGatewayCAFile != "" {
+		var pem []byte
+		pem, err = os.ReadFile(s.cfg.Gateway.ToolGatewayCAFile)
+		if err == nil {
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(pem) {
+				err = errors.New("invalid Node Ingress CA bundle")
+			} else {
+				transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+			}
+		}
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("build transport: %w", err)
@@ -1070,6 +1083,9 @@ func (s *httpUpstreamService) resolveOpenAIHTTP2Settings() openAIHTTP2Settings {
 }
 
 func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL) string {
+	if profile == service.HTTPUpstreamProfileToolGateway {
+		return string(profile)
+	} // Separate trust domain even under proxy-only pooling.
 	if profile == service.HTTPUpstreamProfileLongStream {
 		return upstreamProtocolModeLongStreamH2
 	}

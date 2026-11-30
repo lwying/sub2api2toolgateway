@@ -332,6 +332,23 @@ function mountModal(account = buildAccount(), renderGroupSelector = false) {
 }
 
 describe('EditAccountModal', () => {
+  it('edits and disables a ToolGateway without erasing other channel metadata', async () => {
+    const account = { ...buildAccount(), platform: 'anthropic', extra: {tool_gateway_mode:true,cell_id:'cell-01',keep:'yes'} }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="tool-gateway-cell"]').element.value).toBe('cell-01')
+    await wrapper.get('[data-testid="tool-gateway-cell"]').setValue('cell-02')
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].extra).toMatchObject({cell_id:'cell-02',tool_gateway_mode:true,keep:'yes'})
+    await wrapper.get('[data-testid="tool-gateway-mode"]').setValue(false)
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].extra).not.toHaveProperty('tool_gateway_mode')
+    wrapper.unmount()
+  })
   beforeEach(() => {
     authIsSimpleMode.value = true
   })

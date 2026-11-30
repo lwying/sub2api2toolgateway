@@ -2390,6 +2390,7 @@
         </template>
       </section>
 
+      <ToolGatewayFields v-if="account?.platform === 'anthropic' && account?.type === 'apikey'" v-model:enabled="toolGatewayEnabled" v-model:cell="cellId" />
       <!-- Anthropic API Key 自动透传开关 -->
       <div
         v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
@@ -3404,6 +3405,7 @@
 </template>
 
 <script setup lang="ts">
+import ToolGatewayFields from './ToolGatewayFields.vue'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -4206,6 +4208,8 @@ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
+const toolGatewayEnabled = ref(false)
+const cellId = ref('')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
@@ -4789,6 +4793,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     }
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
+    toolGatewayEnabled.value = extra?.tool_gateway_mode === true
+    cellId.value = typeof extra?.cell_id === 'string' ? extra.cell_id : ''
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
     anthropicAPIKeyAuthScheme.value = extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
       ? 'authorization_bearer'
@@ -5737,6 +5743,11 @@ const handleSubmit = async () => {
     // For apikey type, handle credentials update
     if (props.account.type === 'apikey') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
+      const isCell = props.account.platform === 'anthropic' && toolGatewayEnabled.value
+      if (isCell && (!editBaseUrl.value.trim() || editBaseUrl.value.trim().replace(/\/+$/, '') === 'https://api.anthropic.com')) {
+        appStore.showError('ToolGateway: Node Ingress HTTPS URL required')
+        return
+      }
       const newBaseUrl = editBaseUrl.value.trim() || defaultBaseUrl.value
       const shouldApplyModelMapping = !isOpenAIModelRestrictionDisabled.value
 
@@ -6246,6 +6257,13 @@ const handleSubmit = async () => {
     if (props.account.platform === 'anthropic' && props.account.type === 'apikey') {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
+      if (toolGatewayEnabled.value) {
+        newExtra.tool_gateway_mode = true
+        newExtra.cell_id = cellId.value
+      } else if (newExtra.tool_gateway_mode === true) {
+        delete newExtra.tool_gateway_mode
+        delete newExtra.cell_id
+      }
       if (anthropicPassthroughEnabled.value) {
         newExtra.anthropic_passthrough = true
       } else {

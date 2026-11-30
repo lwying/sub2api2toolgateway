@@ -1558,6 +1558,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 裁掉它们，透传账号在选号阶段会退回按(常为过期的)白名单判定并被误判为
 		// model_not_supported —— 转发阶段却仍按透传工作，表现为"单独测账号能通、
 		// 走网关报 no available accounts"。
+		// The user-slot wait heartbeat consults the candidate list before choosing a Cell.
+		"tool_gateway_mode",
 		"openai_passthrough",
 		"openai_oauth_passthrough",
 		// 透传账号显式开启按模型筛选后，候选过滤同样依赖本投影里的开关判定白名单。

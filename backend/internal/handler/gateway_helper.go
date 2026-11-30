@@ -168,6 +168,8 @@ type ConcurrencyHelper struct {
 	concurrencyService *service.ConcurrencyService
 	pingFormat         SSEPingFormat
 	pingInterval       time.Duration
+	// Optional request-local check before committing the first wait heartbeat.
+	canStartWaitStream func() bool
 }
 
 // NewConcurrencyHelper creates a new ConcurrencyHelper
@@ -415,6 +417,10 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 			}
 
 		case <-pingCh:
+			if !*streamStarted && h.canStartWaitStream != nil && !h.canStartWaitStream() {
+				pingCh = nil
+				continue
+			}
 			// Send ping to keep connection alive
 			if !*streamStarted {
 				c.Header("Content-Type", "text/event-stream")
