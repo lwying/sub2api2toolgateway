@@ -393,6 +393,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	c.Writer.Header().Del(agwBillableUsageHeader)
 
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
@@ -417,6 +418,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	usage := &ClaudeUsage{}
+	var agwBillableUsage *ClaudeUsage
+	skipBlankAfterAGWComment := false
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
@@ -550,6 +553,21 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
+			if account.IsToolGateway() {
+				if after, ok := strings.CutPrefix(line, agwBillableUsageSSEPrefix); ok {
+					if parsed := parseAGWBillableUsage(after); parsed != nil {
+						agwBillableUsage = parsed
+						*usage = *parsed
+					}
+					skipBlankAfterAGWComment = true
+					continue
+				}
+				if skipBlankAfterAGWComment && line == "" {
+					skipBlankAfterAGWComment = false
+					continue
+				}
+				skipBlankAfterAGWComment = false
+			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
@@ -563,6 +581,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					case "message_stop":
 						c.Set(cellTerminalKey, cellEndsTurn(cellReason))
 						c.Set(cellToolWaitKey, cellReason == "tool_use")
+					case "error":
+						c.Set(CellStreamErrorWrittenKey, true)
 					}
 				}
 				if anthropicStreamEventIsTerminal("", trimmed) {
@@ -572,11 +592,19 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				parseSSEUsagePassthrough(data, usage)
+				if agwBillableUsage == nil {
+					parseSSEUsagePassthrough(data, usage)
+				}
 			} else {
 				trimmed := strings.TrimSpace(line)
-				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
-					sawTerminalEvent = true
+				if strings.HasPrefix(trimmed, "event:") {
+					evName := strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+					if account.IsToolGateway() && strings.EqualFold(evName, "error") {
+						c.Set(CellStreamErrorWrittenKey, true)
+					}
+					if anthropicStreamEventIsTerminal(evName, "") {
+						sawTerminalEvent = true
+					}
 				}
 			}
 
@@ -875,8 +903,14 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 			return nil, err
 		}
 	}
+	if account.IsToolGateway() {
+		if billable := parseAGWBillableUsageHeader(ctx, resp.Header); billable != nil {
+			usage = billable
+		}
+	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	c.Writer.Header().Del(agwBillableUsageHeader)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"

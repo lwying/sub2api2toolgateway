@@ -650,7 +650,10 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 	}
 	u.Path = "/v1/messages"
 
-	authToken := strings.TrimSpace(account.GetCredential("api_key"))
+	authToken, err := account.resolveCellAPIKey(s.cfg)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 	if authToken == "" {
 		return s.sendErrorAndEnd(c, "No API key available")
 	}

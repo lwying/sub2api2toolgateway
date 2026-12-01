@@ -73,3 +73,83 @@ func TestToolGatewayUnknownResponseIsTerminal(t *testing.T) {
 		})
 	}
 }
+
+func TestToolGatewayBillsAbortedStreamAndMultiHopBillableUsage(t *testing.T) {
+	t.Run("22_36_07 aborted SSE stream with agw-billable-usage comment bills partial usage and strips comment", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		a := newAnthropicAPIKeyAccountForTest()
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+
+		sseBody := strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_abort","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}`,
+			``,
+			`: agw-billable-usage {"input_tokens":4,"output_tokens":1115,"cache_read_input_tokens":0,"cache_creation_input_tokens":126686}`,
+			``,
+			`event: error`,
+			`data: {"type":"error","error":{"type":"api_error","message":"turn_interrupted"}}`,
+			``,
+			``,
+		}, "\n")
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
+		res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
+			Model:  "claude-sonnet-5-5",
+			Stream: true,
+			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
+		})
+		require.Error(t, err)
+		require.NotNil(t, res, "aborted Cell stream that emitted agw-billable-usage must return billable ForwardResult")
+		require.Equal(t, 4, res.Usage.InputTokens)
+		require.Equal(t, 1115, res.Usage.OutputTokens)
+		require.Equal(t, 0, res.Usage.CacheReadInputTokens)
+		require.Equal(t, 126686, res.Usage.CacheCreationInputTokens)
+		require.NotContains(t, rec.Body.String(), "agw-billable-usage", "internal billing comment must not leak to client")
+		require.True(t, c.GetBool(CellStreamErrorWrittenKey), "Cell SSE error must mark stream error already written")
+	})
+
+	t.Run("22_36_17 non-streaming JSON with X-AGW-Billable-Usage bills multi-hop sum while keeping single-hop context usage", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		a := newAnthropicAPIKeyAccountForTest()
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+
+		jsonBody := `{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":1327,"cache_read_input_tokens":128131,"cache_creation_input_tokens":32984}}`
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":         []string{"application/json"},
+				"X-Agw-Billable-Usage": []string{`{"input_tokens":8,"output_tokens":1911,"cache_read_input_tokens":255057,"cache_creation_input_tokens":33585}`},
+			},
+			Body: io.NopCloser(strings.NewReader(jsonBody)),
+		}
+		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
+		res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
+			Model:  "claude-sonnet-5-5",
+			Stream: false,
+			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":false}`)),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 8, res.Usage.InputTokens)
+		require.Equal(t, 1911, res.Usage.OutputTokens)
+		require.Equal(t, 255057, res.Usage.CacheReadInputTokens)
+		require.Equal(t, 33585, res.Usage.CacheCreationInputTokens)
+		require.Empty(t, rec.Header().Get("X-Agw-Billable-Usage"), "internal billing header must not leak to client")
+		require.Contains(t, rec.Body.String(), `"cache_read_input_tokens":128131`, "client context window usage must stay single-hop")
+	})
+}
+
+func TestIsCellToollessSideRequest(t *testing.T) {
+	require.True(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":"Generate a short title"}]}`)))
+	require.True(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title"}]}`)))
+	require.False(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read file"}]}`)))
+	require.False(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)))
+}

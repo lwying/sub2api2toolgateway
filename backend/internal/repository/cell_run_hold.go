@@ -41,9 +41,10 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 		return err
 	}
 	// Recheck admission and current destination in the same transaction as the hold.
-	var admitted int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
- WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.status='active' AND (a.schedulable OR ($4 AND a.extra->>'sync_reason'='draining_inflight' AND EXISTS (SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$5 AND h.session_digest=$6 AND NOT h.provisional))) AND `+sqlCellMember+` FOR SHARE OF c,a,g`, p.Account, p.Key.Group, p.Target[:], bound && p.Continuation && !p.CountOnly, p.Key.User, d[:]).Scan(&admitted)
+	// Locking c FOR UPDATE serializes concurrent new-session holds against max_scopes.
+	var maxScopes int
+	err = tx.QueryRowContext(ctx, `SELECT GREATEST(1, CASE WHEN (a.extra->>'max_scopes') ~ '^[0-9]+$' THEN LEAST((a.extra->>'max_scopes')::int, 64) ELSE 1 END) FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
+ WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.status='active' AND (a.schedulable OR ($4 AND a.extra->>'sync_reason'='draining_inflight' AND EXISTS (SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$5 AND h.session_digest=$6 AND NOT h.provisional))) AND `+sqlCellMember+` FOR UPDATE OF c FOR SHARE OF a,g`, p.Account, p.Key.Group, p.Target[:], bound && p.Continuation && !p.CountOnly, p.Key.User, d[:]).Scan(&maxScopes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return service.ErrCellUnavailable
 	}
@@ -80,28 +81,37 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 	if bound && p.CountOnly {
 		return tx.Commit()
 	} // a read-only count must never replace a live Run fence
-	row, err := tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_holds(account_id,target_digest,group_id,user_id,session_digest,fence,provisional) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, !bound)
-	if err != nil {
-		return err
-	}
-	n, err := row.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		if !bound {
+
+	var existingProvisional bool
+	holdErr := tx.QueryRowContext(ctx, `SELECT provisional FROM tool_gateway_run_holds WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4 AND session_digest=$5 FOR UPDATE`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:]).Scan(&existingProvisional)
+	switch {
+	case holdErr == nil:
+		if !bound || existingProvisional {
 			return service.ErrCellBusy
 		}
-		var match int
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM tool_gateway_run_holds WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4 AND session_digest=$5 AND NOT provisional FOR UPDATE`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:]).Scan(&match)
-		if errors.Is(err, sql.ErrNoRows) {
+	case errors.Is(holdErr, sql.ErrNoRows):
+		var activeHolds int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds WHERE account_id=$1`, p.Account).Scan(&activeHolds); err != nil {
+			return err
+		}
+		if activeHolds >= maxScopes {
 			return service.ErrCellBusy
 		}
+		row, err := tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_holds(account_id,target_digest,group_id,user_id,session_digest,fence,provisional) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, !bound)
 		if err != nil {
 			return err
 		}
+		n, err := row.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return service.ErrCellBusy
+		}
+	default:
+		return holdErr
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_posts(fence,account_id) VALUES($1,$2)`, p.Fence, p.Account); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_posts(fence,account_id,session_digest) VALUES($1,$2,$3)`, p.Fence, p.Account, d[:]); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -128,7 +138,7 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
           fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
           terminal_seen=false,
           accepted_order=GREATEST(h.accepted_order,t.ordinal)
-          FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
+          FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellUnavailable
 		}
@@ -182,7 +192,7 @@ func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, ter
 		return err
 	}
 	var ordinal int64
-	err = tx.QueryRowContext(ctx, `DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h WHERE t.fence=$1 AND t.account_id=$2 AND h.account_id=t.account_id AND h.target_digest=$3 AND h.group_id=$4 AND h.user_id=$5 AND h.session_digest=$6 RETURNING t.ordinal`, p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:]).Scan(&ordinal)
+	err = tx.QueryRowContext(ctx, `DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h WHERE t.fence=$1 AND t.account_id=$2 AND t.session_digest=$6 AND h.account_id=t.account_id AND h.session_digest=t.session_digest AND h.target_digest=$3 AND h.group_id=$4 AND h.user_id=$5 RETURNING t.ordinal`, p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:]).Scan(&ordinal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -190,18 +200,18 @@ func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, ter
 		return err
 	}
 	if waiting {
-		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false WHERE account_id=$1`, p.Account)
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false WHERE account_id=$1 AND session_digest=$2`, p.Account, d[:])
 		if err != nil {
 			return err
 		}
 	}
 	if terminal {
-		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=true WHERE account_id=$1 AND fence=$2 AND accepted_order=$3`, p.Account, p.Fence, ordinal)
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=true WHERE account_id=$1 AND session_digest=$2 AND fence=$3 AND accepted_order=$4`, p.Account, d[:], p.Fence, ordinal)
 		if err != nil {
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE account_id=$1 AND target_digest=$2 AND (terminal_seen OR accepted_order=0 AND fresh_hold AND provisional) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id)`, p.Account, p.Target[:])
+	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE h.account_id=$1 AND h.target_digest=$2 AND h.session_digest=$3 AND (h.terminal_seen OR h.accepted_order=0 AND h.fresh_hold AND h.provisional) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id AND t.session_digest=h.session_digest)`, p.Account, p.Target[:], d[:])
 	if err != nil {
 		return err
 	}

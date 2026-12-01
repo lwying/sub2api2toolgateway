@@ -127,7 +127,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		return out, conflict()
 	}
 	if c.APIKey == "" { // Never project or re-save credentials for a notification.
-		_, err = tx.ExecContext(ctx, `UPDATE accounts SET schedulable=$2, extra=(extra-'sync_reason') || CASE WHEN $3::text='' THEN '{}'::jsonb ELSE jsonb_build_object('sync_reason',$3::text) END,updated_at=now() WHERE id=$1`, out.AccountID, out.Schedulable, c.Reason)
+		_, err = tx.ExecContext(ctx, `UPDATE accounts SET schedulable=$2, extra=(extra-'sync_reason') || CASE WHEN $3::text='' THEN '{}'::jsonb ELSE jsonb_build_object('sync_reason',$3::text) END || CASE WHEN $4::int>0 THEN jsonb_build_object('max_scopes',$4::int) ELSE '{}'::jsonb END,updated_at=now() WHERE id=$1`, out.AccountID, out.Schedulable, c.Reason, c.MaxScopes)
 		out.Action = "updated"
 	} else {
 		if cipher == nil {
@@ -151,6 +151,9 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		}
 		credJSON, _ := json.Marshal(cred)
 		extra := map[string]any{"node_id": b.NodeID, "cell_id": c.CellID, "tool_gateway_mode": true}
+		if c.MaxScopes > 0 {
+			extra["max_scopes"] = c.MaxScopes
+		}
 		if c.Reason != "" {
 			extra["sync_reason"] = c.Reason
 		}

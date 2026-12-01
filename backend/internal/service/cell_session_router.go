@@ -284,7 +284,7 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 					continue
 				}
 				healthy = true
-				slot, err := s.concurrencyService.AcquireAccountSlot(ctx, a.ID, 1)
+				slot, err := s.concurrencyService.AcquireAccountSlot(ctx, a.ID, max(1, latest.Concurrency))
 				if err != nil {
 					return nil, err
 				}

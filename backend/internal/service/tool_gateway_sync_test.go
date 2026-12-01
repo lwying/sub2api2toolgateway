@@ -37,10 +37,11 @@ func (r *captureSyncRepository) ApplyToolGatewaySync(ctx context.Context, b *Too
 	r.cipher = c
 	return &ToolGatewaySyncResult{NodeID: b.NodeID}, nil
 }
+
 func TestToolGatewaySyncValidatesBeforeStorage(t *testing.T) {
 	r := &captureSyncRepository{}
 	s := &adminServiceImpl{accountRepo: r, groupRepo: &toolGatewaySyncGroupRepo{groups: map[int64]*Group{7: {Platform: PlatformAnthropic}, 8: {Platform: PlatformOpenAI}}}, cfg: &config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32), EncryptionKeyConfigured: true}}}
-	valid := ToolGatewaySyncInput{SchemaVersion: 1, NodeID: "node-one", IngressBaseURL: "https://node.example/", TargetGroupID: 7, Cells: []ToolGatewaySyncCellInput{{CellID: "cell-01", APIKey: "fixture"}}}
+	valid := ToolGatewaySyncInput{SchemaVersion: 1, NodeID: "node-one", IngressBaseURL: "https://node.example/", TargetGroupID: 7, Cells: []ToolGatewaySyncCellInput{{CellID: "cell-01", APIKey: "fixture", Concurrency: 4, MaxScopes: 12}}}
 	for _, mutate := range []func(*ToolGatewaySyncInput){func(b *ToolGatewaySyncInput) { b.SchemaVersion = 2 }, func(b *ToolGatewaySyncInput) { b.NodeID = "" }, func(b *ToolGatewaySyncInput) { b.IngressBaseURL = "http://node.example" }, func(b *ToolGatewaySyncInput) { b.TargetGroupID = 8 }, func(b *ToolGatewaySyncInput) { b.Cells = append(b.Cells, b.Cells[0]) }, func(b *ToolGatewaySyncInput) { b.Cells = nil }} {
 		v := valid
 		mutate(&v)
@@ -52,6 +53,8 @@ func TestToolGatewaySyncValidatesBeforeStorage(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, r.cipher)
 	require.Equal(t, "https://node.example", r.batch.IngressBaseURL)
+	require.Equal(t, 4, r.batch.Cells[0].Concurrency)
+	require.Equal(t, 12, r.batch.Cells[0].MaxScopes)
 	s.cfg.Totp.EncryptionKeyConfigured = false
 	_, err = s.SyncToolGatewayCells(t.Context(), &valid)
 	require.Error(t, err)

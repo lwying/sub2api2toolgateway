@@ -1054,6 +1054,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 			if err != nil {
 				if errors.Is(err, service.ErrCellResponseWritten) {
+					if result != nil {
+						submitForwardUsage(result)
+						upstreamServedSession = true
+					}
 					return
 				}
 				// Beta policy block: return 400 immediately, no failover
@@ -2153,6 +2157,9 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 func gatewayForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForward int, err error) bool {
 	if err == nil || c == nil || c.Writer == nil {
 		return false
+	}
+	if c.GetBool(service.CellStreamErrorWrittenKey) {
+		return true
 	}
 	if c.Writer.Size() == writerSizeBeforeForward {
 		return false

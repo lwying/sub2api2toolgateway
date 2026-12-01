@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -11,8 +12,88 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
+
+const (
+	agwBillableUsageHeader    = "X-AGW-Billable-Usage"
+	agwBillableUsageSSEPrefix = ": agw-billable-usage "
+	CellStreamErrorWrittenKey = "tool_gateway_stream_error_written"
+)
+
+func parseAGWBillableUsage(raw string) *ClaudeUsage {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var wire struct {
+		InputTokens              *int `json:"input_tokens"`
+		OutputTokens             *int `json:"output_tokens"`
+		CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wire); err != nil {
+		return nil
+	}
+	if wire.InputTokens == nil || wire.OutputTokens == nil || *wire.InputTokens < 0 || *wire.OutputTokens < 0 {
+		return nil
+	}
+	cr, cw := 0, 0
+	if wire.CacheReadInputTokens != nil {
+		if *wire.CacheReadInputTokens < 0 {
+			return nil
+		}
+		cr = *wire.CacheReadInputTokens
+	}
+	if wire.CacheCreationInputTokens != nil {
+		if *wire.CacheCreationInputTokens < 0 {
+			return nil
+		}
+		cw = *wire.CacheCreationInputTokens
+	}
+	return &ClaudeUsage{
+		InputTokens:              *wire.InputTokens,
+		OutputTokens:             *wire.OutputTokens,
+		CacheReadInputTokens:     cr,
+		CacheCreationInputTokens: cw,
+	}
+}
+
+func parseAGWBillableUsageHeader(ctx context.Context, h http.Header) *ClaudeUsage {
+	if h == nil {
+		return nil
+	}
+	u := parseAGWBillableUsage(h.Get(agwBillableUsageHeader))
+	if u != nil && IsForceCacheBilling(ctx) && u.InputTokens > 0 {
+		u.CacheReadInputTokens += u.InputTokens
+		u.InputTokens = 0
+	}
+	return u
+}
+
+func isCellToollessSideRequest(body []byte) bool {
+	tools := gjson.GetBytes(body, "tools")
+	if tools.Exists() && (!tools.IsArray() || len(tools.Array()) > 0) {
+		return false
+	}
+	hasToolBlock := false
+	gjson.GetBytes(body, "messages").ForEach(func(_, m gjson.Result) bool {
+		if blocks := m.Get("content"); blocks.IsArray() {
+			blocks.ForEach(func(_, block gjson.Result) bool {
+				t := block.Get("type").String()
+				if t == "tool_result" || t == "tool_use" {
+					hasToolBlock = true
+					return false
+				}
+				return true
+			})
+		}
+		return !hasToolBlock
+	})
+	return !hasToolBlock
+}
 
 // IsToolGateway is deliberately opt-in: ordinary Anthropic passthrough still applies its compatibility rewrites.
 func (a *Account) IsToolGateway() bool {
@@ -41,6 +122,23 @@ func (a *Account) cellOrigin() (*url.URL, error) {
 	return parseNodeIngressOrigin(a.GetCredential("base_url"))
 }
 
+func (a *Account) resolveCellAPIKey(cfg *config.Config) (string, error) {
+	key := strings.TrimSpace(a.GetCredential("api_key"))
+	if encrypted := a.GetCredential("cell_key_ciphertext"); encrypted != "" {
+		cipher, err := cellKeyCipher(cfg)
+		if err != nil {
+			return "", err
+		}
+		decrypted, err := cipher.Decrypt(encrypted)
+		id, _ := a.Extra["cell_id"].(string)
+		if err != nil || decrypted == "" || cellDigest(a.GetCredential("base_url"), id, decrypted) != cellTarget(a) {
+			return "", errors.New("Cell credential binding unavailable")
+		}
+		return decrypted, nil
+	}
+	return key, nil
+}
+
 func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Account, body []byte, path string, r *CellRoute) (*http.Response, error) {
 	u, err := a.cellOrigin()
 	if err != nil {
@@ -65,17 +163,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 	if !privateNode {
 		ctx = WithHTTPUpstreamPublicHostsOnly(ctx)
 	}
-	key := a.GetCredential("api_key")
-	if encrypted := a.GetCredential("cell_key_ciphertext"); encrypted != "" {
-		cipher, err := cellKeyCipher(s.cfg)
-		if err != nil {
-			return nil, err
-		}
-		key, err = cipher.Decrypt(encrypted)
-		id, _ := a.Extra["cell_id"].(string)
-		if err != nil || key == "" || cellDigest(a.GetCredential("base_url"), id, key) != cellTarget(a) {
-			return nil, errors.New("Cell credential binding unavailable")
-		}
+	key, err := a.resolveCellAPIKey(s.cfg)
+	if err != nil {
+		return nil, err
 	}
 	u.Path = path
 	u.RawQuery = c.Request.URL.RawQuery
@@ -85,7 +175,7 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 	if err != nil {
 		return nil, err
 	}
-	for _, h := range []string{"Content-Type", "Accept", "X-Claude-Code-Session-Id", "X-Claude-Code-Agent-Id", "X-AGW-Branch", "Anthropic-Version", "Anthropic-Beta"} {
+	for _, h := range []string{"Content-Type", "Accept", "X-Claude-Code-Session-Id", "X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "X-Claude-Code-Request-Class", "X-AGW-Branch", "Anthropic-Version", "Anthropic-Beta"} {
 		for _, v := range c.Request.Header.Values(h) {
 			req.Header.Add(h, v)
 		}
@@ -188,10 +278,22 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode == 409 && p.CellRoute != nil && !p.CellRoute.post.New) {
 			_ = s.finishCellPost(ctx, p.CellRoute, true)
 		}
+		var partial *ForwardResult
+		if billable := parseAGWBillableUsageHeader(ctx, resp.Header); billable != nil && billable.hasObservedTokens() {
+			partial = &ForwardResult{
+				RequestID:       resp.Header.Get("x-request-id"),
+				UpstreamHeaders: resp.Header,
+				Usage:           *billable,
+				Model:           p.Model,
+				UpstreamModel:   p.Model,
+				Stream:          p.Stream,
+				Duration:        time.Since(start),
+			}
+		}
 		if err := s.writeCellJSON(ctx, c, a, resp); err != nil {
 			return nil, err
 		}
-		return nil, ErrCellResponseWritten
+		return partial, ErrCellResponseWritten
 	}
 	if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
 		return nil, ErrCellUnavailable
@@ -208,7 +310,19 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		}
 	}
 	if err == nil && c.GetBool(cellTerminalKey) {
-		if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+		subScope := strings.TrimSpace(c.GetHeader("X-Claude-Code-Agent-Id")) != "" ||
+			strings.TrimSpace(c.GetHeader("X-AGW-Branch")) != "" ||
+			(p.CellRoute != nil && !p.CellRoute.post.New &&
+				(strings.TrimSpace(c.GetHeader("X-Claude-Code-Request-Class")) == "auxiliary" || isCellToollessSideRequest(p.Body.Bytes())))
+		if subScope {
+			if s.cellPins != nil && p.CellRoute != nil {
+				mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				if e := s.cellPins.ToolWait(mark, p.CellRoute.post); e != nil {
+					slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
+				}
+			}
+		} else if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", a.ID)
 		}
 	}

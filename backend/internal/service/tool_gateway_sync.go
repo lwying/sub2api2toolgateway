@@ -33,6 +33,7 @@ type ToolGatewaySyncCellInput struct {
 	Name        string `json:"name,omitempty"`
 	APIKey      string `json:"api_key,omitempty"`
 	Concurrency int    `json:"concurrency,omitempty"`
+	MaxScopes   int    `json:"max_scopes,omitempty"`
 	Schedulable *bool  `json:"schedulable,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 }
@@ -121,10 +122,12 @@ func cellKeyCipher(cfg *config.Config) (SecretEncryptor, error) {
 	}
 	return secretbox.New(cfg.Totp.EncryptionKey)
 }
+
 func CellTargetDigest(origin, id, key string) string {
 	d := cellDigest(origin, id, key)
 	return hex.EncodeToString(d[:])
 }
+
 func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *ToolGatewaySyncInput) (*ToolGatewaySyncResult, error) {
 	if input == nil {
 		return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "sync payload is required")

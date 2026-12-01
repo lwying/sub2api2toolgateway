@@ -55,7 +55,7 @@ func (f cellGatewayFixture) post(path, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", path, strings.NewReader(body))
-	c.Request.Header = http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer customer"}, "X-Api-Key": {"customer"}, "Cookie": {"private"}, "X-Session-Id": {"other-protocol-session"}, "X-Claude-Code-Session-Id": {"s3-session"}, "X-Claude-Code-Agent-Id": {"agent"}, "X-Agw-Branch": {"branch"}, "Anthropic-Version": {"2023-06-01"}, "Anthropic-Beta": {"a,b"}}
+	c.Request.Header = http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer customer"}, "X-Api-Key": {"customer"}, "Cookie": {"private"}, "X-Session-Id": {"other-protocol-session"}, "X-Claude-Code-Session-Id": {"s3-session"}, "X-Claude-Code-Agent-Id": {"agent"}, "X-Claude-Code-Parent-Agent-Id": {"parent-agent"}, "X-Claude-Code-Request-Class": {"auxiliary"}, "X-Agw-Branch": {"branch"}, "Anthropic-Version": {"2023-06-01"}, "Anthropic-Beta": {"a,b"}}
 	c.Set(string(middleware.ContextKeyAPIKey), f.key)
 	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
 	if strings.HasPrefix(path, "/v1/messages/count_tokens") {
@@ -210,8 +210,213 @@ func TestToolGatewayWireContract(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, sha256.Sum256([]byte(cellRequest)), sha256.Sum256(received))
 	require.Equal(t, "https://node.example:8443/v1/messages?beta=true&x=a%2Fb", got.URL.String())
-	for k, v := range map[string]string{"X-Claude-Code-Session-Id": "s3-session", "X-Claude-Code-Agent-Id": "agent", "X-AGW-Branch": "branch", "Anthropic-Version": "2023-06-01", "Anthropic-Beta": "a,b", "X-Api-Key": "dummy-cell-key", "Authorization": "", "Cookie": ""} {
+	for k, v := range map[string]string{"X-Claude-Code-Session-Id": "s3-session", "X-Claude-Code-Agent-Id": "agent", "X-Claude-Code-Parent-Agent-Id": "parent-agent", "X-Claude-Code-Request-Class": "auxiliary", "X-AGW-Branch": "branch", "Anthropic-Version": "2023-06-01", "Anthropic-Beta": "a,b", "X-Api-Key": "dummy-cell-key", "Authorization": "", "Cookie": ""} {
 		require.Equal(t, v, got.Header.Get(k), k)
 	}
 	require.Equal(t, "op-1", w.Header().Get("X-AGW-Operation-Id"))
+}
+
+type recordingCellPinStore struct {
+	boundAccount int64
+	toolWaits    int
+	finishes     int
+}
+
+func (s *recordingCellPinStore) Admitted(context.Context, int64, [32]byte) (bool, error) {
+	return true, nil
+}
+func (s *recordingCellPinStore) Begin(context.Context, service.CellPost, bool) error { return nil }
+func (s *recordingCellPinStore) Accept(_ context.Context, p service.CellPost) error {
+	s.boundAccount = p.Account
+	return nil
+}
+func (s *recordingCellPinStore) Finish(context.Context, service.CellPost, bool) error {
+	s.finishes++
+	return nil
+}
+func (s *recordingCellPinStore) ToolWait(context.Context, service.CellPost) error {
+	s.toolWaits++
+	return nil
+}
+func (s *recordingCellPinStore) Join(context.Context, int64, int) (service.CellWaiter, error) {
+	return immediateCellWaiter{}, nil
+}
+func (s *recordingCellPinStore) Wake(context.Context, int64) error { return nil }
+func (s *recordingCellPinStore) Lookup(context.Context, service.CellSessionKey) (int64, error) {
+	return s.boundAccount, nil
+}
+func (s *recordingCellPinStore) GroupMode(context.Context, int64, string) (service.CellGroupMode, error) {
+	return service.CellGroupDedicated, nil
+}
+func (s *recordingCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
+	return []int64{911}, nil
+}
+func (s *recordingCellPinStore) Prune(context.Context) error { return nil }
+
+type immediateCellWaiter struct{}
+
+func (immediateCellWaiter) First(context.Context) (bool, error) { return true, nil }
+func (immediateCellWaiter) Wait(context.Context) error          { return nil }
+func (immediateCellWaiter) Close()                              {}
+
+func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
+	pins := &recordingCellPinStore{}
+	f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}`)),
+		}, nil
+	})
+	account := &service.Account{
+		ID: 911, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 4,
+		Credentials:   map[string]any{"api_key": "dummy-cell-key", "base_url": "https://node.example:8443"},
+		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "max_scopes": 12},
+		AccountGroups: []service.AccountGroup{{AccountID: 911, GroupID: 910}},
+	}
+	f.handler.gatewayService = service.NewGatewayService(
+		nil,
+		&fakeGroupRepo{group: f.key.Group},
+		f.usage, f.charges, nil, nil, nil, &stickyWritebackCache{}, f.handler.cfg,
+		service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{account}}, nil, nil, nil, nil),
+		service.NewConcurrencyService(&fakeConcurrencyCache{}),
+		service.NewBillingService(f.handler.cfg, nil),
+		nil, nil, nil,
+		nodeIngressStub{reply: func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}`)),
+			}, nil
+		}},
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	f.handler.gatewayService.SetCellPins(pins)
+
+	sendWithHeaders := func(hdr http.Header, body string) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		c.Request.Header = hdr
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 4})
+		f.handler.Messages(c)
+		return w.Code
+	}
+
+	// 1. Subagent end_turn calls ToolWait (retaining parent session hold), not Finish.
+	pins.boundAccount = 911
+	code := sendWithHeaders(http.Header{
+		"Content-Type":               {"application/json"},
+		"X-Claude-Code-Session-Id":   {"s3-session"},
+		"X-Claude-Code-Agent-Id":     {"agent-sub-1"},
+		"X-Claude-Code-Request-Class": {"subagent"},
+	}, cellRequest)
+	require.Equal(t, 200, code)
+	require.Equal(t, 1, pins.toolWaits)
+	require.Equal(t, 0, pins.finishes)
+
+	// 2. Bound in-turn auxiliary (WebFetch/WebSearch) end_turn also calls ToolWait, not Finish.
+	code = sendWithHeaders(http.Header{
+		"Content-Type":               {"application/json"},
+		"X-Claude-Code-Session-Id":   {"s3-session"},
+		"X-Claude-Code-Request-Class": {"auxiliary"},
+	}, cellRequest)
+	require.Equal(t, 200, code)
+	require.Equal(t, 2, pins.toolWaits)
+	require.Equal(t, 0, pins.finishes)
+
+	// 3. Main session end_turn calls Finish to release the session hold.
+	code = sendWithHeaders(http.Header{
+		"Content-Type":             {"application/json"},
+		"X-Claude-Code-Session-Id": {"s3-session"},
+	}, cellRequest)
+	require.Equal(t, 200, code)
+	require.Equal(t, 2, pins.toolWaits)
+	require.Equal(t, 1, pins.finishes)
+}
+
+func TestToolGatewayHandlerBillsAbortedStreamNon2xxAndSkipsReplayDoubleCharge(t *testing.T) {
+	t.Run("22_36_07 aborted SSE stream bills partial usage without duplicate error frame", func(t *testing.T) {
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			sse := strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_abort","type":"message","role":"assistant","model":"claude-sonnet-4.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}`,
+				``,
+				`: agw-billable-usage {"input_tokens":4,"output_tokens":1115,"cache_read_input_tokens":0,"cache_creation_input_tokens":126686}`,
+				``,
+				`event: error`,
+				`data: {"type":"error","error":{"type":"api_error","message":"turn_interrupted"}}`,
+				``,
+				``,
+			}, "\n")
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req-2236"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		})
+		body := strings.Replace(cellRequest, `"max_tokens":64`, `"stream":true,"max_tokens":64`, 1)
+		w := f.post("/v1/messages", body)
+		require.Equal(t, 200, w.Code)
+		out := w.Body.String()
+		require.NotContains(t, out, "agw-billable-usage")
+		require.NotContains(t, out, "Upstream request failed", "must not append duplicate fallback SSE error after Cell error")
+		require.Contains(t, out, "turn_interrupted")
+		require.Len(t, f.usage.created, 1)
+		row := <-f.usage.created
+		require.Equal(t, 4, row.InputTokens)
+		require.Equal(t, 1115, row.OutputTokens)
+		require.Equal(t, 0, row.CacheReadTokens)
+		require.Equal(t, 126686, row.CacheCreationTokens)
+		require.Greater(t, row.ActualCost, 0.9)
+		require.Len(t, f.charges.commands, 1)
+	})
+
+	t.Run("non-2xx Cell error with X-AGW-Billable-Usage bills spent tokens", func(t *testing.T) {
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 409,
+				Header: http.Header{
+					"Content-Type":         {"application/json"},
+					"X-Agw-Billable-Usage": {`{"input_tokens":4,"output_tokens":600,"cache_read_input_tokens":12000,"cache_creation_input_tokens":500}`},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"turn_interrupted"}}`)),
+			}, nil
+		})
+		w := f.post("/v1/messages", cellRequest)
+		require.Equal(t, 409, w.Code)
+		require.Empty(t, w.Header().Get("X-Agw-Billable-Usage"))
+		require.Len(t, f.usage.created, 1)
+		row := <-f.usage.created
+		require.Equal(t, 4, row.InputTokens)
+		require.Equal(t, 600, row.OutputTokens)
+		require.Equal(t, 12000, row.CacheReadTokens)
+		require.Equal(t, 500, row.CacheCreationTokens)
+		require.Len(t, f.charges.commands, 1)
+	})
+
+	t.Run("idempotent replay with explicit zero X-AGW-Billable-Usage bills zero despite body context usage", func(t *testing.T) {
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Header: http.Header{
+					"Content-Type":         {"application/json"},
+					"X-Agw-Billable-Usage": {`{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"id":"msg_replay","type":"message","role":"assistant","model":"claude-sonnet-4.5","content":[{"type":"text","text":"cached"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":900,"cache_read_input_tokens":50000,"cache_creation_input_tokens":1000}}`)),
+			}, nil
+		})
+		w := f.post("/v1/messages", cellRequest)
+		require.Equal(t, 200, w.Code)
+		require.Contains(t, w.Body.String(), `"cache_read_input_tokens":50000`)
+		require.Len(t, f.usage.created, 1)
+		row := <-f.usage.created
+		require.Equal(t, 0, row.InputTokens)
+		require.Equal(t, 0, row.OutputTokens)
+		require.Equal(t, 0, row.CacheReadTokens)
+		require.Equal(t, 0, row.CacheCreationTokens)
+		require.Equal(t, 0.0, row.ActualCost)
+	})
 }
