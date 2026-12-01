@@ -4139,7 +4139,7 @@
 </template>
 
 <script setup lang="ts">
-import ToolGatewayFields from './ToolGatewayFields.vue'
+import ToolGatewayFields, { resolveToolGatewayCellId } from './ToolGatewayFields.vue'
 import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -5904,7 +5904,7 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
   const extra: Record<string, unknown> = { ...(base || {}) }
   if (toolGatewayEnabled.value) {
     extra.tool_gateway_mode = true
-    extra.cell_id = cellId.value
+    extra.cell_id = resolveToolGatewayCellId(cellId.value, apiKeyValue.value || form.name)
   }
   if (anthropicPassthroughEnabled.value) {
     extra.anthropic_passthrough = true

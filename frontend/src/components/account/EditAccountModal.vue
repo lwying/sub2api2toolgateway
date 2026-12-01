@@ -3405,7 +3405,7 @@
 </template>
 
 <script setup lang="ts">
-import ToolGatewayFields from './ToolGatewayFields.vue'
+import ToolGatewayFields, { resolveToolGatewayCellId } from './ToolGatewayFields.vue'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -6259,7 +6259,8 @@ const handleSubmit = async () => {
       const newExtra: Record<string, unknown> = { ...currentExtra }
       if (toolGatewayEnabled.value) {
         newExtra.tool_gateway_mode = true
-        newExtra.cell_id = cellId.value
+        const existingCellId = typeof currentExtra.cell_id === 'string' ? currentExtra.cell_id : ''
+        newExtra.cell_id = resolveToolGatewayCellId(cellId.value, existingCellId || String(props.account.id))
       } else if (newExtra.tool_gateway_mode === true) {
         delete newExtra.tool_gateway_mode
         delete newExtra.cell_id
