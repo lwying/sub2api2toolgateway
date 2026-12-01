@@ -6259,8 +6259,7 @@ const handleSubmit = async () => {
       const newExtra: Record<string, unknown> = { ...currentExtra }
       if (toolGatewayEnabled.value) {
         newExtra.tool_gateway_mode = true
-        const existingCellId = typeof currentExtra.cell_id === 'string' ? currentExtra.cell_id : ''
-        newExtra.cell_id = resolveToolGatewayCellId(cellId.value, existingCellId || String(props.account.id))
+        newExtra.cell_id = resolveToolGatewayCellId(cellId.value, form.name || String(props.account.id))
       } else if (newExtra.tool_gateway_mode === true) {
         delete newExtra.tool_gateway_mode
         delete newExtra.cell_id
