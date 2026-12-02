@@ -403,7 +403,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	if c.Writer.Header().Get("Cache-Control") == "" {
 		c.Header("Cache-Control", "no-cache")
 	}
-	if c.Writer.Header().Get("Connection") == "" {
+	if c.Request != nil && c.Request.ProtoMajor >= 2 {
+		c.Writer.Header().Del("Connection")
+	} else if c.Writer.Header().Get("Connection") == "" {
 		c.Header("Connection", "keep-alive")
 	}
 	c.Header("X-Accel-Buffering", "no")

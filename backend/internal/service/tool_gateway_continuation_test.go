@@ -1,0 +1,156 @@
+package service
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestToolGatewayHTTP2SSENeverEmitsHopByHopConnectionHeader(t *testing.T) {
+	sseBody := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_h2","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+		``,
+	}, "\n")
+
+	t.Run("HTTP/2 client must not receive Connection: keep-alive", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest("POST", "/v1/messages", nil)
+		req.Proto = "HTTP/2.0"
+		req.ProtoMajor = 2
+		req.ProtoMinor = 0
+		c.Request = req
+
+		a := newAnthropicAPIKeyAccountForTest()
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type": []string{"text/event-stream"},
+				"Connection":   []string{"keep-alive"},
+			},
+			Body: io.NopCloser(strings.NewReader(sseBody)),
+		}
+		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
+		_, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
+			Model:  "claude-sonnet-5-5",
+			Stream: true,
+			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
+		})
+		require.NoError(t, err)
+		require.Empty(t, rec.Header().Get("Connection"), "RFC 9113 §8.2.2 forbids hop-by-hop Connection header on HTTP/2 responses")
+	})
+
+	t.Run("HTTP/1.1 client still receives Connection: keep-alive", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest("POST", "/v1/messages", nil)
+		req.Proto = "HTTP/1.1"
+		req.ProtoMajor = 1
+		req.ProtoMinor = 1
+		c.Request = req
+
+		a := newAnthropicAPIKeyAccountForTest()
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
+		_, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
+			Model:  "claude-sonnet-5-5",
+			Stream: true,
+			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
+		})
+		require.NoError(t, err)
+		require.Equal(t, "keep-alive", rec.Header().Get("Connection"))
+	})
+}
+
+type boundCellAccountRepoStub struct {
+	AccountRepository
+	acct *Account
+}
+
+func (r boundCellAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	if r.acct != nil && r.acct.ID == id {
+		return r.acct, nil
+	}
+	return nil, ErrAccountNotFound
+}
+
+type boundCellPinStoreStub struct {
+	CellPinStore
+	begins int
+}
+
+func (s *boundCellPinStoreStub) Begin(_ context.Context, _ CellPost, _ bool) error {
+	s.begins++
+	return nil
+}
+
+func (s *boundCellPinStoreStub) Wake(_ context.Context, _ int64) error { return nil }
+
+type boundCellConcurrencyStub struct {
+	ConcurrencyCache
+}
+
+func (boundCellConcurrencyStub) AcquireAccountSlot(_ context.Context, _ int64, _ int, _ string) (bool, error) {
+	return true, nil
+}
+func (boundCellConcurrencyStub) ReleaseAccountSlot(_ context.Context, _ int64, _ string) error {
+	return nil
+}
+
+func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) {
+	acct := newAnthropicAPIKeyAccountForTest()
+	acct.ID = 911
+	acct.Status = StatusActive
+	acct.Schedulable = false
+	acct.Concurrency = 4
+	acct.Credentials = map[string]any{"api_key": "dummy-cell-key", "base_url": "https://node.example:8443"}
+	acct.Extra = map[string]any{
+		"tool_gateway_mode": true,
+		"cell_id":           "cell-03",
+		"sync_reason":       "gateway_unready",
+	}
+	acct.AccountGroups = []AccountGroup{{AccountID: 911, GroupID: 910}}
+
+	pins := &boundCellPinStoreStub{}
+	svc := &GatewayService{
+		cfg:                &config.Config{},
+		accountRepo:        boundCellAccountRepoStub{acct: acct},
+		concurrencyService: NewConcurrencyService(boundCellConcurrencyStub{}),
+		cellPins:           pins,
+	}
+	key := CellSessionKey{Group: 910, User: 1, ID: "sess-active"}
+
+	// Continuation (tool_result / active history) on a bound run must pass through
+	// to the Cell's own continuation fence instead of failing with 503 at Sub2API.
+	route, err := svc.boundCell(context.Background(), key, 911, "claude-sonnet-5-5", false, true)
+	require.NoError(t, err, "bound continuation must not be rejected with 503 on transient gateway_unready")
+	require.NotNil(t, route)
+	require.Equal(t, 1, pins.begins)
+	route.Selection.ReleaseFunc()
+
+	// Non-continuation on an unschedulable Cell must still be rejected.
+	_, err = svc.boundCell(context.Background(), key, 911, "claude-sonnet-5-5", false, false)
+	require.ErrorIs(t, err, ErrCellUnavailable)
+}
+

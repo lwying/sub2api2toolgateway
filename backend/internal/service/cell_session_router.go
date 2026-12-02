@@ -183,15 +183,35 @@ func (s *GatewayService) cellAccount(ctx context.Context, id int64) (*Account, e
 	}
 	return s.getSchedulableAccount(ctx, id)
 }
+// CellContinuationSyncReasons lists transient/draining node sync states that
+// suspend fresh scheduling while still permitting an already admitted Cell to
+// finish the exact owner's already confirmed non-provisional run hold.
+var CellContinuationSyncReasons = [...]string{"draining_inflight", "gateway_unready", "role_unhealthy"}
+
+// IsCellContinuationSyncReasonAllowed reports whether reason allows a confirmed
+// bound continuation to proceed while fresh admission remains closed.
+func IsCellContinuationSyncReasonAllowed(reason string) bool {
+	for _, allowed := range CellContinuationSyncReasons {
+		if reason == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int64, model string, count, continuation bool) (*CellRoute, error) {
 	a, err := s.cellAccount(ctx, id)
-	// Local maintenance closes fresh admission, not an existing confirmed
-	// Run. Begin rechecks the exact non-provisional hold in PostgreSQL. Other
-	// unavailability, owner, digest, quota and cooldown checks stay intact.
-	if err == nil && a != nil && continuation && !count && !a.Schedulable && a.Extra["sync_reason"] == "draining_inflight" {
-		candidate := *a
-		candidate.Schedulable = true
-		a = &candidate
+	// Local maintenance or transient gateway readiness blips close fresh admission,
+	// not an existing confirmed Run. Begin rechecks the exact non-provisional hold
+	// in PostgreSQL, and the Cell gateway enforces its own fixed-exit/continuation
+	// fence. Other unavailability, owner, digest, quota and cooldown checks stay intact.
+	if err == nil && a != nil && continuation && !count && !a.Schedulable {
+		reason, _ := a.Extra["sync_reason"].(string)
+		if IsCellContinuationSyncReasonAllowed(reason) {
+			candidate := *a
+			candidate.Schedulable = true
+			a = &candidate
+		}
 	}
 	if err != nil || !s.eligibleCell(ctx, k, a, model) {
 		return nil, ErrCellUnavailable
