@@ -29,13 +29,14 @@ type ToolGatewaySyncService interface {
 }
 
 type ToolGatewaySyncCellInput struct {
-	CellID      string `json:"cell_id"`
-	Name        string `json:"name,omitempty"`
-	APIKey      string `json:"api_key,omitempty"`
-	Concurrency int    `json:"concurrency,omitempty"`
-	MaxScopes   int    `json:"max_scopes,omitempty"`
-	Schedulable *bool  `json:"schedulable,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	CellID          string `json:"cell_id"`
+	Name            string `json:"name,omitempty"`
+	APIKey          string `json:"api_key,omitempty"`
+	Concurrency     int    `json:"concurrency,omitempty"`
+	MaxScopes       int    `json:"max_scopes,omitempty"`
+	MaxMainSessions int    `json:"max_main_sessions,omitempty"`
+	Schedulable     *bool  `json:"schedulable,omitempty"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 type ToolGatewaySyncInput struct {
@@ -151,8 +152,8 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 	}
 
 	seenCells := make(map[string]struct{}, len(input.Cells))
-	for i := range input.Cells {
-		cellID, err := validateToolGatewaySyncIdentifier("cell_id", input.Cells[i].CellID)
+	for _, c := range input.Cells {
+		cellID, err := validateToolGatewaySyncIdentifier("cell_id", c.CellID)
 		if err != nil {
 			return nil, err
 		}
@@ -160,6 +161,12 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", fmt.Sprintf("duplicate cell_id %q in batch", cellID))
 		}
 		seenCells[cellID] = struct{}{}
+		if c.MaxMainSessions < 0 || c.MaxMainSessions > 64 {
+			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "max_main_sessions must be between 0 and 64")
+		}
+		if c.MaxScopes > 0 && c.MaxMainSessions > c.MaxScopes {
+			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "max_main_sessions must not exceed max_scopes")
+		}
 	}
 
 	if s.groupRepo == nil {

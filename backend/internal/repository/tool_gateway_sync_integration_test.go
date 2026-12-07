@@ -127,7 +127,7 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	close(barrier)
 	e1, e2 := <-race, <-race
 	require.True(t, (e1 == nil) != (e2 == nil))
-	require.NoError(t, integrationDB.QueryRowContext(ctx, `select count(*) from accounts where credentials->>'base_url'=$1 and extra->>'cell_id'='alias'`, url).Scan(&count))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select count(*) from accounts where tool_gateway_sync_origin(credentials->>'base_url')=tool_gateway_sync_origin($1) and extra->>'cell_id'='alias'`, url).Scan(&count))
 	require.Equal(t, 1, count)
 	// A status notification cannot adopt a legacy manual account. Explicit
 	// registration seals the old key while preserving that key's target digest.
@@ -153,6 +153,43 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "MIXED_GROUP")
 
+}
+
+func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
+	ctx := t.Context()
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
+	require.NoError(t, err)
+	node := uuid.NewString()
+	batch := service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: "https://" + node + ".example", TargetGroupID: group.ID}
+	for _, step := range []struct {
+		name, key, storedLimit string
+		scopes, limit          int
+	}{
+		{"create", "fixture", "2", 12, 2},
+		{"full update", "fixture", "3", 12, 3},
+		{"full clear", "fixture", "", 12, 0},
+		{"capacity update", "", "4", 12, 4},
+		{"status preserves limit", "", "4", 0, 0},
+		{"limit-only update", "", "5", 0, 5},
+		{"capacity clears limit", "", "", 12, 0},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			concurrency := 2
+			if step.key == "" {
+				concurrency = 9
+			}
+			batch.Cells = []service.ToolGatewaySyncCellInput{{CellID: "cell", Name: "cell", APIKey: step.key, Concurrency: concurrency, MaxScopes: step.scopes, MaxMainSessions: step.limit}}
+			result, err := repo.ApplyToolGatewaySync(ctx, &batch, enc)
+			require.NoError(t, err)
+			var storedLimit, storedScopes string
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COALESCE(extra->>'max_main_sessions',''), extra->>'max_scopes', concurrency FROM accounts WHERE id=$1`, result.Items[0].AccountID).Scan(&storedLimit, &storedScopes, &concurrency))
+			require.Equal(t, step.storedLimit, storedLimit)
+			require.Equal(t, "12", storedScopes)
+			require.Equal(t, 2, concurrency)
+		})
+	}
 }
 
 func TestCellDrainingOnlyAllowsExistingRunContinuation(t *testing.T) {

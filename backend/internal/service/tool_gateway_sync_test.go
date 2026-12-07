@@ -2,15 +2,52 @@ package service
 
 import (
 	"context"
-	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/stretchr/testify/require"
+	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/stretchr/testify/require"
 )
 
 type toolGatewaySyncGroupRepo struct {
 	GroupRepository
 	groups map[int64]*Group
+}
+
+func TestToolGatewaySyncMaxMainSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name, capacity string
+		want           int
+		invalid        bool
+	}{
+		{"omitted", `"max_scopes":12`, 0, false},
+		{"zero", `"max_scopes":12,"max_main_sessions":0`, 0, false},
+		{"positive", `"max_scopes":12,"max_main_sessions":2`, 2, false},
+		{"upper boundary", `"max_scopes":64,"max_main_sessions":64`, 64, false},
+		{"without scopes", `"max_main_sessions":2`, 2, false},
+		{"negative", `"max_main_sessions":-1`, 0, true},
+		{"above 64", `"max_main_sessions":65`, 0, true},
+		{"above scopes", `"max_scopes":2,"max_main_sessions":3`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &captureSyncRepository{}
+			s := &adminServiceImpl{accountRepo: repo, groupRepo: &toolGatewaySyncGroupRepo{groups: map[int64]*Group{7: {Platform: PlatformAnthropic}}}}
+			var cell ToolGatewaySyncCellInput
+			require.NoError(t, json.Unmarshal([]byte(`{"cell_id":"cell-01",`+tc.capacity+`}`), &cell))
+			input := ToolGatewaySyncInput{SchemaVersion: 1, NodeID: "node-one", IngressBaseURL: "https://node.example", TargetGroupID: 7, Cells: []ToolGatewaySyncCellInput{cell}}
+			_, err := s.SyncToolGatewayCells(t.Context(), &input)
+			if tc.invalid {
+				require.Error(t, err)
+				require.Equal(t, "INVALID_TOOL_GATEWAY_SYNC", infraerrors.Reason(err))
+				require.Nil(t, repo.batch)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, repo.batch.Cells[0].MaxMainSessions)
+		})
+	}
 }
 
 func (r *toolGatewaySyncGroupRepo) GetByID(_ context.Context, id int64) (*Group, error) {

@@ -22,6 +22,56 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCellBeginMaxMainSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name, capacity string
+		limit          int
+	}{
+		{"explicit limit", `{"max_scopes":12,"max_main_sessions":2}`, 2},
+		{"legacy fallback", `{"max_scopes":3}`, 3},
+		{"zero fallback", `{"max_scopes":3,"max_main_sessions":0}`, 3},
+		{"malformed fallback", `{"max_scopes":3,"max_main_sessions":"invalid"}`, 3},
+		{"clamped to scopes", `{"max_scopes":2,"max_main_sessions":12}`, 2},
+		{"oversized stored limit", `{"max_scopes":2,"max_main_sessions":"999999999999"}`, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newCellRoutingLab(t)
+			ctx := t.Context()
+			account := l.ids[0]
+			_, err := integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra || $2::jsonb WHERE id=$1`, account, tc.capacity)
+			require.NoError(t, err)
+			var target []byte
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, account).Scan(&target))
+			pins := NewCellPinStore(integrationDB, integrationRedis)
+			newPost := func() service.CellPost {
+				return service.CellPost{
+					Key:     service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()},
+					Account: account, Target: [32]byte(target), Fence: uuid.NewString(), New: true,
+				}
+			}
+			first := newPost()
+			require.NoError(t, pins.Begin(ctx, first, false))
+			require.NoError(t, pins.Accept(ctx, first))
+			for i := 1; i < tc.limit; i++ {
+				require.NoError(t, pins.Begin(ctx, newPost(), false))
+			}
+			require.ErrorIs(t, pins.Begin(ctx, newPost(), false), service.ErrCellBusy)
+
+			// A continuation and overlapping Subagent POSTs share the bound session key.
+			bound := first
+			bound.New = false
+			for _, continuation := range []bool{true, false, false} {
+				bound.Continuation = continuation
+				bound.Fence = uuid.NewString()
+				require.NoError(t, pins.Begin(ctx, bound, true))
+			}
+			var holds int
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1`, account).Scan(&holds))
+			require.Equal(t, tc.limit, holds)
+		})
+	}
+}
+
 func TestCellHoldSurvivesToolWaitAndDisconnect(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {

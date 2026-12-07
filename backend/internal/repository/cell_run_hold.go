@@ -42,10 +42,15 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 		return err
 	}
 	// Recheck admission and current destination in the same transaction as the hold.
-	// Locking c FOR UPDATE serializes concurrent new-session holds against max_scopes.
-	var maxScopes int
-	err = tx.QueryRowContext(ctx, `SELECT GREATEST(1, CASE WHEN (a.extra->>'max_scopes') ~ '^[0-9]+$' THEN LEAST((a.extra->>'max_scopes')::int, 64) ELSE 1 END) FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
- WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.status='active' AND (a.schedulable OR ($4 AND a.extra->>'sync_reason' = ANY($7) AND EXISTS (SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$5 AND h.session_digest=$6 AND NOT h.provisional))) AND `+sqlCellMember+` FOR UPDATE OF c FOR SHARE OF a,g`, p.Account, p.Key.Group, p.Target[:], bound && p.Continuation && !p.CountOnly, p.Key.User, d[:], pq.Array(service.CellContinuationSyncReasons[:])).Scan(&maxScopes)
+	// Locking c FOR UPDATE serializes concurrent new-session holds against the effective limit.
+	var maxMainSessions int
+	err = tx.QueryRowContext(ctx, `SELECT LEAST(capacity.max_scopes,
+		CASE WHEN (a.extra->>'max_main_sessions') ~ '^[0-9]+$' THEN
+			COALESCE(NULLIF(LEAST((a.extra->>'max_main_sessions')::numeric, 64), 0), capacity.max_scopes)
+		ELSE capacity.max_scopes END)
+ FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
+ CROSS JOIN LATERAL (SELECT GREATEST(1, CASE WHEN (a.extra->>'max_scopes') ~ '^[0-9]+$' THEN LEAST((a.extra->>'max_scopes')::int, 64) ELSE 1 END) AS max_scopes) capacity
+ WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.status='active' AND (a.schedulable OR ($4 AND a.extra->>'sync_reason' = ANY($7) AND EXISTS (SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$5 AND h.session_digest=$6 AND NOT h.provisional))) AND `+sqlCellMember+` FOR UPDATE OF c FOR SHARE OF a,g`, p.Account, p.Key.Group, p.Target[:], bound && p.Continuation && !p.CountOnly, p.Key.User, d[:], pq.Array(service.CellContinuationSyncReasons[:])).Scan(&maxMainSessions)
 	if errors.Is(err, sql.ErrNoRows) {
 		return service.ErrCellUnavailable
 	}
@@ -95,7 +100,7 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds WHERE account_id=$1`, p.Account).Scan(&activeHolds); err != nil {
 			return err
 		}
-		if activeHolds >= maxScopes {
+		if activeHolds >= maxMainSessions {
 			return service.ErrCellBusy
 		}
 		row, err := tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_holds(account_id,target_digest,group_id,user_id,session_digest,fence,provisional) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, !bound)
