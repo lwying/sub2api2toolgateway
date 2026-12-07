@@ -29,6 +29,7 @@ type CellPost struct {
 	Fence        string
 	CountOnly    bool
 	New          bool
+	SideRequest  bool // A stateless request selected before a session binding exists.
 }
 
 type CellGroupMode int

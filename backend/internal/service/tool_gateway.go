@@ -267,6 +267,15 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": ErrCellUnavailable.Error()}})
 		return nil, ErrCellResponseWritten
 	}
+	stateless := p.CellRoute != nil && p.CellRoute.post.New && p.CellRoute.post.SideRequest
+	if stateless {
+		// The upstream side turn has no resumable run, including on disconnect.
+		defer func() {
+			if err := s.finishCellPost(ctx, p.CellRoute, false); err != nil {
+				slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
+			}
+		}()
+	}
 	resp, err := s.requestCell(ctx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
 		return nil, err
@@ -275,7 +284,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	if resp.StatusCode >= 300 {
 		// Only a definite request refusal can discard a fresh reservation. A 409
 		// means the Cell itself reports busy; never infer that run is finished.
-		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode == 409 && p.CellRoute != nil && !p.CellRoute.post.New) {
+		if !stateless && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode == 409 && p.CellRoute != nil && !p.CellRoute.post.New)) {
 			_ = s.finishCellPost(ctx, p.CellRoute, true)
 		}
 		var partial *ForwardResult
@@ -302,6 +311,9 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		p.OnUpstreamAccepted()
 	}
 	result, err := s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
+	if stateless {
+		return result, err
+	}
 	if err == nil && p.CellRoute != nil && c.GetBool(cellToolWaitKey) {
 		mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()

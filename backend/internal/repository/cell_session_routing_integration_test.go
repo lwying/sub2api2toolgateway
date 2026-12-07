@@ -56,12 +56,16 @@ func (l cellRoutingLab) sessionID(id string) string {
 	return fmt.Sprintf("lab-%d-%s", l.group, id)
 }
 func (l cellRoutingLab) route(ctx context.Context, id string, history bool) (*service.CellRoute, error) {
-	hdr := http.Header{}
-	hdr.Set("X-Claude-Code-Session-Id", l.sessionID(id))
-	body := `{"messages":[{"role":"user","content":"hi"}]}`
+	body := `{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`
 	if history {
 		body = `{"messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`
 	}
+	return l.routeBody(ctx, id, body)
+}
+
+func (l cellRoutingLab) routeBody(ctx context.Context, id, body string) (*service.CellRoute, error) {
+	hdr := http.Header{}
+	hdr.Set("X-Claude-Code-Session-Id", l.sessionID(id))
 	count := l.up.count.Load()
 	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "claude-sonnet-4.5", count)
 	if err != nil || route == nil {

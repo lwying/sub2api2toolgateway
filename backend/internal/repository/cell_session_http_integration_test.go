@@ -87,11 +87,11 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 		admitFixtureCell(t, a.ID)
 		ids[a.ID] = i
 	}
-	session := strings.Repeat("x",220)+uuid.NewString() // exact 256-byte Cell wire limit
+	session := strings.Repeat("x", 220) + uuid.NewString() // exact 256-byte Cell wire limit
 	post := func(id, role string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":"claude-sonnet-4.5","messages":[{"role":%q,"content":"test"}],"max_tokens":12}`, role)))
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":"claude-sonnet-4.5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":%q,"content":"test"}],"max_tokens":12}`, role)))
 		c.Request.Header.Set("X-Claude-Code-Session-Id", id)
 		c.Set(string(middleware.ContextKeyAPIKey), key)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 2})
@@ -141,6 +141,6 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	require.EqualValues(t, 2, up.calls[i].Load())
 	require.EqualValues(t, 0, up.calls[1-i].Load())
 	var n int
-	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM usage_logs WHERE user_id=$1 AND session_id=$2`, user.ID,session).Scan(&n))
+	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM usage_logs WHERE user_id=$1 AND session_id=$2`, user.ID, session).Scan(&n))
 	require.Equal(t, 2, n)
 }

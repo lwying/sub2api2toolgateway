@@ -46,10 +46,11 @@ func cellGateway(t *testing.T, reply func(*http.Request) (*http.Response, error)
 	snap := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{account}}, nil, nil, nil, nil)
 	usage := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 10)}
 	charges := &compatStreamUsageBillingRepo{}
-	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, charges, nil, nil, nil, &stickyWritebackCache{}, cfg, snap, nil, service.NewBillingService(cfg, nil), nil, nil, nil, nodeIngressStub{reply}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	slots := service.NewConcurrencyService(&fakeConcurrencyCache{})
+	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, charges, nil, nil, nil, &stickyWritebackCache{}, cfg, snap, slots, service.NewBillingService(cfg, nil), nil, nil, nil, nodeIngressStub{reply}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	cache := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(cache.Stop)
-	return cellGatewayFixture{&GatewayHandler{gatewayService: gw, billingCacheService: cache, cfg: cfg, maxAccountSwitches: 1, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(&fakeConcurrencyCache{}), SSEPingFormatClaude, 0)}, &service.APIKey{ID: 912, UserID: 913, GroupID: &group.ID, Group: group, User: &service.User{ID: 913, Balance: 100}}, usage, charges}
+	return cellGatewayFixture{&GatewayHandler{gatewayService: gw, billingCacheService: cache, cfg: cfg, maxAccountSwitches: 1, concurrencyHelper: NewConcurrencyHelper(slots, SSEPingFormatClaude, 0)}, &service.APIKey{ID: 912, UserID: 913, GroupID: &group.ID, Group: group, User: &service.User{ID: 913, Balance: 100}}, usage, charges}
 }
 func (f cellGatewayFixture) post(path, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
@@ -308,9 +309,9 @@ func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
 	// 1. Subagent end_turn calls ToolWait (retaining parent session hold), not Finish.
 	pins.boundAccount = 911
 	code := sendWithHeaders(http.Header{
-		"Content-Type":               {"application/json"},
-		"X-Claude-Code-Session-Id":   {"s3-session"},
-		"X-Claude-Code-Agent-Id":     {"agent-sub-1"},
+		"Content-Type":                {"application/json"},
+		"X-Claude-Code-Session-Id":    {"s3-session"},
+		"X-Claude-Code-Agent-Id":      {"agent-sub-1"},
 		"X-Claude-Code-Request-Class": {"subagent"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
@@ -319,8 +320,8 @@ func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
 
 	// 2. Bound in-turn auxiliary (WebFetch/WebSearch) end_turn also calls ToolWait, not Finish.
 	code = sendWithHeaders(http.Header{
-		"Content-Type":               {"application/json"},
-		"X-Claude-Code-Session-Id":   {"s3-session"},
+		"Content-Type":                {"application/json"},
+		"X-Claude-Code-Session-Id":    {"s3-session"},
 		"X-Claude-Code-Request-Class": {"auxiliary"},
 	}, cellRequest)
 	require.Equal(t, 200, code)

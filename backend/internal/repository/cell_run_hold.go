@@ -27,8 +27,8 @@ func lockCellSession(ctx context.Context, tx *sql.Tx, d [32]byte) error {
 }
 
 // Begin reserves the destination without granting a permanent owner or a 30d
-// route. A lost connection leaves its reservation intact. Operators may reconcile
-// an unknown run, but HTTP cancellation, a cache miss and clock time cannot.
+// route. For a resumable run, a lost connection leaves its reservation intact.
+// Operators may reconcile an unknown run; HTTP cancellation does not settle it.
 func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -119,7 +119,7 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 }
 
 // Confirm the original reservation at 2xx headers before publishing an executable
-// block. Keep the Run hold until an independently observed terminal response.
+// block. A resumable run keeps its hold until a terminal response is observed.
 func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -146,6 +146,9 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 		if err != nil {
 			return err
 		}
+	}
+	if p.New && p.SideRequest {
+		return tx.Commit()
 	}
 	if p.New {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_session_owners(session_digest,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, d[:], p.Key.User); err != nil {

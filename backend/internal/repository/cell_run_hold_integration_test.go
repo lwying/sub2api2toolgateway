@@ -78,6 +78,96 @@ func TestCellHoldSurvivesToolWaitAndDisconnect(t *testing.T) {
 	}
 }
 
+func TestCellStatelessSideRequestsDoNotClaimOrReleaseMainRun(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := context.Background()
+	const sideBody = `{"tools":[],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title?"}]}`
+
+	main := uuid.NewString()
+	l.up.mode.Store(1) // Leave the main Run waiting for a tool result.
+	route, err := l.route(ctx, main, false)
+	require.NoError(t, err)
+	l.gateway.CloseCellRoute(ctx, route)
+	mainAccount := route.Selection.Account.ID
+
+	l.up.mode.Store(0)
+	route, err = l.routeBody(ctx, main, sideBody)
+	require.NoError(t, err)
+	l.gateway.CloseCellRoute(ctx, route)
+	require.Equal(t, mainAccount, route.Selection.Account.ID)
+
+	ledger := func(id string) []int {
+		t.Helper()
+		digest := sha256.Sum256([]byte(id))
+		var owners, bindings, holds, posts int
+		require.NoError(t, integrationDB.QueryRow(`SELECT
+			(SELECT count(*) FROM tool_gateway_session_owners WHERE session_digest=$1),
+			(SELECT count(*) FROM tool_gateway_session_bindings WHERE session_id=$2),
+			(SELECT count(*) FROM tool_gateway_run_holds WHERE session_digest=$1),
+			(SELECT count(*) FROM tool_gateway_run_posts WHERE session_digest=$1)`, digest[:], id).Scan(&owners, &bindings, &holds, &posts))
+		return []int{owners, bindings, holds, posts}
+	}
+	require.Equal(t, []int{1, 1, 1, 0}, ledger(main))
+	side := uuid.NewString()
+	route, err = l.routeBody(ctx, side, sideBody)
+	require.NoError(t, err)
+	l.gateway.CloseCellRoute(ctx, route)
+	require.NotEqual(t, mainAccount, route.Selection.Account.ID, "the main Run still occupies its Cell")
+	require.Equal(t, []int{0, 0, 0, 0}, ledger(side))
+	pins := NewCellPinStore(integrationDB, integrationRedis)
+	winner, err := pins.Lookup(ctx, service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: side})
+	require.NoError(t, err)
+	require.Zero(t, winner)
+
+	l.up.mode.Store(2) // A disconnected stateless request also frees its temporary reservation.
+	failed := uuid.NewString()
+	_, err = l.routeBody(ctx, failed, sideBody)
+	require.Error(t, err)
+	require.Equal(t, []int{0, 0, 0, 0}, ledger(failed))
+}
+
+func TestCellSideRequestWaitsForPendingSessionBinding(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := uuid.NewString()
+	ac := l.ids[0]
+	var digest []byte
+	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, ac).Scan(&digest))
+	pins := NewCellPinStore(integrationDB, integrationRedis)
+	post := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: ac, Target: [32]byte(digest), Fence: uuid.NewString(), New: true}
+	require.NoError(t, pins.Begin(ctx, post, false))
+
+	type result struct {
+		route *service.CellRoute
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		route, err := l.routeBody(ctx, id, `{"tools":[],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title?"}]}`)
+		done <- result{route, err}
+	}()
+	select {
+	case res := <-done:
+		l.gateway.CloseCellRoute(ctx, res.route)
+		t.Fatalf("side request returned before binding was confirmed: %v", res.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	otherCtx, stopOther := context.WithTimeout(ctx, 2*time.Second)
+	defer stopOther()
+	other, err := l.route(otherCtx, uuid.NewString(), false)
+	require.NoError(t, err, "an unrelated request can still use the idle Cell")
+	l.gateway.CloseCellRoute(otherCtx, other)
+	require.NotEqual(t, ac, other.Selection.Account.ID)
+	require.NoError(t, pins.Accept(ctx, post))
+	require.NoError(t, pins.ToolWait(ctx, post))
+	require.NoError(t, pins.Wake(ctx, l.group))
+	res := <-done
+	require.NoError(t, res.err)
+	l.gateway.CloseCellRoute(ctx, res.route)
+	require.Equal(t, ac, res.route.Selection.Account.ID)
+}
+
 func TestCellFirstCount503DoesNotClaimOwnership(t *testing.T) {
 	l := newCellRoutingLab(t)
 	ctx := context.Background()

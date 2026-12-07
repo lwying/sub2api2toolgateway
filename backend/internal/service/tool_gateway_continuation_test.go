@@ -97,7 +97,9 @@ func (r boundCellAccountRepoStub) GetByID(_ context.Context, id int64) (*Account
 
 type boundCellPinStoreStub struct {
 	CellPinStore
-	begins int
+	begins   int
+	finished []bool
+	waits    int
 }
 
 func (s *boundCellPinStoreStub) Begin(_ context.Context, _ CellPost, _ bool) error {
@@ -106,6 +108,18 @@ func (s *boundCellPinStoreStub) Begin(_ context.Context, _ CellPost, _ bool) err
 }
 
 func (s *boundCellPinStoreStub) Wake(_ context.Context, _ int64) error { return nil }
+
+func (s *boundCellPinStoreStub) Accept(context.Context, CellPost) error { return nil }
+
+func (s *boundCellPinStoreStub) Finish(_ context.Context, _ CellPost, rejected bool) error {
+	s.finished = append(s.finished, rejected)
+	return nil
+}
+
+func (s *boundCellPinStoreStub) ToolWait(context.Context, CellPost) error {
+	s.waits++
+	return nil
+}
 
 type boundCellConcurrencyStub struct {
 	ConcurrencyCache
@@ -154,3 +168,50 @@ func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) 
 	require.ErrorIs(t, err, ErrCellUnavailable)
 }
 
+func TestToolGatewaySideRequestHoldLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fresh      bool
+		stopReason string
+	}{
+		{"bound side request", false, "end_turn"},
+		{"fresh side request with branch header", true, "end_turn"},
+		{"fresh side request without terminal reason", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			acct := newAnthropicAPIKeyAccountForTest()
+			acct.ID = 911
+			acct.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "side-session")
+			if tc.fresh {
+				c.Request.Header.Set("X-AGW-Branch", "branch")
+			}
+			pins := &boundCellPinStoreStub{}
+			svc := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"` + tc.stopReason + `","usage":{"input_tokens":2,"output_tokens":1}}`)),
+			}}}
+			p := &ParsedRequest{
+				Model: "claude-sonnet-5-5",
+				Body:  NewRequestBodyRef([]byte(`{"tools":[],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title?"}]}`)),
+				CellRoute: &CellRoute{post: CellPost{
+					Key: CellSessionKey{ID: "side-session"}, Account: acct.ID, Target: cellTarget(acct), New: tc.fresh, SideRequest: tc.fresh,
+				}},
+			}
+			_, err := svc.Forward(ctx, c, acct, p)
+			require.NoError(t, err)
+			if tc.fresh {
+				require.Equal(t, []bool{false}, pins.finished)
+				require.Zero(t, pins.waits)
+			} else {
+				require.Empty(t, pins.finished)
+				require.Equal(t, 1, pins.waits)
+			}
+		})
+	}
+}
