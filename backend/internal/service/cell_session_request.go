@@ -29,7 +29,7 @@ func ParseCellSessionRequest(header http.Header, body []byte) (CellSessionReques
 	if id == "" || !utf8.ValidString(id) || len(id) > 256 || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
 		return CellSessionRequest{}, errors.New("invalid conversation identifier")
 	}
-	r := CellSessionRequest{ID: id, SideRequest: isCellStatelessSideRequest(body)}
+	r := CellSessionRequest{ID: id, SideRequest: isCellSideRequest(body, false)}
 	gjson.GetBytes(body, "messages").ForEach(func(_, m gjson.Result) bool {
 		if m.Get("role").String() == "assistant" {
 			r.Continuation = true
@@ -50,6 +50,14 @@ func ParseCellSessionRequest(header http.Header, body []byte) (CellSessionReques
 }
 
 func isCellStatelessSideRequest(body []byte) bool {
+	// A request without an explicit ID must have well-formed turns before it can reserve a Cell.
+	return isCellSideRequest(body, true)
+}
+
+func isCellSideRequest(body []byte, validateMessages bool) bool {
+	if validateMessages && !gjson.ValidBytes(body) {
+		return false
+	}
 	root := gjson.ParseBytes(body)
 	messages := root.Get("messages")
 	if !messages.IsArray() {
@@ -67,14 +75,29 @@ func isCellStatelessSideRequest(body []byte) bool {
 		if hasAmbiguousCellFields(turn, "role", "content") {
 			return false
 		}
-		if role := turn.Get("role").String(); firstRole == "" && role != "system" {
+		role := turn.Get("role").String()
+		content := turn.Get("content")
+		if validateMessages {
+			switch role {
+			case "user", "assistant", "system":
+			default:
+				return false
+			}
+			if content.Type != gjson.String && !content.IsArray() {
+				return false
+			}
+		}
+		if firstRole == "" && role != "system" {
 			if role != "user" {
 				return false
 			}
 			firstRole = role
 		}
-		if blocks := turn.Get("content"); blocks.IsArray() {
-			for _, block := range blocks.Array() {
+		if content.IsArray() {
+			for _, block := range content.Array() {
+				if validateMessages && block.Get("type").Type != gjson.String {
+					return false
+				}
 				if hasAmbiguousCellFields(block, "type") {
 					return false
 				}

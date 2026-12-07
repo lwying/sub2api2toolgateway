@@ -180,6 +180,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 			req.Header.Add(h, v)
 		}
 	}
+	if r != nil && r.syntheticSession {
+		req.Header.Set(claudeCodeSessionHeader, r.post.Key.ID)
+	}
 	req.Header.Set("X-Api-Key", key)
 	if a.ProxyFallbackOriginID != nil && a.ProxyID == nil {
 		return nil, errors.New("Cell proxy unavailable; direct fallback disabled")
@@ -257,6 +260,11 @@ func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *A
 	}
 	if resp.StatusCode == http.StatusUnauthorized && s.rateLimitService != nil {
 		s.rateLimitService.HandleUpstreamError(ctx, a, resp.StatusCode, resp.Header, nil)
+	}
+	for _, name := range []string{"X-Should-Retry", "Retry-After"} {
+		if value := resp.Header.Get(name); value != "" {
+			c.Header(name, value)
+		}
 	}
 	c.Data(resp.StatusCode, "application/json", body)
 	return nil
