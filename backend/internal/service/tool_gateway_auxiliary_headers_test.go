@@ -88,6 +88,18 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 			wantRetained: 1,
 		},
 		{
+			name:         "bound headerless native WebSearch with forced tool_choice web_search (Sonnet 5) gets auxiliary class and retains hold",
+			body:         `{"model":"claude-sonnet-5","max_tokens":16000,"stream":true,"thinking":{"type":"disabled"},"system":[{"type":"text","text":"You run a web search for another Claude model."}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":[{"type":"text","text":"Perform a web search for the query: Anthropic IPO"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless native WebSearch with forced non-web_search tool_choice does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5","max_tokens":16000,"stream":true,"system":[{"type":"text","text":"You run a web search for another Claude model."}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],"tool_choice":{"type":"tool","name":"Bash"},"messages":[{"role":"user","content":[{"type":"text","text":"Perform a web search for the query: Anthropic IPO"}]}]}`,
+			wantClassHdr: "",
+			wantFinished: 1,
+		},
+		{
 			name:         "native web search with tool_result block does not infer auxiliary",
 			body:         `{"model":"claude-sonnet-5","max_tokens":128,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}]}`,
 			wantClassHdr: "",

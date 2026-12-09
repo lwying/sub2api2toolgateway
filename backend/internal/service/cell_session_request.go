@@ -223,9 +223,38 @@ func isCellAuxiliarySystem(sys gjson.Result) bool {
 	return true
 }
 
+func isCellWebSearchToolChoice(choice gjson.Result) bool {
+	if !choice.IsObject() || hasAmbiguousCellFields(choice, "type", "name") {
+		return false
+	}
+	fieldCount := 0
+	validKeys := true
+	choice.ForEach(func(k, _ gjson.Result) bool {
+		fieldCount++
+		switch k.String() {
+		case "type", "name":
+		default:
+			validKeys = false
+			return false
+		}
+		return true
+	})
+	if !validKeys {
+		return false
+	}
+	switch choice.Get("type").String() {
+	case "auto":
+		return fieldCount == 1
+	case "tool":
+		return fieldCount == 2 && choice.Get("name").Type == gjson.String && choice.Get("name").String() == "web_search"
+	default:
+		return false
+	}
+}
+
 // isCellNativeWebSearchRequest strictly matches the official Claude Desktop/Code
 // native WebSearch side request (single web_search_20250305 server tool with
-// auto tool_choice and one user text message). Clients without
+// auto or forced web_search tool_choice and one user text message). Clients without
 // CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 omit X-Claude-Code-Request-Class on these
 // requests; forwarding them without the auxiliary class causes the Cell's main
 // dynamic-tool decoder to reject the schema-less server tool with HTTP 400.
@@ -252,8 +281,7 @@ func isCellNativeWebSearchRequest(body []byte) bool {
 	if tool.Get("type").String() != "web_search_20250305" || tool.Get("name").String() != "web_search" || tool.Get("input_schema").Exists() {
 		return false
 	}
-	choice := root.Get("tool_choice")
-	if !choice.IsObject() || hasAmbiguousCellFields(choice, "type") || choice.Get("type").String() != "auto" {
+	if !isCellWebSearchToolChoice(root.Get("tool_choice")) {
 		return false
 	}
 	messages := root.Get("messages")
