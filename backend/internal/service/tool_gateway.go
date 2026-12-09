@@ -182,6 +182,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 			req.Header.Add(h, v)
 		}
 	}
+	if shouldInferCellAuxiliaryClass(c.Request.Header, body, r) {
+		req.Header.Set("X-Claude-Code-Request-Class", "auxiliary")
+	}
 	if r != nil && r.syntheticSession {
 		req.Header.Set(claudeCodeSessionHeader, r.post.Key.ID)
 	}
@@ -368,10 +371,10 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		}
 	}
 	if err == nil && c.GetBool(cellTerminalKey) {
-		subScope := strings.TrimSpace(c.GetHeader("X-Claude-Code-Agent-Id")) != "" ||
-			strings.TrimSpace(c.GetHeader("X-AGW-Branch")) != "" ||
+		subScope := headerHasAnyValue(c.Request.Header, "X-Claude-Code-Agent-Id") ||
+			headerHasAnyValue(c.Request.Header, "X-AGW-Branch") ||
 			(p.CellRoute != nil && !p.CellRoute.post.New &&
-				(strings.TrimSpace(c.GetHeader("X-Claude-Code-Request-Class")) == "auxiliary" || isCellToollessSideRequest(p.Body.Bytes())))
+				(strings.TrimSpace(c.GetHeader("X-Claude-Code-Request-Class")) == "auxiliary" || isCellToollessSideRequest(p.Body.Bytes()) || isCellNativeWebSearchRequest(p.Body.Bytes())))
 		if subScope {
 			if s.cellPins != nil && p.CellRoute != nil {
 				mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

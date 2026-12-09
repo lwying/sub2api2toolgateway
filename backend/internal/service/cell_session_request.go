@@ -136,3 +136,166 @@ func hasAmbiguousCellFields(object gjson.Result, fields ...string) bool {
 	})
 	return ambiguous
 }
+
+func headerHasAnyValue(header http.Header, key string) bool {
+	for _, v := range header.Values(key) {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCellAuxiliaryTextBlock(block gjson.Result, requireText bool) bool {
+	if !block.IsObject() || hasAmbiguousCellFields(block, "type", "text", "cache_control") {
+		return false
+	}
+	validFields := true
+	block.ForEach(func(k, v gjson.Result) bool {
+		switch k.String() {
+		case "type", "text":
+		case "cache_control":
+			if !v.IsObject() {
+				validFields = false
+				return false
+			}
+		default:
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields {
+		return false
+	}
+	if block.Get("type").String() != "text" || block.Get("text").Type != gjson.String {
+		return false
+	}
+	return !requireText || strings.TrimSpace(block.Get("text").String()) != ""
+}
+
+func isCellAuxiliaryMessage(msg gjson.Result) bool {
+	if !msg.IsObject() || hasAmbiguousCellFields(msg, "role", "content") {
+		return false
+	}
+	validFields := true
+	msg.ForEach(func(k, _ gjson.Result) bool {
+		if key := k.String(); key != "role" && key != "content" {
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields || msg.Get("role").String() != "user" {
+		return false
+	}
+	content := msg.Get("content")
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.String()) != ""
+	}
+	if !content.IsArray() {
+		return false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	for _, block := range blocks {
+		if !isCellAuxiliaryTextBlock(block, true) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCellAuxiliarySystem(sys gjson.Result) bool {
+	if !sys.Exists() || sys.Type == gjson.Null || sys.Type == gjson.String {
+		return true
+	}
+	if !sys.IsArray() {
+		return false
+	}
+	for _, block := range sys.Array() {
+		if !isCellAuxiliaryTextBlock(block, false) {
+			return false
+		}
+	}
+	return true
+}
+
+// isCellNativeWebSearchRequest strictly matches the official Claude Desktop/Code
+// native WebSearch side request (single web_search_20250305 server tool with
+// auto tool_choice and one user text message). Clients without
+// CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 omit X-Claude-Code-Request-Class on these
+// requests; forwarding them without the auxiliary class causes the Cell's main
+// dynamic-tool decoder to reject the schema-less server tool with HTTP 400.
+func isCellNativeWebSearchRequest(body []byte) bool {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() || hasAmbiguousCellFields(root, "tools", "tool_choice", "messages", "system") {
+		return false
+	}
+	tools := root.Get("tools")
+	if !tools.IsArray() {
+		return false
+	}
+	toolItems := tools.Array()
+	if len(toolItems) != 1 || !toolItems[0].IsObject() {
+		return false
+	}
+	tool := toolItems[0]
+	if hasAmbiguousCellFields(tool, "type", "name", "input_schema") {
+		return false
+	}
+	if tool.Get("type").String() != "web_search_20250305" || tool.Get("name").String() != "web_search" || tool.Get("input_schema").Exists() {
+		return false
+	}
+	choice := root.Get("tool_choice")
+	if !choice.IsObject() || hasAmbiguousCellFields(choice, "type") || choice.Get("type").String() != "auto" {
+		return false
+	}
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := messages.Array()
+	if len(turns) != 1 || !isCellAuxiliaryMessage(turns[0]) {
+		return false
+	}
+	return isCellAuxiliarySystem(root.Get("system"))
+}
+
+// isCellSingleTurnAuxiliaryRequest strictly matches single-user-message
+// toolless auxiliary requests accepted by the Cell's AuxiliaryHandler
+// (WebFetch summarization, model-switch check, Auto-mode classifier, etc.).
+// Multi-turn toolless side requests are intentionally excluded so they retain
+// their existing main-bridge handling.
+func isCellSingleTurnAuxiliaryRequest(body []byte) bool {
+	if !isCellSideRequest(body, true) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	if hasAmbiguousCellFields(root, "system") {
+		return false
+	}
+	turns := root.Get("messages").Array()
+	if len(turns) != 1 || !isCellAuxiliaryMessage(turns[0]) {
+		return false
+	}
+	return isCellAuxiliarySystem(root.Get("system"))
+}
+
+func shouldInferCellAuxiliaryClass(header http.Header, body []byte, r *CellRoute) bool {
+	if r == nil || r.post.New || r.post.CountOnly || r.syntheticSession {
+		return false
+	}
+	if len(header.Values("X-Claude-Code-Request-Class")) != 0 {
+		return false
+	}
+	if headerHasAnyValue(header, "X-Claude-Code-Agent-Id") || headerHasAnyValue(header, "X-AGW-Branch") {
+		return false
+	}
+	return isCellNativeWebSearchRequest(body) || isCellSingleTurnAuxiliaryRequest(body)
+}
