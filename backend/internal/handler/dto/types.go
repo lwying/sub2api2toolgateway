@@ -210,7 +210,21 @@ type AdminGroup struct {
 	SortOrder int `json:"sort_order"`
 }
 
+type CellAccountProjection struct {
+	NodeSchedulable    bool           `json:"node_schedulable"`
+	NodeReason         string         `json:"node_reason,omitempty"`
+	CellAuthMode       string         `json:"cell_auth_mode,omitempty"`
+	SubscriptionType   string         `json:"subscription_type,omitempty"`
+	LoginExpiresAt     string         `json:"login_expires_at,omitempty"`
+	IdentityState      string         `json:"identity_state,omitempty"`
+	RouteAuthFailed    bool           `json:"route_auth_failed"`
+	CellUpstreamHealth map[string]any `json:"cell_upstream_health,omitempty"`
+	CellQuotaSnapshot  map[string]any `json:"cell_quota_snapshot,omitempty"`
+	CellResetCredits   map[string]any `json:"cell_reset_credits,omitempty"`
+}
+
 type Account struct {
+	*CellAccountProjection
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
 	Notes    *string `json:"notes"`
@@ -340,6 +354,7 @@ type Account struct {
 // repeated account_groups and groups object graphs. Fetch /admin/accounts/:id
 // for the complete Account DTO when editing or inspecting an account.
 type AccountListItem struct {
+	*CellAccountProjection
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
 	Notes    *string `json:"notes"`

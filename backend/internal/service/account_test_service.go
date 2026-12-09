@@ -65,11 +65,12 @@ type TestEvent struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// AccountTestOptions carries optional media for admin connectivity tests.
+// AccountTestOptions carries optional media and a Cell recovery callback.
 // ImageDataURL / AudioDataURL are full data URLs (data:<mime>;base64,...).
 type AccountTestOptions struct {
-	ImageDataURL string
-	AudioDataURL string
+	ImageDataURL  string
+	AudioDataURL  string
+	OnCellSuccess func(*Account)
 }
 
 func firstAccountTestOptions(opts []AccountTestOptions) AccountTestOptions {
@@ -428,7 +429,11 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 
 	if account.IsToolGateway() {
-		return s.testToolGatewayAccountConnection(c, account, modelID, prompt)
+		err := s.testToolGatewayAccountConnection(c, account, modelID, prompt)
+		if err == nil && testOpts.OnCellSuccess != nil {
+			testOpts.OnCellSuccess(account)
+		}
+		return err
 	}
 
 	return s.testClaudeAccountConnection(c, account, modelID)
@@ -720,9 +725,9 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 	req.Header.Set("X-Api-Key", authToken)
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := account.cellProxyURL()
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
 	}
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
@@ -737,7 +742,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 		return s.sendErrorAndEnd(c, errMsg)
 	}
 
-	return s.processClaudeStream(c, resp.Body)
+	return s.processClaudeStream(c, resp.Body, true)
 }
 
 func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Context, ctx context.Context, account *Account, testModelID string) error {
@@ -2950,13 +2955,21 @@ func createOpenAIChatCompletionsTestPayload(modelID string, prompt string) map[s
 }
 
 // processClaudeStream processes the SSE stream from Claude API
-func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader) error {
+func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader, requireMessageStop ...bool) error {
 	reader := bufio.NewReader(body)
+	seenMessage := false
+	cellProbe := len(requireMessageStop) > 0 && requireMessageStop[0]
 
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
+				if !seenMessage {
+					return s.sendErrorAndEnd(c, "Claude stream ended without a message event")
+				}
+				if cellProbe {
+					return s.sendErrorAndEnd(c, "Cell stream ended without message_stop")
+				}
 				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 				return nil
 			}
@@ -2970,6 +2983,12 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
+			if !seenMessage {
+				return s.sendErrorAndEnd(c, "Claude stream ended without a message event")
+			}
+			if cellProbe {
+				return s.sendErrorAndEnd(c, "Cell stream ended without message_stop")
+			}
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 			return nil
 		}
@@ -2982,13 +3001,22 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 		eventType, _ := data["type"].(string)
 
 		switch eventType {
+		case "message_start":
+			_, seen := data["message"].(map[string]any)
+			seenMessage = seenMessage || seen
 		case "content_block_delta":
 			if delta, ok := data["delta"].(map[string]any); ok {
+				if !cellProbe {
+					seenMessage = true
+				}
 				if text, ok := delta["text"].(string); ok {
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
 		case "message_stop":
+			if cellProbe && !seenMessage {
+				return s.sendErrorAndEnd(c, "Claude stream ended without a message event")
+			}
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 			return nil
 		case "error":
@@ -3427,7 +3455,7 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
-func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
+func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string, opts ...AccountTestOptions) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
 
 	w := httptest.NewRecorder()
@@ -3435,7 +3463,7 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 	ginCtx.Set(accountTestBackgroundKey, true)
 
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault, opts...)
 
 	finishedAt := time.Now()
 	body := w.Body.String()

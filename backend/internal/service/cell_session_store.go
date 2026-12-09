@@ -22,14 +22,22 @@ type CellWaiter interface {
 // CellPost identifies the exact admitted POST. Fence protects a newer segment
 // against late completion/cleanup from an older HTTP request.
 type CellPost struct {
-	Continuation bool
-	Key          CellSessionKey
-	Account      int64
-	Target       [32]byte
-	Fence        string
-	CountOnly    bool
-	New          bool
-	SideRequest  bool // A stateless request selected before a session binding exists.
+	Model                  string
+	ToolResult             bool
+	ToolWait               bool // Observed hold, rechecked under lock by Begin.
+	PenetratesHardCooldown bool // Set by Begin after validating an active Run.
+	Continuation           bool
+	Key                    CellSessionKey
+	Account                int64
+	Target                 [32]byte
+	Fence                  string
+	CountOnly              bool
+	New                    bool
+	SideRequest            bool // A stateless request selected before a session binding exists.
+}
+
+func (p CellPost) canCheckCooldownException() bool {
+	return !p.New && !p.CountOnly && p.ToolResult
 }
 
 type CellGroupMode int
@@ -42,10 +50,11 @@ const (
 
 type CellPinStore interface {
 	Admitted(context.Context, int64, [32]byte) (bool, error)
-	Begin(context.Context, CellPost, bool) error
+	Begin(context.Context, *CellPost, bool) error
 	Accept(context.Context, CellPost) error
 	Finish(context.Context, CellPost, bool) error
 	ToolWait(context.Context, CellPost) error
+	Retain(context.Context, CellPost) error
 	Join(ctx context.Context, groupID int64, capacity int) (CellWaiter, error)
 	Wake(context.Context, int64) error
 	Lookup(context.Context, CellSessionKey) (int64, error)

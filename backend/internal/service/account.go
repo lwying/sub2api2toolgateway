@@ -211,6 +211,9 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if a.IsToolGateway() {
+		return a.CellAdmits(CellPost{New: true}, time.Now())
+	}
 	if !a.IsActive() || !a.Schedulable {
 		return false
 	}

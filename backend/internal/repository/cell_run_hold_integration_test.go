@@ -43,27 +43,27 @@ func TestCellBeginMaxMainSessions(t *testing.T) {
 			var target []byte
 			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, account).Scan(&target))
 			pins := NewCellPinStore(integrationDB, integrationRedis)
-			newPost := func() service.CellPost {
-				return service.CellPost{
+			newPost := func() *service.CellPost {
+				return &service.CellPost{
 					Key:     service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()},
 					Account: account, Target: [32]byte(target), Fence: uuid.NewString(), New: true,
 				}
 			}
 			first := newPost()
 			require.NoError(t, pins.Begin(ctx, first, false))
-			require.NoError(t, pins.Accept(ctx, first))
+			require.NoError(t, pins.Accept(ctx, *first))
 			for i := 1; i < tc.limit; i++ {
 				require.NoError(t, pins.Begin(ctx, newPost(), false))
 			}
 			require.ErrorIs(t, pins.Begin(ctx, newPost(), false), service.ErrCellBusy)
 
 			// A continuation and overlapping Subagent POSTs share the bound session key.
-			bound := first
+			bound := *first
 			bound.New = false
 			for _, continuation := range []bool{true, false, false} {
 				bound.Continuation = continuation
 				bound.Fence = uuid.NewString()
-				require.NoError(t, pins.Begin(ctx, bound, true))
+				require.NoError(t, pins.Begin(ctx, &bound, true))
 			}
 			var holds int
 			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1`, account).Scan(&holds))
@@ -100,7 +100,7 @@ func TestCellHoldSurvivesToolWaitAndDisconnect(t *testing.T) {
 				require.Error(t, e)
 			}
 			expectBusy()
-			// An overlapping 409 and an unknown transport outcome must not free this Run.
+			// An overlapping refusal and an unknown transport outcome must not free this Run.
 			l.up.mode.Store(4)
 			_, err = l.route(ctx, session, true)
 			require.ErrorIs(t, err, service.ErrCellResponseWritten)
@@ -169,11 +169,37 @@ func TestCellStatelessSideRequestsDoNotClaimOrReleaseMainRun(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, winner)
 
-	l.up.mode.Store(2) // A disconnected stateless request also frees its temporary reservation.
+	l.up.mode.Store(2)
 	failed := uuid.NewString()
 	_, err = l.routeBody(ctx, failed, sideBody)
 	require.Error(t, err)
-	require.Equal(t, []int{0, 0, 0, 0}, ledger(failed))
+	require.Equal(t, []int{0, 0, 1, 1}, ledger(failed))
+}
+
+func TestCellAccepted429ReplayReleasesRunHold(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := t.Context()
+	id := uuid.NewString()
+	digest := sha256.Sum256([]byte(id))
+	l.up.mode.Store(6) // 429 with a trusted accepted receipt.
+	_, err := l.route(ctx, id, false)
+	require.ErrorIs(t, err, service.ErrCellResponseWritten)
+	var account int64
+	var accepted bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT account_id, accepted
+		FROM tool_gateway_run_posts WHERE session_digest=$1`, digest[:]).Scan(&account, &accepted))
+	require.True(t, accepted)
+	l.up.mode.Store(0)
+	route, err := l.route(ctx, id, false)
+	require.NoError(t, err)
+	l.gateway.CloseCellRoute(ctx, route)
+	require.Equal(t, account, route.Selection.Account.ID)
+	var holds, posts int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM tool_gateway_run_holds WHERE session_digest=$1),
+		(SELECT count(*) FROM tool_gateway_run_posts WHERE session_digest=$1)`, digest[:]).Scan(&holds, &posts))
+	require.Zero(t, holds)
+	require.Zero(t, posts)
 }
 
 func TestCellSideRequestWaitsForPendingSessionBinding(t *testing.T) {
@@ -186,7 +212,7 @@ func TestCellSideRequestWaitsForPendingSessionBinding(t *testing.T) {
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, ac).Scan(&digest))
 	pins := NewCellPinStore(integrationDB, integrationRedis)
 	post := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: ac, Target: [32]byte(digest), Fence: uuid.NewString(), New: true}
-	require.NoError(t, pins.Begin(ctx, post, false))
+	require.NoError(t, pins.Begin(ctx, &post, false))
 
 	type result struct {
 		route *service.CellRoute
@@ -232,6 +258,11 @@ func TestCellFirstCount503DoesNotClaimOwnership(t *testing.T) {
 	require.NoError(t, integrationDB.QueryRow(`SELECT (SELECT count(*) FROM tool_gateway_session_owners WHERE session_digest=$1),(SELECT count(*) FROM tool_gateway_session_bindings WHERE session_id=$2),(SELECT count(*) FROM tool_gateway_run_holds WHERE session_digest=$1)`, d[:], id).Scan(&owners, &bindings, &holds))
 	require.Equal(t, []int{0, 0, 0}, []int{owners, bindings, holds})
 	require.Zero(t, integrationRedis.Exists(ctx, fmt.Sprintf("tg_pin:%d:%s", l.group, id)).Val())
+	l.up.count.Store(false)
+	l.up.mode.Store(0)
+	first, err := l.route(ctx, id, false)
+	require.NoError(t, err)
+	l.gateway.CloseCellRoute(ctx, first)
 }
 
 func TestCellUnconfirmedAndMixedGroup(t *testing.T) {
@@ -303,8 +334,8 @@ func TestCellRejectedOverlapPreservesAcceptedResponse(t *testing.T) {
 	a := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: r.Selection.Account.ID, Target: [32]byte(digest), Fence: uuid.NewString()}
 	b := a
 	b.Fence = uuid.NewString()
-	require.NoError(t, s.Begin(ctx, a, true))
-	require.NoError(t, s.Begin(ctx, b, true))
+	require.NoError(t, s.Begin(ctx, &a, true))
+	require.NoError(t, s.Begin(ctx, &b, true))
 	require.NoError(t, s.Finish(ctx, b, true))
 	require.NoError(t, s.Accept(ctx, a))
 	require.NoError(t, s.Finish(ctx, a, false))
@@ -327,14 +358,17 @@ func TestCellTerminalDoesNotDiscardAnUnresolvedPOST(t *testing.T) {
 	earlier := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: r.Selection.Account.ID, Target: [32]byte(target), Fence: uuid.NewString()}
 	later := earlier
 	later.Fence = uuid.NewString()
-	require.NoError(t, s.Begin(ctx, earlier, true))
-	require.NoError(t, s.Begin(ctx, later, true))
+	require.NoError(t, s.Begin(ctx, &earlier, true))
+	require.NoError(t, s.Begin(ctx, &later, true))
 	require.NoError(t, s.Accept(ctx, later))
 	require.NoError(t, s.Finish(ctx, later, false))
 	var pending int
 	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM tool_gateway_run_posts WHERE fence=$1`, earlier.Fence).Scan(&pending))
 	require.Equal(t, 1, pending)
-	require.NoError(t, s.Finish(ctx, earlier, true))
+	require.NoError(t, s.Accept(ctx, earlier))
+	require.NoError(t, s.Finish(ctx, earlier, false))
+	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1`, earlier.Account).Scan(&pending))
+	require.Zero(t, pending)
 }
 
 func TestCellStaleResponseCannotClearNewHold(t *testing.T) {
@@ -350,11 +384,11 @@ func TestCellStaleResponseCannotClearNewHold(t *testing.T) {
 	var target []byte
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&target))
 	old := service.CellPost{Key: k, Account: r.Selection.Account.ID, Target: [32]byte(target), Fence: uuid.NewString()}
-	require.NoError(t, s.Begin(ctx, old, true))
+	require.NoError(t, s.Begin(ctx, &old, true))
 	require.NoError(t, s.Accept(ctx, old))
 	newer := old
 	newer.Fence = uuid.NewString()
-	require.NoError(t, s.Begin(ctx, newer, true))
+	require.NoError(t, s.Begin(ctx, &newer, true))
 	require.NoError(t, s.Accept(ctx, newer))
 	require.NoError(t, s.Finish(ctx, old, false))
 	var fence string

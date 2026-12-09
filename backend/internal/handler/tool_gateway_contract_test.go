@@ -36,6 +36,7 @@ type cellGatewayFixture struct {
 	key     *service.APIKey
 	usage   *openAIWSUsageHandlerUsageLogRepoStub
 	charges *compatStreamUsageBillingRepo
+	account *service.Account
 }
 
 func cellGateway(t *testing.T, reply func(*http.Request) (*http.Response, error)) cellGatewayFixture {
@@ -50,7 +51,7 @@ func cellGateway(t *testing.T, reply func(*http.Request) (*http.Response, error)
 	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, charges, nil, nil, nil, &stickyWritebackCache{}, cfg, snap, slots, service.NewBillingService(cfg, nil), nil, nil, nil, nodeIngressStub{reply}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	cache := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(cache.Stop)
-	return cellGatewayFixture{&GatewayHandler{gatewayService: gw, billingCacheService: cache, cfg: cfg, maxAccountSwitches: 1, concurrencyHelper: NewConcurrencyHelper(slots, SSEPingFormatClaude, 0)}, &service.APIKey{ID: 912, UserID: 913, GroupID: &group.ID, Group: group, User: &service.User{ID: 913, Balance: 100}}, usage, charges}
+	return cellGatewayFixture{&GatewayHandler{gatewayService: gw, billingCacheService: cache, cfg: cfg, maxAccountSwitches: 1, concurrencyHelper: NewConcurrencyHelper(slots, SSEPingFormatClaude, 0)}, &service.APIKey{ID: 912, UserID: 913, GroupID: &group.ID, Group: group, User: &service.User{ID: 913, Balance: 100}}, usage, charges, account}
 }
 func (f cellGatewayFixture) post(path, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
@@ -68,6 +69,41 @@ func (f cellGatewayFixture) post(path, body string) *httptest.ResponseRecorder {
 }
 
 const cellRequest = `{ "model":"claude-sonnet-4.5", "max_tokens":64, "tools":[{"name":"Read","input_schema":{"type":"object"},"defer_loading":true,"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello"},{"role":"system","content":"context"}] }` + "\n"
+
+func TestCellBoundCooldownHTTPStatus(t *testing.T) {
+	for _, tt := range []struct {
+		state, reason, errorType string
+		status                   int
+		deadline                 bool
+	}{
+		{"rate_limited", "", "rate_limit_error", http.StatusTooManyRequests, true},
+		{"overloaded", "", "overloaded_error", 529, true},
+		{"overloaded", "", "overloaded_error", 529, false},
+		{"cooldown", "overloaded", "overloaded_error", 529, true},
+		{"action_required", "", "api_error", http.StatusServiceUnavailable, false},
+	} {
+		t.Run(tt.state+tt.reason, func(t *testing.T) {
+			fixture := cellGateway(t, func(*http.Request) (*http.Response, error) {
+				t.Fatal("cooling Cell must not forward upstream")
+				return nil, nil
+			})
+			health := map[string]any{"state": tt.state, "reason_code": tt.reason}
+			if tt.deadline {
+				health["until"] = time.Now().Add(time.Hour).Format(time.RFC3339Nano)
+			}
+			fixture.account.Extra["upstream_health"] = health
+			fixture.handler.gatewayService.SetCellPins(&recordingCellPinStore{boundAccount: fixture.account.ID})
+			response := fixture.post("/v1/messages", cellRequest)
+			require.Equal(t, tt.status, response.Code)
+			require.Contains(t, response.Body.String(), `"type":"`+tt.errorType+`"`)
+			if tt.deadline {
+				require.Equal(t, "300", response.Header().Get("Retry-After"))
+			} else {
+				require.Empty(t, response.Header().Get("Retry-After"))
+			}
+		})
+	}
+}
 
 func TestToolGatewayToolRoundSettlesEachSegment(t *testing.T) {
 	segments := []struct {
@@ -220,13 +256,14 @@ func TestToolGatewayWireContract(t *testing.T) {
 type recordingCellPinStore struct {
 	boundAccount int64
 	toolWaits    int
+	retains      int
 	finishes     int
 }
 
 func (s *recordingCellPinStore) Admitted(context.Context, int64, [32]byte) (bool, error) {
 	return true, nil
 }
-func (s *recordingCellPinStore) Begin(context.Context, service.CellPost, bool) error { return nil }
+func (s *recordingCellPinStore) Begin(context.Context, *service.CellPost, bool) error { return nil }
 func (s *recordingCellPinStore) Accept(_ context.Context, p service.CellPost) error {
 	s.boundAccount = p.Account
 	return nil
@@ -239,6 +276,11 @@ func (s *recordingCellPinStore) ToolWait(context.Context, service.CellPost) erro
 	s.toolWaits++
 	return nil
 }
+func (s *recordingCellPinStore) Retain(context.Context, service.CellPost) error {
+	s.retains++
+	return nil
+}
+
 func (s *recordingCellPinStore) Join(context.Context, int64, int) (service.CellWaiter, error) {
 	return immediateCellWaiter{}, nil
 }
@@ -260,7 +302,7 @@ func (immediateCellWaiter) First(context.Context) (bool, error) { return true, n
 func (immediateCellWaiter) Wait(context.Context) error          { return nil }
 func (immediateCellWaiter) Close()                              {}
 
-func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
+func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
 	pins := &recordingCellPinStore{}
 	f := cellGateway(t, func(*http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -306,7 +348,7 @@ func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
 		return w.Code
 	}
 
-	// 1. Subagent end_turn calls ToolWait (retaining parent session hold), not Finish.
+	// 1. Subagent end_turn retains the parent session hold.
 	pins.boundAccount = 911
 	code := sendWithHeaders(http.Header{
 		"Content-Type":                {"application/json"},
@@ -315,17 +357,17 @@ func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
 		"X-Claude-Code-Request-Class": {"subagent"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
-	require.Equal(t, 1, pins.toolWaits)
+	require.Equal(t, 1, pins.retains)
 	require.Equal(t, 0, pins.finishes)
 
-	// 2. Bound in-turn auxiliary (WebFetch/WebSearch) end_turn also calls ToolWait, not Finish.
+	// 2. Bound in-turn auxiliary (WebFetch/WebSearch) end_turn retains the hold.
 	code = sendWithHeaders(http.Header{
 		"Content-Type":                {"application/json"},
 		"X-Claude-Code-Session-Id":    {"s3-session"},
 		"X-Claude-Code-Request-Class": {"auxiliary"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
-	require.Equal(t, 2, pins.toolWaits)
+	require.Equal(t, 2, pins.retains)
 	require.Equal(t, 0, pins.finishes)
 
 	// 3. Main session end_turn calls Finish to release the session hold.
@@ -334,8 +376,9 @@ func TestToolGatewaySubscopeTerminalRetainsParentHoldViaToolWait(t *testing.T) {
 		"X-Claude-Code-Session-Id": {"s3-session"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
-	require.Equal(t, 2, pins.toolWaits)
+	require.Equal(t, 2, pins.retains)
 	require.Equal(t, 1, pins.finishes)
+	require.Zero(t, pins.toolWaits)
 }
 
 func TestToolGatewayHandlerBillsAbortedStreamNon2xxAndSkipsReplayDoubleCharge(t *testing.T) {

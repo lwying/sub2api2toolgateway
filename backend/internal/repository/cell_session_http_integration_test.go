@@ -49,6 +49,15 @@ func (u *cellHTTPRecorder) Do(r *http.Request, _ string, _ int64, _ int) (*http.
 		status = 503
 	case 4:
 		status = 409
+		h.Set("X-AGW-Segment-Outcome", "refused_before_start")
+	case 5, 6, 7, 8:
+		status = 429
+		outcome := map[int32]string{5: "refused_before_start", 6: "accepted", 7: "unknown"}[u.mode.Load()]
+		if outcome != "" {
+			h.Set("X-AGW-Segment-Outcome", outcome)
+		}
+	case 9:
+		status = 409
 	}
 	body := fmt.Sprintf(`{"type":"message","stop_reason":%q,"model":"claude-sonnet-4.5","usage":{"input_tokens":3,"output_tokens":1}}`, reason)
 	if u.stream.Load() {
@@ -82,7 +91,7 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	h := handler.NewGatewayHandler(gw, nil, nil, nil, nil, slots, bc, nil, nil, nil, nil, nil, nil, cfg, nil)
 	ids := map[int64]int{}
 	for i := range 2 {
-		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"base_url": "https://cell.example", "api_key": fmt.Sprintf("fixture-%d", i)}})
+		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Concurrency: 1, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"base_url": "https://cell.example", "api_key": fmt.Sprintf("fixture-%d", i)}})
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
 		admitFixtureCell(t, a.ID)
 		ids[a.ID] = i

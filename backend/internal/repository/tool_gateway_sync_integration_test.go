@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -57,7 +58,7 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	var sched bool
 	read := func() {
 		t.Helper()
-		require.NoError(t, integrationDB.QueryRowContext(ctx, `select id,credentials::text,encode(tool_gateway_target_digest(credentials,extra),'hex'),schedulable from accounts where extra->>'node_id'=$1 and extra->>'cell_id'='c1'`, node).Scan(&id, &credential, &digest, &sched))
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `select id,credentials::text,encode(tool_gateway_target_digest(credentials,extra),'hex'),schedulable AND COALESCE((extra->>'node_schedulable')::boolean,true) from accounts where extra->>'node_id'=$1 and extra->>'cell_id'='c1'`, node).Scan(&id, &credential, &digest, &sched))
 	}
 	read()
 	require.False(t, sched)
@@ -73,17 +74,41 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	if opened != "fixture-one" {
 		t.Fatal("wrong decrypted key")
 	}
-	_, err = integrationDB.ExecContext(ctx, `update accounts set temp_unschedulable_until=now()+interval '1 hour' where id=$1`, id)
+	_, err = integrationDB.ExecContext(ctx, `update accounts set temp_unschedulable_until=now()+interval '1 hour',
+		extra=extra||'{"route_auth_failed":true,"route_auth_failed_at":"2000-01-01T00:00:00Z"}'::jsonb where id=$1`, id)
 	require.NoError(t, err)
+	accountRepo := NewAccountRepository(integrationEntClient, integrationDB, nil)
+	unchanged := batch
+	unchanged.Cells = batch.Cells[:1]
+	unchangedResult, err := r.ApplyToolGatewaySync(ctx, &unchanged, enc)
+	require.NoError(t, err)
+	require.False(t, unchangedResult.Items[0].CredentialUpdated)
+	account, err := accountRepo.GetByID(ctx, id)
+	require.NoError(t, err)
+	require.True(t, account.CellRouteAuthFailed())
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET credentials=
+		(credentials-'cell_key_ciphertext'-'cell_key_sha256'-'cell_target_digest')||'{"api_key":"fixture-one"}'::jsonb
+		WHERE id=$1`, id)
+	require.NoError(t, err)
+	sealedResult, err := r.ApplyToolGatewaySync(ctx, &unchanged, enc)
+	require.NoError(t, err)
+	require.True(t, sealedResult.Items[0].CredentialUpdated)
+	account, err = accountRepo.GetByID(ctx, id)
+	require.NoError(t, err)
+	require.True(t, account.CellRouteAuthFailed())
 	status := batch
-	status.Cells = []service.ToolGatewaySyncCellInput{{CellID: "c1", Name: "must-not-rename", Concurrency: 9, Schedulable: &ready, Reason: "ready"}}
+	status.Cells = []service.ToolGatewaySyncCellInput{{CellID: "c1", Name: "must-not-rename", Schedulable: &ready, Reason: "ready"}}
 	rot := batch
 	rot.Cells = []service.ToolGatewaySyncCellInput{{CellID: "c1", Name: "first", Concurrency: 2, APIKey: "fixture-rotated", Schedulable: &ready}}
 	done := make(chan error, 1)
 	go func() { _, e := r.ApplyToolGatewaySync(ctx, &status, nil); done <- e }()
-	_, err = r2.ApplyToolGatewaySync(ctx, &rot, enc)
+	rotated, err := r2.ApplyToolGatewaySync(ctx, &rot, enc)
 	require.NoError(t, err)
+	require.True(t, rotated.Items[0].CredentialUpdated)
 	require.NoError(t, <-done)
+	account, err = accountRepo.GetByID(ctx, id)
+	require.NoError(t, err)
+	require.False(t, account.CellRouteAuthFailed())
 	read()
 	require.True(t, sched)
 	require.NotEqual(t, before, digest)
@@ -155,6 +180,41 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 
 }
 
+func TestCellLegacyNodePauseMigrationIsIdempotent(t *testing.T) {
+	ctx := t.Context()
+	tx, err := integrationDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `CREATE TEMP TABLE accounts (
+		id integer PRIMARY KEY, extra jsonb, schedulable boolean,
+		auto_pause_on_expired boolean, expires_at timestamptz
+	);
+	INSERT INTO accounts VALUES
+		(1, '{"tool_gateway_mode":true,"sync_reason":"gateway_unready"}',false,false,now()-interval '1 day'),
+		(2, '{"tool_gateway_mode":true,"sync_reason":"gateway_unready"}',false,true,now()-interval '1 day'),
+		(3, '{"tool_gateway_mode":true,"node_schedulable":false,"sync_reason":"gateway_unready"}',false,false,NULL),
+		(4, '{"tool_gateway_mode":true}',false,false,NULL),
+		(5, '{"sync_reason":"gateway_unready"}',false,false,NULL),
+		(6, '{"tool_gateway_mode":true,"sync_reason":"ready"}',false,false,NULL)`)
+	require.NoError(t, err)
+	migration, err := migrations.FS.ReadFile("259_cell_node_schedulable.sql")
+	require.NoError(t, err)
+	for _, want := range []int64{1, 0} {
+		result, err := tx.ExecContext(ctx, string(migration))
+		require.NoError(t, err)
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.Equal(t, want, affected)
+	}
+	var changed bool
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT schedulable AND extra->'node_schedulable'='false'::jsonb FROM accounts WHERE id=1`).Scan(&changed))
+	require.True(t, changed)
+	var schedulable, hasNodeBit bool
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT schedulable,extra ? 'node_schedulable' FROM accounts WHERE id=6`).Scan(&schedulable, &hasNodeBit))
+	require.False(t, schedulable)
+	require.False(t, hasNodeBit)
+}
+
 func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 	ctx := t.Context()
 	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
@@ -187,9 +247,59 @@ func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COALESCE(extra->>'max_main_sessions',''), extra->>'max_scopes', concurrency FROM accounts WHERE id=$1`, result.Items[0].AccountID).Scan(&storedLimit, &storedScopes, &concurrency))
 			require.Equal(t, step.storedLimit, storedLimit)
 			require.Equal(t, "12", storedScopes)
-			require.Equal(t, 2, concurrency)
+			if step.key == "" {
+				require.Equal(t, 9, concurrency)
+			} else {
+				require.Equal(t, 2, concurrency)
+			}
 		})
 	}
+}
+
+func TestToolGatewaySyncKeylessSnapshotAndDecommissionPostgres(t *testing.T) {
+	ctx := t.Context()
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
+	require.NoError(t, err)
+	node := uuid.NewString()
+	batch := service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: "https://" + node + ".example", TargetGroupID: group.ID,
+		ControlBaseURL: "https://control.example", NodeControlToken: "fixture-control-token",
+		Cells: []service.ToolGatewaySyncCellInput{{CellID: "cell", Name: "cell", APIKey: "fixture", Revision: 10,
+			AccountBindingGeneration: 3, IdentityState: new("ready"), Concurrency: 2, MaxScopes: 4, MaxMainSessions: 1}}}
+	result, err := repo.ApplyToolGatewaySync(ctx, &batch, enc)
+	require.NoError(t, err)
+	id := result.Items[0].AccountID
+	batch.SnapshotOnly, batch.ControlBaseURL, batch.NodeControlToken = true, "", ""
+	batch.Cells[0] = service.ToolGatewaySyncCellInput{CellID: "cell", Revision: 11, Concurrency: 5, MaxScopes: 8, MaxMainSessions: 3}
+	_, err = repo.ApplyToolGatewaySync(ctx, &batch, nil)
+	require.NoError(t, err)
+	var concurrency, scopes, sessions int
+	var controlURL, controlToken string
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT concurrency,extra->>'max_scopes',extra->>'max_main_sessions',credentials->>'control_base_url',credentials->>'node_control_token' FROM accounts WHERE id=$1`, id).
+		Scan(&concurrency, &scopes, &sessions, &controlURL, &controlToken))
+	require.Equal(t, []int{5, 8, 3}, []int{concurrency, scopes, sessions})
+	require.Equal(t, "https://control.example", controlURL)
+	require.Equal(t, "fixture-control-token", controlToken)
+
+	batch.SnapshotOnly = false
+	batch.Cells[0] = service.ToolGatewaySyncCellInput{CellID: "cell", Schedulable: new(false), Reason: "decommissioned", IdentityState: new("signed_out")}
+	result, err = repo.ApplyToolGatewaySync(ctx, &batch, nil)
+	require.NoError(t, err)
+	require.False(t, result.Items[0].Stale)
+	require.False(t, result.Items[0].Schedulable)
+	var adminEnabled, nodeEnabled, hasControl bool
+	var reason, identity string
+	var generation, revision int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT schedulable,extra->>'node_schedulable',extra->>'node_reason',extra->>'account_binding_generation',extra->>'identity_state',extra->>'revision',credentials ?| ARRAY['control_base_url','node_control_token'] FROM accounts WHERE id=$1`, id).
+		Scan(&adminEnabled, &nodeEnabled, &reason, &generation, &identity, &revision, &hasControl))
+	require.True(t, adminEnabled)
+	require.False(t, nodeEnabled)
+	require.Equal(t, "decommissioned", reason)
+	require.Equal(t, 3, generation)
+	require.Equal(t, "ready", identity)
+	require.Equal(t, 11, revision)
+	require.False(t, hasControl)
 }
 
 func TestCellDrainingOnlyAllowsExistingRunContinuation(t *testing.T) {
@@ -200,9 +310,11 @@ func TestCellDrainingOnlyAllowsExistingRunContinuation(t *testing.T) {
 	first, err := l.route(ctx, session, false)
 	require.NoError(t, err)
 	first.Selection.ReleaseFunc()
-	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET schedulable=false,extra=extra||'{"sync_reason":"draining_inflight"}'::jsonb WHERE id IN ($1,$2)`, l.ids[0], l.ids[1])
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"node_schedulable":false,"sync_reason":"draining_inflight"}'::jsonb WHERE id IN ($1,$2)`, l.ids[0], l.ids[1])
 	require.NoError(t, err)
 	_, err = l.route(ctx, uuid.NewString(), false)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	_, err = l.routeBody(ctx, session, `{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"new turn"}]}`)
 	require.ErrorIs(t, err, service.ErrCellUnavailable)
 	_, err = l.route(ctx, session, false)
 	require.ErrorIs(t, err, service.ErrCellUnavailable)

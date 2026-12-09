@@ -67,6 +67,25 @@ func (s *OpsService) GetAccountAvailabilityStats(ctx context.Context, platformFi
 
 		isAvailable := acc.Status == StatusActive && acc.Schedulable && !isRateLimited && !isOverloaded && !isTempUnsched
 
+		errorMessage := acc.ErrorMessage
+		if acc.IsToolGateway() {
+			state, reason := acc.CellStateAndReason(now)
+			isAvailable = acc.CellAdmits(CellPost{New: true}, now)
+			switch state {
+			case "cooldown":
+				isOverloaded = isOverloaded || reason == "overloaded"
+				isRateLimited = isRateLimited || !isOverloaded
+			case "route_auth_failed", "identity_changed", "duplicate_subject", "signed_out", "action_required", "node_unschedulable":
+				hasError = true
+			}
+			if state != "available" {
+				errorMessage = state
+				if reason != "" {
+					errorMessage += ": " + reason
+				}
+			}
+		}
+
 		if acc.Platform != "" {
 			if _, ok := platform[acc.Platform]; !ok {
 				platform[acc.Platform] = &PlatformAvailability{
@@ -130,7 +149,7 @@ func (s *OpsService) GetAccountAvailabilityStats(ctx context.Context, platformFi
 			IsOverloaded:  isOverloaded,
 			HasError:      hasError,
 
-			ErrorMessage: acc.ErrorMessage,
+			ErrorMessage: errorMessage,
 		}
 
 		if isRateLimited && acc.RateLimitResetAt != nil {

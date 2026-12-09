@@ -27,10 +27,9 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
 			return err
 		}
-		// count_tokens cannot start a Run. Always release its own first reservation,
-		// even on a transport error; it can never delete a Messages fence.
 		if parsed.CellRoute != nil && parsed.CellRoute.post.New {
-			defer s.finishCellPost(ctx, parsed.CellRoute, false)
+			// Counting cannot start a Run, so every exit settles this reservation.
+			defer func() { _ = s.finishCellPost(ctx, parsed.CellRoute, false) }()
 		}
 		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens", parsed.CellRoute)
 		if err == nil {

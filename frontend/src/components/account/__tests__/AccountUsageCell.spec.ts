@@ -3,14 +3,16 @@ import { flushPromises, mount } from '@vue/test-utils'
 import AccountUsageCell from '../AccountUsageCell.vue'
 import type { Account, AccountUsageInfo } from '@/types'
 
-const { getUsage } = vi.hoisted(() => ({
-  getUsage: vi.fn()
+const { getUsage, getById } = vi.hoisted(() => ({
+  getUsage: vi.fn(),
+  getById: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
-      getUsage
+      getUsage,
+      getById
     }
   }
 }))
@@ -113,6 +115,68 @@ const cnUsageCellStubs = {
 }
 
 describe('AccountUsageCell', () => {
+  it('shows login Cell quota windows and preserves local API key billing and quota', () => {
+    const expiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+    const reset = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString()
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          platform: 'anthropic', type: 'apikey', extra: { tool_gateway_mode: true }, cell_auth_mode: 'login',
+          subscription_type: 'max', login_expires_at: expiry, quota_limit: 10, quota_used: 4,
+          cell_quota_snapshot: {
+            windows: [
+              { kind: 'five_hour', utilization: 12, status: 'allowed', freshness: 'fresh', resets_at: reset },
+              { kind: 'seven_day', utilization: null, status: 'unknown', freshness: 'unknown', resets_at: reset },
+              { kind: 'model_weekly', scope: 'Sonnet', utilization: 0, status: 'allowed', freshness: 'stale' }
+            ]
+          }
+        }),
+        todayStats: { requests: 3, tokens: 100, cost: 1.2, user_cost: 1.5 }
+      }
+    })
+    const quota = wrapper.get('[data-testid="cell-quota"]')
+    expect(quota.text()).toContain('Max')
+    expect(quota.get('time').attributes('datetime')).toBe(expiry)
+    expect(quota.get('[data-window="five_hour"]').text()).toMatch(/5h.*12%.*\d+h \d+m/)
+    const weekly = quota.get('[data-window="seven_day"]')
+    expect(weekly.text()).toMatch(/7d.*usageUnknown.*\d+h \d+m/)
+    expect(weekly.find('[style*="width"]').exists()).toBe(false)
+    expect(weekly.text()).not.toContain('0%')
+    expect(quota.get('[data-window="model_weekly"]').text()).toMatch(/Sonnet.*0%.*usageStale/)
+    expect(wrapper.text()).toContain('A $1.20')
+    expect(wrapper.text()).toContain('U $1.50')
+    expect(wrapper.text()).toContain('40%')
+    wrapper.unmount()
+  })
+
+  it('refreshes a login Cell on demand and reports the updated account snapshot', async () => {
+    getUsage.mockClear().mockResolvedValue({})
+    const account = makeAccount({
+      id: 6400, platform: 'anthropic', type: 'apikey', extra: { tool_gateway_mode: true }, cell_auth_mode: 'login'
+    })
+    const updated = { ...account, subscription_type: 'pro' }
+    getById.mockClear().mockResolvedValue(updated)
+    const wrapper = mount(AccountUsageCell, { props: { account } })
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="cell-quota"] time').exists()).toBe(false)
+    await wrapper.get('[data-testid="cell-quota-refresh"]').trigger('click')
+    await flushPromises()
+    expect(getUsage).toHaveBeenCalledWith(6400, 'active', true)
+    expect(getById).toHaveBeenCalledWith(6400)
+    expect(wrapper.emitted('account-updated')).toEqual([[updated]])
+    await wrapper.setProps({ account: updated })
+    expect(wrapper.get('[data-testid="cell-quota"]').text()).toContain('Pro')
+    await wrapper.setProps({
+      account: {
+        ...updated, login_expires_at: null, cell_quota_snapshot: { login_expires_at: '2026-01-01T00:00:00Z' }
+      }
+    })
+    expect(wrapper.find('[data-testid="cell-quota"] time').exists()).toBe(false)
+    await wrapper.setProps({ account: { ...updated, cell_auth_mode: 'env' } })
+    expect(wrapper.find('[data-testid="cell-quota"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows small nonzero Antigravity quota usage', async () => {
     getUsage.mockResolvedValue({
       antigravity_quota: {

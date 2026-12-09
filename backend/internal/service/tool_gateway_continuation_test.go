@@ -100,9 +100,10 @@ type boundCellPinStoreStub struct {
 	begins   int
 	finished []bool
 	waits    int
+	retained int
 }
 
-func (s *boundCellPinStoreStub) Begin(_ context.Context, _ CellPost, _ bool) error {
+func (s *boundCellPinStoreStub) Begin(_ context.Context, _ *CellPost, _ bool) error {
 	s.begins++
 	return nil
 }
@@ -121,6 +122,11 @@ func (s *boundCellPinStoreStub) ToolWait(context.Context, CellPost) error {
 	return nil
 }
 
+func (s *boundCellPinStoreStub) Retain(context.Context, CellPost) error {
+	s.retained++
+	return nil
+}
+
 type boundCellConcurrencyStub struct {
 	ConcurrencyCache
 }
@@ -136,13 +142,14 @@ func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) 
 	acct := newAnthropicAPIKeyAccountForTest()
 	acct.ID = 911
 	acct.Status = StatusActive
-	acct.Schedulable = false
+	acct.Schedulable = true
 	acct.Concurrency = 4
 	acct.Credentials = map[string]any{"api_key": "dummy-cell-key", "base_url": "https://node.example:8443"}
 	acct.Extra = map[string]any{
 		"tool_gateway_mode": true,
 		"cell_id":           "cell-03",
 		"sync_reason":       "gateway_unready",
+		"node_schedulable":  false,
 	}
 	acct.AccountGroups = []AccountGroup{{AccountID: 911, GroupID: 910}}
 
@@ -157,14 +164,14 @@ func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) 
 
 	// Continuation (tool_result / active history) on a bound run must pass through
 	// to the Cell's own continuation fence instead of failing with 503 at Sub2API.
-	route, err := svc.boundCell(context.Background(), key, 911, "claude-sonnet-5-5", false, true)
+	route, err := svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5", Continuation: true}, 911)
 	require.NoError(t, err, "bound continuation must not be rejected with 503 on transient gateway_unready")
 	require.NotNil(t, route)
 	require.Equal(t, 1, pins.begins)
 	route.Selection.ReleaseFunc()
 
 	// Non-continuation on an unschedulable Cell must still be rejected.
-	_, err = svc.boundCell(context.Background(), key, 911, "claude-sonnet-5-5", false, false)
+	_, err = svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5"}, 911)
 	require.ErrorIs(t, err, ErrCellUnavailable)
 }
 
@@ -210,7 +217,8 @@ func TestToolGatewaySideRequestHoldLifecycle(t *testing.T) {
 				require.Zero(t, pins.waits)
 			} else {
 				require.Empty(t, pins.finished)
-				require.Equal(t, 1, pins.waits)
+				require.Zero(t, pins.waits)
+				require.Equal(t, 1, pins.retained)
 			}
 		})
 	}

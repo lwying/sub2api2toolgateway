@@ -694,7 +694,49 @@
   </div>
 
   <!-- Non-OAuth/Setup-Token accounts -->
-  <div ref="rootRef" v-else>
+  <div ref="rootRef" v-else :aria-busy="isToolGatewayLogin && activeQueryLoading">
+    <section v-if="isToolGatewayLogin" class="mb-1.5 space-y-1" data-testid="cell-quota">
+      <div v-if="cellSubscription || cellLoginExpiry" class="flex flex-wrap items-center gap-1.5">
+        <span v-if="cellSubscription" class="badge badge-primary text-[10px]">{{ cellSubscription }}</span>
+        <time
+          v-if="cellLoginExpiry"
+          :datetime="cellLoginExpiry"
+          class="text-[10px] text-amber-700 dark:text-amber-300"
+        >
+          {{ t('admin.accounts.toolGatewayCell.loginExpiry', { time: formatDateTime(cellLoginExpiry) }) }}
+        </time>
+      </div>
+      <UsageProgressBar
+        v-for="window in cellQuotaWindows"
+        :key="window.key"
+        :data-window="window.kind"
+        :label="window.label"
+        :title="window.label"
+        :label-width="window.kind === 'model_weekly' ? 'auto' : 'fixed'"
+        :utilization="window.utilization"
+        :resets-at="window.resets_at"
+        :unknown-label="t('admin.accounts.toolGatewayCell.usageUnknown')"
+        :reset-label="window.freshness === 'stale' ? t('admin.accounts.toolGatewayCell.usageStale') : undefined"
+        :color="window.color"
+      />
+      <div v-if="!cellQuotaWindows.length" class="text-[10px] text-gray-500 dark:text-gray-400">
+        {{ t('admin.accounts.toolGatewayCell.quotaUnknown') }}
+      </div>
+      <div v-if="error" role="alert" class="text-[10px] text-amber-700 dark:text-amber-300">{{ error }}</div>
+      <ClaudeResetCreditsCell :account="account" @redeemed="loadActiveUsage">
+        <template #pre-actions>
+          <button
+            type="button"
+            data-testid="cell-quota-refresh"
+            class="rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
+            :disabled="activeQueryLoading"
+            @click="loadActiveUsage"
+          >
+            {{ t('admin.accounts.toolGatewayCell.refreshQuota') }}
+          </button>
+        </template>
+      </ClaudeResetCreditsCell>
+    </section>
     <!-- Gemini API Key accounts: show quota info -->
     <AccountQuotaInfo v-if="account.platform === 'gemini' && !isGeminiThirdPartyApiKey" :account="account" />
     <!-- Key/Bedrock accounts: show today stats + optional quota bars -->
@@ -769,7 +811,7 @@
 
       <!-- No data at all -->
       <div
-        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage?.eligible && !account.opencode_go_usage?.eligible"
+        v-if="!isToolGatewayLogin && !todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage?.eligible && !account.opencode_go_usage?.eligible"
         class="text-xs text-gray-400"
       >-</div>
     </div>
@@ -778,6 +820,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
+import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
@@ -786,6 +829,7 @@ import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import { isToolGatewayLoginAccount } from '@/utils/toolGatewayAccount'
 import UsageProgressBar from './UsageProgressBar.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
@@ -868,8 +912,56 @@ const isGeminiVertex = computed(() => {
   return props.account.platform === 'gemini' && props.account.type === 'service_account'
 })
 
+const isToolGatewayLogin = computed(() => isToolGatewayLoginAccount(props.account))
+const cellSnapshot = computed(() => props.account.cell_quota_snapshot)
+const cellSubscription = computed(() => {
+  const tier = props.account.subscription_type || cellSnapshot.value?.subscription_type
+  if (tier?.toLowerCase() === 'pro') return 'Pro'
+  if (tier?.toLowerCase() === 'max') return 'Max'
+  return tier
+})
+const cellLoginExpiryDate = computed(() => {
+  if (!isToolGatewayLogin.value) return null
+  if (props.account.login_expires_at !== undefined) return props.account.login_expires_at
+  return cellSnapshot.value?.login_expires_supported === false ? null : cellSnapshot.value?.login_expires_at
+})
+const cellLoginExpiry = ref<string | null>(null)
+function updateCellLoginExpiry() {
+  const expiresAt = cellLoginExpiryDate.value
+  const nextWeek = Date.now() + 7 * 24 * 60 * 60 * 1000
+  cellLoginExpiry.value = expiresAt && Date.parse(expiresAt) <= nextWeek ? expiresAt : null
+}
+const { resume: resumeExpiryClock, pause: pauseExpiryClock } = useIntervalFn(() => {
+  updateCellLoginExpiry()
+  if (cellLoginExpiry.value) pauseExpiryClock()
+}, 60_000, { immediate: false })
+watch(cellLoginExpiryDate, expiresAt => {
+  updateCellLoginExpiry()
+  if (expiresAt && Number.isFinite(Date.parse(expiresAt)) && !cellLoginExpiry.value) resumeExpiryClock()
+  else pauseExpiryClock()
+}, { immediate: true })
+type CellQuotaWindow = NonNullable<NonNullable<Account['cell_quota_snapshot']>['windows']>[number]
+type CellQuotaBar = CellQuotaWindow & {
+  key: string
+  label: string
+  color: 'indigo' | 'emerald' | 'purple'
+}
+const cellQuotaWindows = computed(() => (cellSnapshot.value?.windows ?? []).flatMap<CellQuotaBar>(window => {
+  const key = `${window.kind}:${window.scope ?? ''}`
+  if (window.kind === 'five_hour') return [{ ...window, key, label: '5h', color: 'indigo' }]
+  if (window.kind === 'seven_day') return [{ ...window, key, label: '7d', color: 'emerald' }]
+  if (window.kind !== 'model_weekly') return []
+  return [{
+    ...window,
+    key,
+    label: window.scope || t('admin.accounts.toolGatewayCell.modelWeekly'),
+    color: 'purple'
+  }]
+}))
+
 // Show usage windows for OAuth and Setup Token accounts
 const showUsageWindows = computed(() => {
+  if (isToolGatewayLogin.value) return false
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
   if (props.account.platform === 'gemini') return !isGeminiThirdPartyApiKey.value
@@ -882,6 +974,7 @@ const showUsageWindows = computed(() => {
 })
 
 const shouldFetchUsage = computed(() => {
+  if (isToolGatewayLogin.value) return false
   if (props.account.platform === 'anthropic') {
     return props.account.type === 'oauth' || props.account.type === 'setup-token'
   }
@@ -905,7 +998,7 @@ const shouldFetchUsage = computed(() => {
 const cnQuotaCellVisible = computed(() => cnQuotaCellVisibleFn(props.account))
 const cnBalanceCellVisible = computed(() => cnBalanceCellVisibleFn(props.account))
 
-const isBatchManaged = computed(() => typeof props.requestBatchedUsage === 'function')
+const isBatchManaged = computed(() => !isToolGatewayLogin.value && typeof props.requestBatchedUsage === 'function')
 
 // Vertex 没有本地模拟配额，用量窗口展示今日统计
 const showGeminiTodayStats = computed(() => {
@@ -1667,19 +1760,29 @@ const attachVisibilityObserver = () => {
 }
 
 const loadActiveUsage = async () => {
+  if (activeQueryLoading.value) return
   const accountID = props.account.id
+  const cellLogin = isToolGatewayLogin.value
   const refreshKey = usageRefreshKey.value
+  const isCurrentAccount = () => !unmounted.value && props.account.id === accountID && isToolGatewayLogin.value === cellLogin
   activeQueryLoading.value = true
   error.value = null
   try {
     const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
-    if (!unmounted.value && props.account.id === accountID) {
+    if (!isCurrentAccount()) return
+    if (cellLogin) {
+      // /usage triggers the node refresh. The account read provides the updated Cell snapshot.
+      const updated = await adminAPI.accounts.getById(accountID)
+      if (!isCurrentAccount()) return
+      emit('account-updated', updated)
+      if (result.error || result.error_code) error.value = t('admin.accounts.toolGatewayCell.quotaRefreshFailed')
+    } else {
       usageInfo.value = result
       _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
     }
   } catch (e: any) {
-    if (!unmounted.value && props.account.id === accountID) {
-      error.value = t('common.error')
+    if (isCurrentAccount()) {
+      error.value = t(cellLogin ? 'admin.accounts.toolGatewayCell.quotaRefreshFailed' : 'common.error')
       console.error('Failed to load active usage:', e)
     }
   } finally {

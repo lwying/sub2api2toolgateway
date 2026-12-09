@@ -4,6 +4,8 @@ import ClaudeResetCreditsCell from '../ClaudeResetCreditsCell.vue'
 import type { Account } from '@/types'
 const getCredits = vi.hoisted(() => vi.fn())
 const redeem = vi.hoisted(() => vi.fn())
+const post = vi.hoisted(() => vi.fn())
+vi.mock('@/api/client', () => ({ apiClient: { post } }))
 vi.mock('@/api/admin/claudeResetCredits', () => ({ getClaudeResetCredits: getCredits, redeemClaudeResetCredit: redeem }))
 const t = vi.hoisted(() => vi.fn((key: string, _params?: Record<string, unknown>) => key))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t }) }))
@@ -24,6 +26,9 @@ const credit = {
   percent_used: {}, blocking: [], use_requires_limit: false, redeemable: true
 }
 const snapshot = { eligible: true, available_count: 1, credits: [credit], fetched_at: '2026-09-25T00:00:00Z' }
+const loginCell = {
+  ...account, id: 7, type: 'apikey', cell_auth_mode: 'login', extra: { tool_gateway_mode: true }
+} satisfies Account
 const countButton = (wrapper: ReturnType<typeof mount>) => wrapper.find('[data-testid="claude-reset-count"]')
 const redeemButton = (wrapper: ReturnType<typeof mount>) => wrapper.get('[data-testid="claude-reset-redeem"]')
 async function queried(result: unknown = snapshot) {
@@ -264,5 +269,163 @@ describe('Claude reset credit status', () => {
     expect(countButton(wrapper).text()).toBe('admin.accounts.claudeResetCredits.count')
     expect(countButton(wrapper).attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="claude-reset-expiry"]').exists()).toBe(false)
+  })
+})
+
+describe('ToolGateway login Cell reset credits', () => {
+  beforeEach(() => { getCredits.mockReset(); redeem.mockReset(); post.mockReset(); t.mockClear() })
+
+  it.each([
+    ['not_applicable', 'notApplicable', 0, 0],
+    ['unsupported', 'unsupported', 0, 0],
+    ['unknown', 'unknown', 0, 0],
+    ['confirmed_zero', 'confirmedZero', 0, 0],
+    ['held_not_redeemable', 'held', 3, 0],
+    ['redeemable', 'redeemable', 3, 2]
+  ] as const)('gives %s a distinct display', (state, label, held, available) => {
+    const wrapper = mount(ClaudeResetCreditsCell, {
+      props: {
+        account: {
+          ...loginCell,
+          cell_reset_credits: {
+            enabled: true, state, held_count: held, available_count: available,
+            ...(state === 'held_not_redeemable' ? { degraded_reason: 'weekly_limit_required' } : {})
+          }
+        }
+      }
+    })
+    const key = `admin.accounts.claudeResetCredits.cellState.${label}`
+    expect(countButton(wrapper).text()).toBe(key)
+    expect(wrapper.find('[data-testid="claude-reset-redeem"]').exists()).toBe(state === 'redeemable')
+    if (state === 'held_not_redeemable') {
+      expect(t).toHaveBeenCalledWith(key, { count: 3 })
+      expect(wrapper.text()).toContain('weekly_limit_required')
+    }
+    if (state === 'redeemable') expect(t).toHaveBeenCalledWith(key, { count: 2 })
+    expect(getCredits).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('refreshes unknown credits and sends one keyed request after explicit confirmation', async () => {
+    const realAPI = await vi.importActual<typeof import('@/api/admin/claudeResetCredits')>('@/api/admin/claudeResetCredits')
+    redeem.mockImplementation(realAPI.redeemClaudeResetCredit)
+    getCredits.mockResolvedValue({ ...snapshot, state: 'redeemable', held_count: 1 })
+    post.mockRejectedValue(new Error('Request timed out'))
+    const wrapper = mount(ClaudeResetCreditsCell, { props: { account: loginCell } })
+    expect(countButton(wrapper).text()).toContain('cellState.unknown')
+    await countButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(getCredits).toHaveBeenCalledWith(7)
+    await redeemButton(wrapper).trigger('click')
+    expect(post).not.toHaveBeenCalled()
+    const confirm = wrapper.get('[data-testid="confirm-ok"]').element as HTMLButtonElement
+    confirm.click()
+    confirm.click()
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/7/claude/reset-credits/redeem', undefined, {
+      headers: { 'Idempotency-Key': expect.stringMatching(/^claude-reset-7-.+/) }
+    })
+    expect(wrapper.get('[data-testid="claude-reset-feedback"]').text()).toContain('cellResultUnknown')
+    wrapper.unmount()
+  })
+
+  it('warns when the node returns an unknown redemption outcome', async () => {
+    const wrapper = mount(ClaudeResetCreditsCell, {
+      props: {
+        account: { ...loginCell, id: 8, cell_reset_credits: { enabled: true, state: 'redeemable', held_count: 1, available_count: 1 } }
+      }
+    })
+    redeem.mockResolvedValue({ outcome: 'unknown', replayed: false })
+    getCredits.mockResolvedValue({ ...snapshot, state: 'unknown' })
+    await confirmReset(wrapper)
+    expect(wrapper.get('[data-testid="claude-reset-feedback"]').text()).toContain('cellResultUnknown')
+    expect(countButton(wrapper).text()).toContain('cellState.unknown')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['redeemed_pending_refresh', 'redeemedPendingRefresh', 'status', 19],
+    ['not_redeemable', 'notRedeemable', 'alert', 20]
+  ])('settles the Cell key and refreshes for %s', async (outcome, message, role, id) => {
+    const credits = { ...snapshot, state: 'redeemable', held_count: 1 }
+    const wrapper = mount(ClaudeResetCreditsCell, {
+      props: { account: { ...loginCell, id, cell_reset_credits: { ...credits, enabled: true } } }
+    })
+    getCredits.mockResolvedValue(credits)
+    redeem.mockRejectedValueOnce(new Error('Request timed out'))
+    await confirmReset(wrapper)
+    const originalKey = redeem.mock.calls[0][1]
+
+    redeem.mockResolvedValue({ outcome })
+    await confirmReset(wrapper)
+    expect(redeem).toHaveBeenLastCalledWith(id, originalKey)
+    const feedback = wrapper.get('[data-testid="claude-reset-feedback"]')
+    expect(feedback.text()).toBe(`admin.accounts.claudeResetCredits.outcome.${message}`)
+    expect(feedback.attributes('role')).toBe(role)
+    expect(wrapper.emitted('redeemed')).toEqual([[{ outcome }]])
+    expect(getCredits).toHaveBeenCalledWith(id)
+
+    await confirmReset(wrapper)
+    expect(redeem.mock.calls[2][1]).not.toBe(originalKey)
+    wrapper.unmount()
+  })
+
+  it('sums held credits when a compatible response omits held_count', async () => {
+    getCredits.mockResolvedValue({ ...snapshot, state: 'held_not_redeemable', available_count: 0 })
+    const wrapper = mount(ClaudeResetCreditsCell, { props: { account: loginCell } })
+    await countButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(t).toHaveBeenCalledWith('admin.accounts.claudeResetCredits.cellState.held', { count: 1 })
+    wrapper.unmount()
+  })
+
+  it('retains the in-flight lock and unconfirmed key when the virtual row remounts', async () => {
+    const cell = {
+      ...loginCell, id: 9,
+      cell_reset_credits: { enabled: true, state: 'redeemable', held_count: 1, available_count: 1 }
+    }
+    let rejectRequest!: (error: Error) => void
+    redeem.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectRequest = reject }))
+    const firstRow = mount(ClaudeResetCreditsCell, { props: { account: cell } })
+    await redeemButton(firstRow).trigger('click')
+    await firstRow.get('[data-testid="confirm-ok"]').trigger('click')
+    expect(redeem).toHaveBeenCalledTimes(1)
+    firstRow.unmount()
+
+    const nextRow = mount(ClaudeResetCreditsCell, { props: { account: cell } })
+    expect(redeemButton(nextRow).attributes('disabled')).toBeDefined()
+    rejectRequest(new Error('Request timed out'))
+    await flushPromises()
+    expect(nextRow.get('[data-testid="claude-reset-feedback"]').text()).toContain('cellResultUnknown')
+
+    redeem.mockResolvedValue({ outcome: 'already_used', replayed: true })
+    getCredits.mockResolvedValue({ ...snapshot, state: 'confirmed_zero', held_count: 0, available_count: 0 })
+    await confirmReset(nextRow)
+    expect(redeem).toHaveBeenCalledTimes(2)
+    expect(redeem.mock.calls[1]).toEqual(redeem.mock.calls[0])
+    nextRow.unmount()
+  })
+
+  it('refreshes the remounted Cell row when a pending redemption settles', async () => {
+    const cell = {
+      ...loginCell, id: 21,
+      cell_reset_credits: { enabled: true, state: 'redeemable', held_count: 1, available_count: 1 }
+    }
+    const result = { outcome: 'redeemed_pending_refresh' }
+    let settle!: (outcome: typeof result) => void
+    redeem.mockReturnValueOnce(new Promise(resolve => { settle = resolve }))
+    getCredits.mockResolvedValue({ ...snapshot, state: 'confirmed_zero', available_count: 0, held_count: 0 })
+    const first = mount(ClaudeResetCreditsCell, { props: { account: cell } })
+    await confirmReset(first)
+    first.unmount()
+    const next = mount(ClaudeResetCreditsCell, { props: { account: cell } })
+    settle(result)
+    await flushPromises()
+    expect(next.get('[data-testid="claude-reset-feedback"]').text()).toContain('redeemedPendingRefresh')
+    expect(next.emitted('redeemed')).toEqual([[result]])
+    expect(getCredits).toHaveBeenCalledWith(cell.id)
+    expect(next.find('[data-testid="claude-reset-redeem"]').exists()).toBe(false)
+    next.unmount()
   })
 })

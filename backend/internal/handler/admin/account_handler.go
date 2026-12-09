@@ -1307,9 +1307,11 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	// Allow empty body, model_id is optional
 	_ = c.ShouldBindJSON(&req)
 
+	var testedCell *service.Account
 	opts := service.AccountTestOptions{
-		ImageDataURL: req.ImageDataURL,
-		AudioDataURL: req.AudioDataURL,
+		ImageDataURL:  req.ImageDataURL,
+		AudioDataURL:  req.AudioDataURL,
+		OnCellSuccess: func(account *service.Account) { testedCell = account },
 	}
 
 	// Use AccountTestService to test the account with SSE streaming
@@ -1319,7 +1321,7 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	}
 
 	if h.rateLimitService != nil {
-		if _, err := h.rateLimitService.RecoverAccountAfterSuccessfulTest(c.Request.Context(), accountID); err != nil {
+		if _, err := h.rateLimitService.RecoverAccountAfterSuccessfulTest(c.Request.Context(), accountID, testedCell); err != nil {
 			_ = c.Error(err)
 		}
 	}
@@ -1331,6 +1333,11 @@ func (h *AccountHandler) RecoverState(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+
+	if _, _, err := h.controlCell(c, accountID, service.CellClearUpstream, ""); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 
@@ -1751,6 +1758,11 @@ func (h *AccountHandler) ClearError(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+
+	if _, _, err := h.controlCell(c, accountID, service.CellClearUpstream, ""); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 
@@ -2564,11 +2576,11 @@ func (h *AccountHandler) GetUsage(c *gin.Context) {
 		return
 	}
 
-	source := c.DefaultQuery("source", "active")
+	source := c.DefaultQuery("mode", c.DefaultQuery("source", "active"))
 	force := c.Query("force") == "true"
 
 	var usage *service.UsageInfo
-	if source == "passive" {
+	if source == "passive" && !force {
 		usage, err = h.accountUsageService.GetPassiveUsage(c.Request.Context(), accountID)
 	} else {
 		usage, err = h.accountUsageService.GetUsage(c.Request.Context(), accountID, force)
@@ -2587,6 +2599,11 @@ func (h *AccountHandler) ClearRateLimit(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+
+	if _, _, err := h.controlCell(c, accountID, service.CellClearUpstream, ""); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 

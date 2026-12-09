@@ -13,6 +13,9 @@ export interface ClaudeResetCredit {
 }
 
 export interface ClaudeResetCredits {
+  state?: string
+  held_count?: number
+  degraded_reason?: string
   eligible: boolean
   available_count: number
   credits: ClaudeResetCredit[]
@@ -26,7 +29,7 @@ export async function getClaudeResetCredits(id: number): Promise<ClaudeResetCred
   return data
 }
 
-export type ClaudeResetOutcomeKind = 'reset' | 'already_used' | 'not_limited' | 'cooldown' | 'ineligible' | 'unknown'
+export type ClaudeResetOutcomeKind = 'reset' | 'redeemed_pending_refresh' | 'not_redeemable' | 'already_used' | 'not_limited' | 'cooldown' | 'ineligible' | 'unknown'
 
 export interface ClaudeResetOutcome {
   outcome: ClaudeResetOutcomeKind

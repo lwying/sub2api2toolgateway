@@ -43,6 +43,7 @@
       <!-- Progress bar container -->
       <div class="h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
         <div
+          v-if="utilization !== null"
           :class="['h-full transition-all duration-300', barClass]"
           :style="{ width: barWidth }"
         ></div>
@@ -71,9 +72,11 @@ import { formatCompactNumber } from '@/utils/format'
 const props = withDefaults(
   defineProps<{
     label: string
-    utilization: number // Percentage (0-100+)
+    utilization: number | null // Percentage (0-100+), or null if unobserved
     utilizationUnknown?: boolean
     resetsAt?: string | null
+    unknownLabel?: string
+    resetLabel?: string
     color: 'indigo' | 'emerald' | 'purple' | 'amber'
     windowStats?: WindowStats | null
     estimatedTotalCost?: number | null
@@ -87,6 +90,7 @@ const props = withDefaults(
 )
 
 const { t } = useI18n()
+const percentUsed = computed(() => props.utilization ?? 0)
 
 // Reactive clock for countdown — only runs when a reset time is shown,
 // to avoid creating many idle timers across large account lists.
@@ -137,16 +141,16 @@ const labelSizeClass = computed(() =>
 // Progress bar color based on utilization
 const barClass = computed(() => {
   if (props.remainingCapacity) {
-    if (props.utilization <= 20) {
+    if (percentUsed.value <= 20) {
       return 'bg-red-500'
-    } else if (props.utilization <= 50) {
+    } else if (percentUsed.value <= 50) {
       return 'bg-amber-500'
     }
     return 'bg-green-500'
   }
-  if (props.utilization >= 90) {
+  if (percentUsed.value >= 90) {
     return 'bg-red-500'
-  } else if (props.utilization >= 75) {
+  } else if (percentUsed.value >= 75) {
     return 'bg-amber-500'
   } else {
     return 'bg-green-500'
@@ -155,17 +159,18 @@ const barClass = computed(() => {
 
 // Text color based on utilization
 const textClass = computed(() => {
+  if (props.utilization === null) return 'text-gray-500 dark:text-gray-400'
   if (props.remainingCapacity) {
-    if (props.utilization <= 20) {
+    if (percentUsed.value <= 20) {
       return 'text-red-600 dark:text-red-400'
-    } else if (props.utilization <= 50) {
+    } else if (percentUsed.value <= 50) {
       return 'text-amber-600 dark:text-amber-400'
     }
     return 'text-gray-600 dark:text-gray-400'
   }
-  if (props.utilization >= 90) {
+  if (percentUsed.value >= 90) {
     return 'text-red-600 dark:text-red-400'
-  } else if (props.utilization >= 75) {
+  } else if (percentUsed.value >= 75) {
     return 'text-amber-600 dark:text-amber-400'
   } else {
     return 'text-gray-600 dark:text-gray-400'
@@ -175,11 +180,12 @@ const textClass = computed(() => {
 // Bar width (capped at 100%)
 const barWidth = computed(() => {
   if (props.utilizationUnknown) return '0%'
-  return `${Math.min(Math.max(props.utilization, 0), 100)}%`
+  return `${Math.min(Math.max(percentUsed.value, 0), 100)}%`
 })
 
 // Display percentage (cap at 999% for readability)
 const displayPercent = computed(() => {
+  if (props.utilization === null) return props.unknownLabel ?? '—'
   if (props.utilizationUnknown) return '—'
   if (props.precisePercent && props.utilization > 0 && props.utilization < 100) {
     return props.utilization < 0.01 ? '<0.01%' : `${props.utilization.toFixed(2)}%`
@@ -193,16 +199,18 @@ const displayPercent = computed(() => {
 })
 
 const shouldShowResetTime = computed(() => {
+  if (props.resetLabel) return true
   if (props.utilizationUnknown) return false
   if (props.resetsAt) return true
-  return Boolean(props.showNowWhenIdle && props.utilization <= 0)
+  return Boolean(props.showNowWhenIdle && props.utilization !== null && props.utilization <= 0)
 })
 
 // Format reset time
 const formatResetTime = computed(() => {
+  if (props.resetLabel) return props.resetLabel
   if (!props.resetsAt) {
     // Idle rolling window without a known reset time: treat as immediately available.
-    return props.showNowWhenIdle && props.utilization <= 0 ? t('usage.resetNow') : '-'
+    return props.showNowWhenIdle && percentUsed.value <= 0 ? t('usage.resetNow') : '-'
   }
 
   const date = new Date(props.resetsAt)
@@ -211,7 +219,7 @@ const formatResetTime = computed(() => {
   // resetsAt 已过期：utilization>0 说明后端窗口数据还没刷新（active poll 没回写），
   // 显示「待刷新」以区别于真正可用的「现在」。
   if (diffMs <= 0) {
-    return props.utilization > 0 ? t('usage.resetPending') : t('usage.resetNow')
+    return props.utilization === null || props.utilization > 0 ? t('usage.resetPending') : t('usage.resetNow')
   }
 
   const diffHours = Math.floor(diffMs / (1000 * 60 * 60))

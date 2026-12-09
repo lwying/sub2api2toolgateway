@@ -25,6 +25,22 @@ const serializeSnapshotRefreshValue = (value: unknown): string => {
   return JSON.stringify(normalizeSnapshotRefreshValue(value)) ?? ''
 }
 
+export const buildToolGatewayRuntimeRefreshKey = (account: Account): string => {
+  return serializeSnapshotRefreshValue([
+    account.extra?.tool_gateway_mode,
+    account.node_schedulable,
+    account.node_reason,
+    account.cell_auth_mode,
+    account.subscription_type,
+    account.login_expires_at,
+    account.identity_state,
+    account.route_auth_failed,
+    account.cell_upstream_health,
+    account.cell_quota_snapshot,
+    account.cell_reset_credits
+  ])
+}
+
 const isNonBlankString = (value: unknown): value is string => (
   typeof value === 'string' && value.trim().length > 0
 )

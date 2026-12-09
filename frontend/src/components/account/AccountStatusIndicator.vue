@@ -1,5 +1,5 @@
 <template>
-  <div class="flex items-center gap-2">
+  <div class="flex flex-wrap items-center gap-2">
     <!-- Rate Limit Display (429) - Two-line layout -->
     <div v-if="isRateLimited" class="flex flex-col items-center gap-1">
       <span class="badge text-xs badge-warning">{{ t('admin.accounts.status.rateLimited') }}</span>
@@ -31,6 +31,40 @@
         {{ statusText }}
       </span>
     </template>
+
+    <span v-if="commercialExpired" class="badge badge-gray text-xs">
+      {{ t('admin.accounts.toolGatewayCell.commercialExpired') }}
+    </span>
+    <div v-if="account.node_schedulable !== undefined" class="flex min-w-0 flex-col items-start gap-0.5">
+      <span :class="['badge text-xs', account.node_schedulable ? 'badge-success' : 'badge-warning']">
+        {{ t(account.node_schedulable
+          ? 'admin.accounts.toolGatewayCell.nodeSchedulable'
+          : 'admin.accounts.toolGatewayCell.nodeUnschedulable') }}
+      </span>
+      <span
+        v-if="account.node_schedulable === false && account.node_reason"
+        class="max-w-[180px] break-words text-[10px] text-gray-500 dark:text-gray-400"
+      >{{ account.node_reason }}</span>
+    </div>
+    <span v-if="cellHealth?.sticky_only" class="badge badge-warning text-xs">
+      {{ t('admin.accounts.toolGatewayCell.stickyOnly') }}
+    </span>
+    <span v-if="cellHealth?.state === 'cooldown'" class="badge badge-warning text-xs" :title="cellHealth.reason_code">
+      {{ t('admin.accounts.toolGatewayCell.cooldown') }}
+      <span v-if="cellCooldownCountdown" class="ml-1 tabular-nums">{{ cellCooldownCountdown }}</span>
+    </span>
+    <span v-else-if="cellHealth?.state === 'probing'" class="badge badge-primary text-xs">
+      {{ t('admin.accounts.toolGatewayCell.probing') }}
+    </span>
+    <span v-else-if="cellHealth?.state === 'action_required'" class="badge badge-danger text-xs" :title="cellHealth.reason_code">
+      {{ t('admin.accounts.toolGatewayCell.actionRequired') }}
+    </span>
+    <span v-if="account.route_auth_failed" class="badge badge-danger text-xs">
+      {{ t('admin.accounts.toolGatewayCell.routeAuthFailed') }}
+    </span>
+    <span v-if="account.identity_state === 'identity_changed'" class="badge badge-danger text-xs">
+      {{ t('admin.accounts.toolGatewayCell.identityChanged') }}
+    </span>
 
     <!-- Error Info Indicator -->
     <div v-if="hasError && account.error_message" class="group/error relative">
@@ -159,7 +193,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
@@ -174,6 +209,22 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void
 }>()
+
+const commercialExpired = computed(() =>
+  Boolean(props.account.extra?.tool_gateway_mode && props.account.expires_at && props.account.expires_at * 1000 <= Date.now())
+)
+const cellHealth = computed(() => props.account.cell_upstream_health)
+const cellCooldownCountdown = ref<string | null>(null)
+const cellCooldownUntil = computed(() => cellHealth.value?.state === 'cooldown' ? cellHealth.value.until : null)
+const { pause: pauseCooldownClock, resume: resumeCooldownClock } = useIntervalFn(() => {
+  cellCooldownCountdown.value = formatCountdown(cellCooldownUntil.value)
+  if (!cellCooldownCountdown.value) pauseCooldownClock()
+}, 30_000, { immediate: false })
+watch(cellCooldownUntil, until => {
+  cellCooldownCountdown.value = until ? formatCountdown(until) : null
+  if (cellCooldownCountdown.value) resumeCooldownClock()
+  else pauseCooldownClock()
+}, { immediate: true })
 
 // Computed: is rate limited (429)
 const isRateLimited = computed(() => {

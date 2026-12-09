@@ -92,6 +92,26 @@ export default {
       schedulable: '参与调度',
       schedulableHint: '开启后账号参与API请求调度',
       schedulableEnabled: '调度已开启',
+      toolGatewayCell: {
+        commercialScheduling: '商业端调度',
+        commercialExpired: '商业端已到期',
+        nodeSchedulable: '节点可调度',
+        nodeUnschedulable: '节点不可调度',
+        stickyOnly: '仅续段 / 停新会话',
+        cooldown: '上游冷却',
+        probing: '探测恢复中',
+        actionRequired: '需人工处置',
+        routeAuthFailed: '节点路由密钥异常',
+        identityChanged: '补登串号预警',
+        clearCooldown: '清除冷却',
+        loginExpiry: '登录到期 {time}',
+        modelWeekly: '模型周窗',
+        quotaUnknown: '额度未知',
+        usageUnknown: '未知',
+        usageStale: '已过重置点·待刷新',
+        refreshQuota: '刷新额度',
+        quotaRefreshFailed: '额度刷新失败'
+      },
       schedulableDisabled: '调度已关闭',
       failedToToggleSchedulable: '切换调度状态失败',
       priorityQuick: {
@@ -1167,6 +1187,15 @@ export default {
 	  autoPause7dDisabled: '禁用 7d 自动暂停',
 	  autoPauseDisabledHint: '开启后该账号永不进入自动暂停（即使全局默认阈值已配置）。',
 	  claudeResetCredits: {
+	    cellState: {
+	      notApplicable: '不适用',
+	      unsupported: '来源不支持',
+	      unknown: '未知（点击刷新）',
+	      confirmedZero: '0 次',
+	      held: '持有 {count} 次（暂不可兑）',
+	      redeemable: '可兑 {count} 次'
+	    },
+	    cellResultUnknown: '结果待核对，请勿重复兑换',
 	    count: '次数',
 	    countTooltipLoad: '点击查询 Claude 剩余重置次数（只读，不会消耗）',
 	    countTooltipRefresh: '点击刷新 Claude 剩余重置次数（只读，不会消耗）',
@@ -1192,6 +1221,8 @@ export default {
 	    },
 	    outcome: {
 	      reset: '重置成功，已清除：{windows}',
+	      redeemedPendingRefresh: '已兑换，等待额度回读',
+	      notRedeemable: '当前没有可兑换的重置卡',
 	      alreadyUsed: '该重置已被使用，正在刷新确认',
 	      cooldown: '重置处于冷却中，请稍后再试',
 	      cooldownUntil: '重置处于冷却中，冷却至 {time}',

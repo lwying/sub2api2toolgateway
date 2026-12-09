@@ -37,8 +37,8 @@ func (*cellRouteTestPins) Admitted(context.Context, int64, [32]byte) (bool, erro
 	return true, nil
 }
 
-func (p *cellRouteTestPins) Begin(_ context.Context, post CellPost, _ bool) error {
-	p.reservations = append(p.reservations, post)
+func (p *cellRouteTestPins) Begin(_ context.Context, post *CellPost, _ bool) error {
+	p.reservations = append(p.reservations, *post)
 	return nil
 }
 
@@ -73,7 +73,7 @@ func TestRouteCellSyntheticSideSession(t *testing.T) {
 	const model = "claude-sonnet-5-5"
 	body := []byte(`{"messages":[{"role":"user","content":"suggest a title"}]}`)
 	for range 2 {
-		route, err := svc.RouteCell(ctx, key, nil, body, model, false)
+		route, err := svc.RouteCell(ctx, key, nil, body, "", model, false)
 		require.NoError(t, err)
 		defer svc.CloseCellRoute(ctx, route)
 		require.True(t, route.syntheticSession)
@@ -102,13 +102,13 @@ func TestRouteCellSyntheticSideSession(t *testing.T) {
 		`{"messages":[{"role":"user","content":"hi"},null,{"role":"user","content":"next"}]}`,
 		`{"messages":[{"role":"user","content":[null]}]}`,
 	} {
-		_, err := svc.RouteCell(ctx, key, nil, []byte(invalid), model, false)
+		_, err := svc.RouteCell(ctx, key, nil, []byte(invalid), "", model, false)
 		require.ErrorIs(t, err, ErrInvalidCellSession, invalid)
 	}
 	require.Equal(t, 2, pins.joins)
 
 	key.UserID = 0
-	_, err := svc.RouteCell(ctx, key, nil, body, model, false)
+	_, err := svc.RouteCell(ctx, key, nil, body, "", model, false)
 	require.ErrorIs(t, err, ErrInvalidCellSession)
 }
 
@@ -133,7 +133,7 @@ func TestRouteCellCountWaitsOutsideAdmissionQueue(t *testing.T) {
 			h := http.Header{}
 			h.Set(claudeCodeSessionHeader, "provisional-session")
 			body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"next"}]}`)
-			route, err := svc.RouteCell(ctx, key, h, body, "claude-sonnet-5-5", true)
+			route, err := svc.RouteCell(ctx, key, h, body, "", "claude-sonnet-5-5", true)
 			require.Equal(t, 3, calls)
 			require.Zero(t, pins.joins)
 			if tc.winner == 0 {

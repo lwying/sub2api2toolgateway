@@ -220,6 +220,7 @@ type AICredit struct {
 
 // UsageInfo 账号使用量信息
 type UsageInfo struct {
+	CellQuotaSnapshot  map[string]any `json:"cell_quota_snapshot,omitempty"`
 	Source             string         `json:"source,omitempty"`               // "passive" or "active"
 	UpdatedAt          *time.Time     `json:"updated_at,omitempty"`           // 更新时间
 	FiveHour           *UsageProgress `json:"five_hour"`                      // 5小时窗口
@@ -406,6 +407,20 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	}
 	if account == nil {
 		return nil, fmt.Errorf("account is required")
+	}
+	if account.IsToolGateway() {
+		if !account.hasCellControl() {
+			return cellUsage(account.CellPublicSnapshot("quota_snapshot"), "passive"), nil
+		}
+		result, err := callCellControl(ctx, s.accountRepo, account, CellRefreshUsage, "", forceProbe)
+		if err != nil {
+			return nil, err
+		}
+		snapshot, _ := result["quota_snapshot"].(map[string]any)
+		if snapshot == nil {
+			snapshot = account.CellPublicSnapshot("quota_snapshot")
+		}
+		return cellUsage(snapshot, "active"), nil
 	}
 	accountID := account.ID
 
@@ -633,7 +648,7 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 		g.Go(func() error {
 			var usage *UsageInfo
 			var usageErr error
-			if supportsAnthropicPassiveUsage(account) {
+			if account.IsToolGateway() || supportsAnthropicPassiveUsage(account) {
 				usage, usageErr = s.getPassiveUsageForAccount(gctx, account)
 			} else {
 				usage, usageErr = s.getUsageForAccount(gctx, account, force)
@@ -671,6 +686,9 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, account *Account) (*UsageInfo, error) {
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", false); err != nil {
 		return nil, err
+	}
+	if account != nil && account.IsToolGateway() {
+		return cellUsage(account.CellPublicSnapshot("quota_snapshot"), "passive"), nil
 	}
 	if !supportsAnthropicPassiveUsage(account) {
 		return nil, fmt.Errorf("passive usage only supported for Anthropic OAuth/SetupToken accounts")
@@ -2080,4 +2098,43 @@ func buildGeminiUsageProgress(used, limit int64, resetAt time.Time, tokens int64
 // 用于账号列表页面显示当前窗口费用
 func (s *AccountUsageService) GetAccountWindowStats(ctx context.Context, accountID int64, startTime time.Time) (*usagestats.AccountStats, error) {
 	return s.usageLogRepo.GetAccountWindowStats(ctx, accountID, startTime)
+}
+
+func cellUsage(snapshot map[string]any, source string) *UsageInfo {
+	info := &UsageInfo{Source: source, CellQuotaSnapshot: snapshot}
+	if raw, ok := snapshot["observed_at"].(string); ok {
+		if observed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			info.UpdatedAt = &observed
+		}
+	}
+	rows, _ := snapshot["windows"].([]any)
+	for _, row := range rows {
+		window, ok := row.(map[string]any)
+		if !ok {
+			continue
+		}
+		utilization, observed := window["utilization"].(float64)
+		progress := &UsageProgress{Utilization: utilization, UtilizationUnknown: !observed}
+		if raw, ok := window["resets_at"].(string); ok {
+			if reset, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				progress.ResetsAt = &reset
+				progress.RemainingSeconds = max(0, int(time.Until(reset).Seconds()))
+			}
+		}
+		switch window["kind"] {
+		case "five_hour":
+			info.FiveHour = progress
+		case "seven_day":
+			info.SevenDay = progress
+		case "model_weekly":
+			scope, _ := window["scope"].(string)
+			switch {
+			case strings.Contains(scope, "sonnet"):
+				info.SevenDaySonnet = progress
+			case strings.Contains(scope, "fable"):
+				info.SevenDayFable = progress
+			}
+		}
+	}
+	return info
 }

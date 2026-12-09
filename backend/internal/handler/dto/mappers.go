@@ -240,6 +240,11 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	}
 	redactedCreds, credsStatus := RedactCredentials(a.Credentials)
 	extra := redactAccountManagedExtra(a.Extra)
+	if a.IsToolGateway() {
+		extra = redactCellAccountExtra(extra)
+		delete(redactedCreds, "email")
+		delete(redactedCreds, "account_email")
+	}
 	var ollamaCloudUsage *service.OllamaCloudUsageState
 	if state := service.OllamaCloudUsageStateFromAccount(a); state.Eligible {
 		ollamaCloudUsage = state
@@ -249,6 +254,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		openCodeGoUsage = state
 	}
 	out := &Account{
+		CellAccountProjection:   cellAccountProjection(a),
 		ID:                      a.ID,
 		Name:                    a.Name,
 		Notes:                   a.Notes,
@@ -466,7 +472,8 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		return nil
 	}
 	return &AccountListItem{
-		ID: a.ID, Name: a.Name, Notes: a.Notes, Platform: a.Platform, Type: a.Type,
+		CellAccountProjection: a.CellAccountProjection,
+		ID:                    a.ID, Name: a.Name, Notes: a.Notes, Platform: a.Platform, Type: a.Type,
 		Credentials: a.Credentials, CredentialsStatus: a.CredentialsStatus, Extra: a.Extra,
 		OllamaCloudUsage: a.OllamaCloudUsage, OpenCodeGoUsage: a.OpenCodeGoUsage,
 		ProxyID: a.ProxyID, ProxyFallbackOriginID: a.ProxyFallbackOriginID, ProxyFallbackOriginName: a.ProxyFallbackOriginName,
@@ -991,4 +998,40 @@ func PromoCodeUsageFromService(u *service.PromoCodeUsage) *PromoCodeUsage {
 		UsedAt:      u.UsedAt,
 		User:        UserFromServiceShallow(u.User),
 	}
+}
+
+func cellAccountProjection(a *service.Account) *CellAccountProjection {
+	if !a.IsToolGateway() {
+		return nil
+	}
+	return &CellAccountProjection{
+		NodeSchedulable:    a.CellNodeSchedulable(),
+		NodeReason:         service.CellSafeCode(a.CellNodeReason()),
+		CellAuthMode:       service.CellSafeCode(a.GetExtraString("auth_mode")),
+		SubscriptionType:   service.CellSafeCode(a.GetExtraString("subscription_type")),
+		LoginExpiresAt:     service.CellSafeCode(a.GetExtraString("login_expires_at")),
+		IdentityState:      service.CellSafeCode(a.GetExtraString("identity_state")),
+		RouteAuthFailed:    a.CellRouteAuthFailed(),
+		CellUpstreamHealth: a.CellPublicSnapshot("upstream_health"),
+		CellQuotaSnapshot:  a.CellPublicSnapshot("quota_snapshot"),
+		CellResetCredits:   a.CellPublicSnapshot("reset_credits"),
+	}
+}
+
+func redactCellAccountExtra(extra map[string]any) map[string]any {
+	out := make(map[string]any, len(extra))
+	for key, value := range extra {
+		switch key {
+		case "subject_hash", "node_control_token", "email", "account_email":
+			continue
+		case "upstream_health", "quota_snapshot", "reset_credits", "auth_mode", "identity_state", "subscription_type",
+			"login_expires_at", "node_schedulable", "node_reason", "route_auth_failed":
+			continue // Exposed through the explicit read-only Cell projection.
+		case "sync_reason":
+			reason, _ := value.(string)
+			value = service.CellSafeCode(reason)
+		}
+		out[key] = value
+	}
+	return out
 }

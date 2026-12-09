@@ -1341,6 +1341,61 @@ export interface Account {
 
   // Rate limit & scheduling fields
   schedulable: boolean
+  node_schedulable?: boolean
+  node_reason?: string
+  cell_auth_mode?: 'login' | 'env' | string
+  subscription_type?: string
+  login_expires_at?: string | null
+  identity_state?: 'ready' | 'signed_out' | 'identity_changed' | 'duplicate_subject' | 'unknown' | string
+  route_auth_failed?: boolean
+  cell_upstream_health?: {
+    state: 'available' | 'cooldown' | 'probing' | 'action_required' | string
+    sticky_only: boolean
+    until?: string | null
+    reason_code?: string
+    model_cooldowns?: Record<string, { state?: string; until?: string | null; reason_code?: string }>
+    consecutive_529?: number
+    consecutive_5xx?: number
+    updated_at?: string
+  }
+  cell_quota_snapshot?: {
+    subject_hash?: string
+    account_binding_generation?: number
+    subscription_type?: string
+    login_expires_at?: string | null
+    login_expires_supported?: boolean
+    cli_usage_supported?: boolean
+    windows?: Array<{
+      kind: 'five_hour' | 'seven_day' | 'model_weekly' | 'overage' | string
+      scope?: string
+      utilization: number | null
+      status: 'allowed' | 'allowed_warning' | 'rejected' | 'unknown' | string
+      resets_at?: string | null
+      observed_at?: string
+      freshness: 'fresh' | 'stale' | 'unknown' | string
+      source?: string
+    }>
+    observed_at?: string
+  }
+  cell_reset_credits?: {
+    enabled: boolean
+    state: 'not_applicable' | 'unsupported' | 'unknown' | 'confirmed_zero' | 'held_not_redeemable' | 'redeemable' | string
+    held_count: number
+    available_count: number
+    credits?: Array<{
+      label: string
+      resets_left: number
+      starts_at?: string | null
+      expires_at?: string | null
+      clears?: string[]
+      blocking?: string[]
+      redeemable: boolean
+    }>
+    cooldown_until?: string | null
+    weekly_resets_at?: string | null
+    fetched_at?: string
+    degraded_reason?: string
+  }
   rate_limited_at: string | null
   rate_limit_reset_at: string | null
   overload_until: string | null

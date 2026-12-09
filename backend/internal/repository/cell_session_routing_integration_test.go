@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -40,7 +41,7 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 	gw.SetCellPins(NewCellPinStore(integrationDB, integrationRedis))
 	lab := cellRoutingLab{up: up, gateway: gw, key: key, group: group.ID}
 	for i := range 2 {
-		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprintf("g%d-c%d", group.ID, i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
+		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Concurrency: 1, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprintf("g%d-c%d", group.ID, i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
 		admitFixtureCell(t, a.ID)
 		lab.ids = append(lab.ids, a.ID)
@@ -50,6 +51,9 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 
 // Short fixture names are unique to a lab; UUIDs can be deliberately shared across groups.
 func (l cellRoutingLab) sessionID(id string) string {
+	if len(id) == 256 {
+		return id
+	}
 	if _, err := uuid.Parse(id); err == nil {
 		return id
 	}
@@ -67,7 +71,7 @@ func (l cellRoutingLab) routeBody(ctx context.Context, id, body string) (*servic
 	hdr := http.Header{}
 	hdr.Set("X-Claude-Code-Session-Id", l.sessionID(id))
 	count := l.up.count.Load()
-	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "claude-sonnet-4.5", count)
+	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "", "claude-sonnet-4.5", count)
 	if err != nil || route == nil {
 		return route, err
 	}
@@ -292,4 +296,173 @@ func TestCellRoutingAllBusyWait(t *testing.T) {
 	var n int
 	require.NoError(t, integrationDB.QueryRow(`SELECT count(*) FROM tool_gateway_session_bindings WHERE group_id=$1 AND session_id=$2`, l.group, l.sessionID("d")).Scan(&n))
 	require.Zero(t, n)
+}
+
+func TestCellSegmentReceiptPersistsOrReleasesFirstPostHold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mode  int32
+		holds int
+		bound bool
+	}{
+		{"refused", 5, 0, false},
+		{"accepted", 6, 1, true},
+		{"unknown", 7, 1, false},
+		{"legacy_missing", 8, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newCellRoutingLab(t)
+			ctx := t.Context()
+			session := uuid.NewString()
+			h := make(http.Header)
+			h.Set("X-Claude-Code-Session-Id", session)
+			body := []byte(`{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
+			route, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-4.5", false)
+			require.NoError(t, err)
+			l.up.mode.Store(tc.mode)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Request.Header = h
+			p := &service.ParsedRequest{CellRoute: route, Body: service.NewRequestBodyRef(body), Model: "claude-sonnet-4.5"}
+			_, err = l.gateway.Forward(ctx, c, route.Selection.Account, p)
+			l.gateway.CloseCellRoute(ctx, route)
+			digest := sha256.Sum256([]byte(session))
+			var holds, bound int
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1 AND session_digest=$2`, route.Selection.Account.ID, digest[:]).Scan(&holds))
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_session_bindings WHERE group_id=$1 AND session_id=$2`, l.group, session).Scan(&bound))
+			require.Equal(t, tc.holds, holds)
+			require.Equal(t, tc.bound, bound == 1)
+			if tc.holds == 0 {
+				var failover *service.UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.True(t, failover.CellFirstPostRefused)
+				other, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-4.5", false, map[int64]struct{}{route.Selection.Account.ID: {}})
+				require.NoError(t, err)
+				defer l.gateway.CloseCellRoute(ctx, other)
+				require.NotEqual(t, route.Selection.Account.ID, other.Selection.Account.ID)
+			} else {
+				require.ErrorIs(t, err, service.ErrCellResponseWritten)
+			}
+		})
+	}
+}
+
+func TestCellCooldownAllowsOriginalToolResultThroughBegin(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := t.Context()
+	session := uuid.NewString()
+	l.up.mode.Store(1)
+	first, err := l.route(ctx, session, false)
+	require.NoError(t, err)
+	first.Selection.ReleaseFunc()
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown","sticky_only":true,"reason_code":"rate_limited"}}'::jsonb WHERE id=$1`, first.Selection.Account.ID)
+	require.NoError(t, err)
+	l.up.mode.Store(0)
+	next, err := l.route(ctx, session, true)
+	require.NoError(t, err)
+	next.Selection.ReleaseFunc()
+	require.Equal(t, first.Selection.Account.ID, next.Selection.Account.ID)
+	next, err = l.routeBody(ctx, session, `{"messages":[{"role":"user","content":"new turn"}]}`)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, next)
+}
+
+func TestCellCooldownStartingAfterBeginAllowsOnlyActiveToolResult(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := t.Context()
+	session := uuid.NewString()
+	l.up.mode.Store(1)
+	first, err := l.route(ctx, session, false)
+	require.NoError(t, err)
+	l.gateway.CloseCellRoute(ctx, first)
+
+	header := http.Header{"X-Claude-Code-Session-Id": {session}}
+	request := func(body string) *service.CellRoute {
+		t.Helper()
+		route, err := l.gateway.RouteCell(ctx, l.key, header, []byte(body), "", "claude-sonnet-4.5", false)
+		require.NoError(t, err)
+		t.Cleanup(func() { l.gateway.CloseCellRoute(context.Background(), route) })
+		return route
+	}
+	tool := request(`{"messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`)
+	replay := request(`{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
+	fresh := request(`{"messages":[{"role":"user","content":"new turn"}]}`)
+	accountID := first.Selection.Account.ID
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown"}}'::jsonb WHERE id=$1`, accountID)
+	require.NoError(t, err)
+	repo := NewAccountRepository(integrationEntClient, integrationDB, nil)
+	latest, err := repo.GetByID(ctx, accountID)
+	require.NoError(t, err)
+	require.True(t, tool.Admits(latest))
+	require.False(t, replay.Admits(latest))
+	require.False(t, fresh.Admits(latest))
+}
+
+func TestCellCooldownRejectsUnheldToolResultAndOrdinaryRetry(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := t.Context()
+	session := strings.Repeat("x", 220) + uuid.NewString()
+	first, err := l.route(ctx, session, false)
+	require.NoError(t, err)
+	first.Selection.ReleaseFunc()
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown"}}'::jsonb WHERE id=$1`, first.Selection.Account.ID)
+	require.NoError(t, err)
+
+	forged, err := l.route(ctx, session, true)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, forged)
+	replay, err := l.route(ctx, session, false)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, replay)
+}
+
+func TestCellCooldownRejectsInFlightOrdinaryRetry(t *testing.T) {
+	l := newCellRoutingLab(t)
+	ctx := t.Context()
+	session := uuid.NewString()
+	bound, err := l.route(ctx, session, false)
+	require.NoError(t, err)
+	bound.Selection.ReleaseFunc()
+	header := make(http.Header)
+	header.Set("X-Claude-Code-Session-Id", session)
+	body := []byte(`{"messages":[{"role":"user","content":"next turn"}]}`)
+	pending, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-4.5", false)
+	require.NoError(t, err)
+	defer l.gateway.CloseCellRoute(ctx, pending)
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown"}}'::jsonb WHERE id=$1`, bound.Selection.Account.ID)
+	require.NoError(t, err)
+	other, err := l.gateway.RouteCell(ctx, l.key, header, body, "different=1", "claude-sonnet-4.5", false)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, other)
+	replay, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-4.5", false)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, replay)
+}
+
+func TestCellBoundRefusalReleasesOnlyExplicitlyRefusedHold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mode  int32
+		holds int
+	}{
+		{"explicit", 4, 0},
+		{"missing", 9, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newCellRoutingLab(t)
+			ctx := t.Context()
+			session := uuid.NewString()
+			first, err := l.route(ctx, session, false)
+			require.NoError(t, err)
+			first.Selection.ReleaseFunc()
+			l.up.mode.Store(tc.mode)
+			_, err = l.route(ctx, session, false)
+			require.ErrorIs(t, err, service.ErrCellResponseWritten)
+			digest := sha256.Sum256([]byte(session))
+			var holds int
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds
+				WHERE account_id=$1 AND session_digest=$2`, first.Selection.Account.ID, digest[:]).Scan(&holds))
+			require.Equal(t, tc.holds, holds)
+		})
+	}
 }

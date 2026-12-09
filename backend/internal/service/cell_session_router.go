@@ -19,6 +19,18 @@ var ErrCellUnavailable = errors.New("当前会话绑定的专属运行容器正�
 var ErrCellBusy = errors.New("all dedicated cells are busy")
 var ErrInvalidCellSession = errors.New("invalid conversation identifier")
 
+type CellCooldownError struct {
+	State string
+	Until time.Time
+}
+
+func (e *CellCooldownError) Error() string { return ErrCellUnavailable.Error() }
+func (e *CellCooldownError) Unwrap() error { return ErrCellUnavailable }
+
+func (e *CellCooldownError) RetryAfterSeconds(maxSeconds int) int {
+	return ceilRetryAfterSeconds(time.Until(e.Until), maxSeconds)
+}
+
 func (s *GatewayService) SetCellPins(store CellPinStore) { s.cellPins = store }
 
 type CellRoute struct {
@@ -128,7 +140,7 @@ func (s *GatewayService) ordinaryExclusions(ctx context.Context, gid *int64, pri
 
 // nil route, nil error is reserved for ordinary groups. An ownership, storage,
 // health or capacity failure in a Cell group must never reach legacy selection.
-func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http.Header, body []byte, model string, count bool) (*CellRoute, error) {
+func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http.Header, body []byte, rawQuery, model string, count bool, exclusions ...map[int64]struct{}) (*CellRoute, error) {
 	if s.cellPins == nil || key == nil || key.GroupID == nil {
 		return nil, nil
 	}
@@ -166,25 +178,42 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	if s.checkChannelPricingRestriction(ctx, gid, model) {
 		return nil, ErrCellUnavailable
 	}
-	sideRequest := !count && req.SideRequest
-	if syntheticSession {
-		return s.newCell(ctx, k, model, forced, count, sideRequest, req.Continuation, true)
+	post := CellPost{
+		Key: k, Model: model, CountOnly: count, SideRequest: !count && req.SideRequest,
+		Continuation: req.Continuation, ToolResult: !count && req.ToolResult,
 	}
-	waitSameSession := sideRequest || count
+	var excluded map[int64]struct{}
+	if len(exclusions) > 0 {
+		excluded = exclusions[0]
+	}
+	if syntheticSession {
+		return s.newCell(ctx, post, forced, true)
+	}
+	waitSameSession := post.SideRequest || count
 	winner, err := s.cellPins.Lookup(ctx, k)
 	if err != nil && !(waitSameSession && errors.Is(err, ErrCellBusy)) {
 		return nil, err
 	}
 	if winner != 0 {
-		return s.boundCell(ctx, k, winner, model, count, req.Continuation)
+		if len(excluded) > 0 {
+			return nil, ErrCellUnavailable
+		}
+		return s.boundCell(ctx, post, winner)
 	}
-	if err == nil && req.Continuation && !sideRequest {
+	if err == nil && post.Continuation && !post.SideRequest {
 		return nil, ErrCellSessionOwner
 	}
-	return s.newCell(ctx, k, model, forced, count, sideRequest, req.Continuation, false)
+	return s.newCell(ctx, post, forced, false, excluded)
 }
+
 func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *Account, model string) bool {
-	if a == nil || !a.IsToolGateway() || !s.isAccountInGroup(a, &k.Group) || !a.IsSchedulable() || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isModelSupportedByAccountWithContext(ctx, a, model) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
+	now := time.Now()
+	return a != nil && !a.CellHardCooldown(model, now) && s.eligibleCellPost(ctx, a, CellPost{Key: k, Model: model, New: true}, now)
+}
+
+func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p CellPost, now time.Time) bool {
+	model, k := p.Model, p.Key
+	if !a.cellAdmitsPost(p, now) || !s.isAccountInGroup(a, &k.Group) || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isModelSupportedByAccountWithContext(ctx, a, model) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
 		return false
 	}
 	if g, ok := ctx.Value(ctxkey.Group).(*Group); ok && g != nil {
@@ -222,21 +251,21 @@ func IsCellContinuationSyncReasonAllowed(reason string) bool {
 	return false
 }
 
-func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int64, model string, count, continuation bool) (*CellRoute, error) {
+func (s *GatewayService) boundCell(ctx context.Context, p CellPost, id int64) (*CellRoute, error) {
 	a, err := s.cellAccount(ctx, id)
-	// Local maintenance or transient gateway readiness blips close fresh admission,
-	// not an existing confirmed Run. Begin rechecks the exact non-provisional hold
-	// in PostgreSQL, and the Cell gateway enforces its own fixed-exit/continuation
-	// fence. Other unavailability, owner, digest, quota and cooldown checks stay intact.
-	if err == nil && a != nil && continuation && !count && !a.Schedulable {
-		reason, _ := a.Extra["sync_reason"].(string)
-		if IsCellContinuationSyncReasonAllowed(reason) {
-			candidate := *a
-			candidate.Schedulable = true
-			a = &candidate
-		}
+	if err != nil || a == nil {
+		return nil, ErrCellUnavailable
 	}
-	if err != nil || !s.eligibleCell(ctx, k, a, model) {
+	p.New, p.SideRequest = false, false
+	now := time.Now()
+	cooldown, until := a.cellHardCooldown(p.Model, now)
+	if !s.eligibleCellPost(ctx, a, p, now) {
+		return nil, ErrCellUnavailable
+	}
+	if cooldown != "" && !p.canCheckCooldownException() {
+		if cooldown == "rate_limited" || cooldown == "overloaded" {
+			return nil, &CellCooldownError{State: cooldown, Until: until}
+		}
 		return nil, ErrCellUnavailable
 	}
 	// Existing owner bypasses the idle-only admission gate, but still counts as
@@ -248,13 +277,17 @@ func (s *GatewayService) boundCell(ctx context.Context, k CellSessionKey, id int
 	if err != nil || !slot.Acquired {
 		return nil, ErrCellUnavailable
 	}
-	return s.reserveCell(ctx, a, slot.ReleaseFunc, CellPost{Key: k, CountOnly: count, Continuation: continuation})
+	return s.reserveCell(ctx, a, slot.ReleaseFunc, p)
+}
+
+func (r *CellRoute) Admits(a *Account) bool {
+	return a != nil && a.ID == r.post.Account && cellTarget(a) == r.post.Target && a.CellAdmits(r.post, time.Now())
 }
 func (s *GatewayService) reserveCell(ctx context.Context, a *Account, release func(), post CellPost) (*CellRoute, error) {
 	post.Account = a.ID
 	post.Target = cellTarget(a)
 	post.Fence = uuid.NewString()
-	if err := s.cellPins.Begin(ctx, post, !post.New); err != nil {
+	if err := s.cellPins.Begin(ctx, &post, !post.New); err != nil {
 		release()
 		return nil, err
 	}
@@ -265,7 +298,8 @@ func (s *GatewayService) reserveCell(ctx context.Context, a *Account, release fu
 		_ = s.cellPins.Wake(wake, post.Key.Group)
 	})})}, nil
 }
-func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model string, forced, count, sideRequest, continuation, syntheticSession bool) (*CellRoute, error) {
+func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, syntheticSession bool, exclusions ...map[int64]struct{}) (*CellRoute, error) {
+	k, model := post.Key, post.Model
 	if s.concurrencyService == nil {
 		return nil, ErrCellUnavailable
 	}
@@ -294,7 +328,7 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 		if !syntheticSession {
 			winner, err := s.cellPins.Lookup(ctx, k)
 			// Wait for the same session outside the shared admission queue.
-			if (sideRequest || count) && errors.Is(err, ErrCellBusy) {
+			if (post.SideRequest || post.CountOnly) && errors.Is(err, ErrCellBusy) {
 				if w != nil {
 					w.Close()
 					w = nil
@@ -309,9 +343,12 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 				return nil, err
 			}
 			if winner != 0 {
-				return s.boundCell(ctx, k, winner, model, count, continuation)
+				if len(exclusions) > 0 && len(exclusions[0]) > 0 {
+					return nil, ErrCellUnavailable
+				}
+				return s.boundCell(ctx, post, winner)
 			}
-			if continuation && !sideRequest {
+			if post.Continuation && !post.SideRequest {
 				return nil, ErrCellSessionOwner
 			}
 		}
@@ -334,6 +371,11 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 			healthy := false
 			for i := range rows {
 				a := &rows[i]
+				if len(exclusions) > 0 {
+					if _, skip := exclusions[0][a.ID]; skip {
+						continue
+					}
+				}
 				if !s.eligibleCell(ctx, k, a, model) {
 					continue
 				}
@@ -362,7 +404,8 @@ func (s *GatewayService) newCell(parent context.Context, k CellSessionKey, model
 					continue
 				}
 
-				route, err := s.reserveCell(ctx, latest, slot.ReleaseFunc, CellPost{Key: k, CountOnly: count, New: true, SideRequest: sideRequest})
+				post.New = true
+				route, err := s.reserveCell(ctx, latest, slot.ReleaseFunc, post)
 				if errors.Is(err, ErrCellBusy) {
 					continue
 				}

@@ -139,6 +139,8 @@ func (a *Account) resolveCellAPIKey(cfg *config.Config) (string, error) {
 	return key, nil
 }
 
+var cellForwardedHeaders = [...]string{"Content-Type", "Accept", "X-Claude-Code-Session-Id", "X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "X-Claude-Code-Request-Class", "X-AGW-Branch", "Anthropic-Version", "Anthropic-Beta"}
+
 func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Account, body []byte, path string, r *CellRoute) (*http.Response, error) {
 	u, err := a.cellOrigin()
 	if err != nil {
@@ -175,7 +177,7 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 	if err != nil {
 		return nil, err
 	}
-	for _, h := range []string{"Content-Type", "Accept", "X-Claude-Code-Session-Id", "X-Claude-Code-Agent-Id", "X-Claude-Code-Parent-Agent-Id", "X-Claude-Code-Request-Class", "X-AGW-Branch", "Anthropic-Version", "Anthropic-Beta"} {
+	for _, h := range cellForwardedHeaders {
 		for _, v := range c.Request.Header.Values(h) {
 			req.Header.Add(h, v)
 		}
@@ -184,18 +186,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		req.Header.Set(claudeCodeSessionHeader, r.post.Key.ID)
 	}
 	req.Header.Set("X-Api-Key", key)
-	if a.ProxyFallbackOriginID != nil && a.ProxyID == nil {
-		return nil, errors.New("Cell proxy unavailable; direct fallback disabled")
-	}
-	proxy := ""
-	if a.ProxyID != nil {
-		if a.Proxy == nil {
-			return nil, errors.New("configured Cell proxy unavailable")
-		}
-		proxy = a.Proxy.URL()
-		if proxy == "" {
-			return nil, errors.New("empty Cell proxy")
-		}
+	proxy, err := a.cellProxyURL()
+	if err != nil {
+		return nil, err
 	}
 	if r != nil {
 		r.sent.Store(true)
@@ -221,6 +214,23 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		c.Header("X-AGW-Operation-Id", id)
 	}
 	return resp, nil
+}
+
+func (a *Account) cellProxyURL() (string, error) {
+	if a.ProxyFallbackOriginID != nil && a.ProxyID == nil {
+		return "", errors.New("Cell proxy unavailable; direct fallback disabled")
+	}
+	proxy := ""
+	if a.ProxyID != nil {
+		if a.Proxy == nil {
+			return "", errors.New("configured Cell proxy unavailable")
+		}
+		proxy = a.Proxy.URL()
+		if proxy == "" {
+			return "", errors.New("empty Cell proxy")
+		}
+	}
+	return proxy, nil
 }
 
 // CanStartMessagesWaitStream is queried only on the first pre-selection heartbeat.
@@ -254,12 +264,29 @@ func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *AP
 var ErrCellResponseWritten = errors.New("cell returned a protocol response")
 
 func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *Account, resp *http.Response) error {
+	if resp.StatusCode == http.StatusUnauthorized {
+		code := "upstream_auth_unavailable"
+		if resp.Header.Get("X-AGW-Ingress-Auth-Refused") == "cell_key" {
+			code = "cell_route_unavailable"
+			if repo, ok := s.accountRepo.(CellProjectionRepository); ok {
+				persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				patch := map[string]any{
+					"route_auth_failed":    true,
+					"route_auth_failed_at": time.Now().UTC().Format(time.RFC3339Nano),
+				}
+				if err := repo.UpdateCellProjection(persist, a, patch, "gateway", resp.Header.Get("X-AGW-Operation-Id")); err != nil {
+					slog.Warn("cell_route_auth_failure_update_failed", "account_id", a.ID)
+				}
+			}
+		}
+		setOpsUpstreamError(c, http.StatusUnauthorized, code, "")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": code}})
+		return nil
+	}
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return err
-	}
-	if resp.StatusCode == http.StatusUnauthorized && s.rateLimitService != nil {
-		s.rateLimitService.HandleUpstreamError(ctx, a, resp.StatusCode, resp.Header, nil)
 	}
 	for _, name := range []string{"X-Should-Retry", "Retry-After"} {
 		if value := resp.Header.Get(name); value != "" {
@@ -276,24 +303,30 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		return nil, ErrCellResponseWritten
 	}
 	stateless := p.CellRoute != nil && p.CellRoute.post.New && p.CellRoute.post.SideRequest
-	if stateless {
-		// The upstream side turn has no resumable run, including on disconnect.
-		defer func() {
-			if err := s.finishCellPost(ctx, p.CellRoute, false); err != nil {
-				slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
-			}
-		}()
-	}
 	resp, err := s.requestCell(ctx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		// Only a definite request refusal can discard a fresh reservation. A 409
-		// means the Cell itself reports busy; never infer that run is finished.
-		if !stateless && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode == 409 && p.CellRoute != nil && !p.CellRoute.post.New)) {
-			_ = s.finishCellPost(ctx, p.CellRoute, true)
+		outcome := strings.TrimSpace(resp.Header.Get("X-AGW-Segment-Outcome"))
+		switch {
+		case outcome == "refused_before_start":
+			if err := s.finishCellPost(ctx, p.CellRoute, true); err == nil &&
+				p.CellRoute != nil && p.CellRoute.post.New && !stateless &&
+				cellRetryStatus(resp.StatusCode) {
+				body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+				if err != nil {
+					return nil, err
+				}
+				// The replacement response owns the client-facing operation ID.
+				c.Writer.Header().Del("X-AGW-Operation-Id")
+				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
+			}
+		case outcome == "accepted":
+			if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
+				slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
+			}
 		}
 		var partial *ForwardResult
 		if billable := parseAGWBillableUsageHeader(ctx, resp.Header); billable != nil && billable.hasObservedTokens() {
@@ -320,6 +353,11 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	}
 	result, err := s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
 	if stateless {
+		if err == nil {
+			if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+				slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
+			}
+		}
 		return result, err
 	}
 	if err == nil && p.CellRoute != nil && c.GetBool(cellToolWaitKey) {
@@ -338,7 +376,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 			if s.cellPins != nil && p.CellRoute != nil {
 				mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				defer cancel()
-				if e := s.cellPins.ToolWait(mark, p.CellRoute.post); e != nil {
+				if e := s.cellPins.Retain(mark, p.CellRoute.post); e != nil {
 					slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
 				}
 			}
@@ -351,6 +389,10 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 
 const cellToolWaitKey = "tool_gateway_tool_wait_observed"
 const cellTerminalKey = "tool_gateway_terminal_observed"
+
+func cellRetryStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == 529 || status == http.StatusServiceUnavailable
+}
 
 func cellEndsTurn(reason string) bool {
 	switch reason {

@@ -94,6 +94,26 @@ export default {
       schedulable: 'Schedulable',
       schedulableHint: 'Enable to include this account in API request scheduling',
       schedulableEnabled: 'Scheduling enabled',
+      toolGatewayCell: {
+        commercialScheduling: 'Gateway scheduling',
+        commercialExpired: 'Gateway account expired',
+        nodeSchedulable: 'Node scheduling enabled',
+        nodeUnschedulable: 'Node scheduling disabled',
+        stickyOnly: 'Existing sessions only',
+        cooldown: 'Upstream cooldown',
+        probing: 'Probing recovery',
+        actionRequired: 'Manual action required',
+        routeAuthFailed: 'Node route key error',
+        identityChanged: 'Login identity changed',
+        clearCooldown: 'Clear cooldown',
+        loginExpiry: 'Login expires {time}',
+        modelWeekly: 'Model weekly',
+        quotaUnknown: 'Quota unknown',
+        usageUnknown: 'Unknown',
+        usageStale: 'Past reset · refresh pending',
+        refreshQuota: 'Refresh quota',
+        quotaRefreshFailed: 'Quota refresh failed'
+      },
       schedulableDisabled: 'Scheduling disabled',
       failedToToggleSchedulable: 'Failed to toggle scheduling status',
       priorityQuick: {
@@ -1053,6 +1073,15 @@ export default {
 	  autoPause7dDisabled: 'Disable 7d auto-pause',
 	  autoPauseDisabledHint: 'When enabled, this account is never auto-paused (even if a global default threshold is configured).',
 	  claudeResetCredits: {
+	    cellState: {
+	      notApplicable: 'Not applicable',
+	      unsupported: 'Unsupported by source',
+	      unknown: 'Unknown (click to refresh)',
+	      confirmedZero: '0 resets',
+	      held: '{count} held (unavailable)',
+	      redeemable: '{count} redeemable'
+	    },
+	    cellResultUnknown: 'Result pending verification. Do not redeem again.',
 	    count: 'Resets',
 	    countTooltipLoad: 'Check remaining Claude resets (read-only, never consumes one)',
 	    countTooltipRefresh: 'Refresh remaining Claude resets (read-only, never consumes one)',
@@ -1078,6 +1107,8 @@ export default {
 	    },
 	    outcome: {
 	      reset: 'Reset applied; cleared: {windows}',
+	      redeemedPendingRefresh: 'Reset credit redeemed. Waiting for updated quota.',
+	      notRedeemable: 'No reset credit is currently available to redeem.',
 	      alreadyUsed: 'This reset was already used; refreshing to confirm',
 	      cooldown: 'Resets are cooling down; try again later',
 	      cooldownUntil: 'Resets are cooling down until {time}',

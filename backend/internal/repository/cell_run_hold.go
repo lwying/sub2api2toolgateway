@@ -6,11 +6,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 func (s *cellPinStore) Admitted(ctx context.Context, account int64, target [32]byte) (bool, error) {
@@ -29,7 +29,8 @@ func lockCellSession(ctx context.Context, tx *sql.Tx, d [32]byte) error {
 // Begin reserves the destination without granting a permanent owner or a 30d
 // route. For a resumable run, a lost connection leaves its reservation intact.
 // Operators may reconcile an unknown run; HTTP cancellation does not settle it.
-func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool) error {
+func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound bool) error {
+	p := *post
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -44,18 +45,41 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 	// Recheck admission and current destination in the same transaction as the hold.
 	// Locking c FOR UPDATE serializes concurrent new-session holds against the effective limit.
 	var maxMainSessions int
+	a := service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+	var extra, modelMapping []byte
+	var confirmedRun bool
 	err = tx.QueryRowContext(ctx, `SELECT LEAST(capacity.max_scopes,
 		CASE WHEN (a.extra->>'max_main_sessions') ~ '^[0-9]+$' THEN
 			COALESCE(NULLIF(LEAST((a.extra->>'max_main_sessions')::numeric, 64), 0), capacity.max_scopes)
-		ELSE capacity.max_scopes END)
+		ELSE capacity.max_scopes END),
+	a.status,a.schedulable,a.auto_pause_on_expired,a.expires_at,a.rate_limit_reset_at,a.overload_until,a.temp_unschedulable_until,a.extra,a.credentials->'model_mapping',
+	EXISTS(SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$4 AND h.session_digest=$5 AND NOT h.provisional AND NOT h.terminal_seen AND h.tool_wait),
+	EXISTS(SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$4 AND h.session_digest=$5 AND NOT h.provisional AND NOT h.terminal_seen AND h.accepted_order>0)
  FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
  CROSS JOIN LATERAL (SELECT GREATEST(1, CASE WHEN (a.extra->>'max_scopes') ~ '^[0-9]+$' THEN LEAST((a.extra->>'max_scopes')::int, 64) ELSE 1 END) AS max_scopes) capacity
- WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND a.status='active' AND (a.schedulable OR ($4 AND a.extra->>'sync_reason' = ANY($7) AND EXISTS (SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$5 AND h.session_digest=$6 AND NOT h.provisional))) AND `+sqlCellMember+` FOR UPDATE OF c FOR SHARE OF a,g`, p.Account, p.Key.Group, p.Target[:], bound && p.Continuation && !p.CountOnly, p.Key.User, d[:], pq.Array(service.CellContinuationSyncReasons[:])).Scan(&maxMainSessions)
+ WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND `+sqlCellMember+` FOR UPDATE OF c FOR SHARE OF a,g`, p.Account, p.Key.Group, p.Target[:], p.Key.User, d[:]).Scan(
+		&maxMainSessions, &a.Status, &a.Schedulable, &a.AutoPauseOnExpired, &a.ExpiresAt, &a.RateLimitResetAt, &a.OverloadUntil, &a.TempUnschedulableUntil, &extra, &modelMapping, &p.ToolWait, &confirmedRun)
 	if errors.Is(err, sql.ErrNoRows) {
 		return service.ErrCellUnavailable
 	}
 	if err != nil {
 		return err
+	}
+	if err := json.Unmarshal(extra, &a.Extra); err != nil {
+		return err
+	}
+	if len(modelMapping) > 0 {
+		var mapping any
+		if err := json.Unmarshal(modelMapping, &mapping); err != nil {
+			return err
+		}
+		a.Credentials = map[string]any{"model_mapping": mapping}
+	}
+	p.New = !bound
+	now := time.Now()
+	p.PenetratesHardCooldown = bound && !p.CountOnly && p.ToolResult && (confirmedRun || p.ToolWait)
+	if !a.CellAdmits(p, now) {
+		return service.ErrCellUnavailable
 	}
 	var owner int64
 	err = tx.QueryRowContext(ctx, `SELECT user_id FROM tool_gateway_session_owners WHERE session_digest=$1`, d[:]).Scan(&owner)
@@ -120,7 +144,11 @@ func (s *cellPinStore) Begin(ctx context.Context, p service.CellPost, bound bool
 	if _, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_run_posts(fence,account_id,session_digest) VALUES($1,$2,$3)`, p.Fence, p.Account, d[:]); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*post = p
+	return nil
 }
 
 // Confirm the original reservation at 2xx headers before publishing an executable
@@ -142,13 +170,17 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 		var confirmed int
 		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET provisional=false,
           fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
-          terminal_seen=false,
+          terminal_seen=CASE WHEN t.ordinal>h.accepted_order THEN false ELSE h.terminal_seen END,
+          tool_wait=CASE WHEN $7 AND t.ordinal>=h.accepted_order THEN false ELSE h.tool_wait END,
           accepted_order=GREATEST(h.accepted_order,t.ordinal)
-          FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
+          FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, p.ToolResult).Scan(&confirmed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellUnavailable
 		}
 		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_posts SET accepted=true WHERE fence=$1`, p.Fence); err != nil {
 			return err
 		}
 	}
@@ -183,9 +215,12 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 }
 
 // Complete just this POST. A rejected overlap cannot cancel an earlier success.
-// A later terminal can retire a previous proven tool wait, not another unresolved POST.
+// A terminal response can retire earlier accepted POSTs. Unknown POSTs remain fenced.
 func (s *cellPinStore) ToolWait(ctx context.Context, p service.CellPost) error {
 	return s.completePost(ctx, p, false, true)
+}
+func (s *cellPinStore) Retain(ctx context.Context, p service.CellPost) error {
+	return s.completePost(ctx, p, false, false)
 }
 func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
 	return s.completePost(ctx, p, !rejected, false)
@@ -209,20 +244,37 @@ func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, ter
 		return err
 	}
 	if waiting {
-		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false WHERE account_id=$1 AND session_digest=$2`, p.Account, d[:])
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false,tool_wait=true WHERE account_id=$1 AND session_digest=$2 AND accepted_order=$3`, p.Account, d[:], ordinal)
 		if err != nil {
 			return err
 		}
 	}
 	if terminal {
-		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=true WHERE account_id=$1 AND session_digest=$2 AND fence=$3 AND accepted_order=$4`, p.Account, d[:], p.Fence, ordinal)
+		_, err = tx.ExecContext(ctx, `WITH terminal_hold AS (
+			UPDATE tool_gateway_run_holds SET terminal_seen=true
+			WHERE account_id=$1 AND session_digest=$2 AND fence=$3 AND accepted_order=$4
+			RETURNING account_id,session_digest,accepted_order
+		)
+		DELETE FROM tool_gateway_run_posts t USING terminal_hold h
+		WHERE t.account_id=h.account_id AND t.session_digest=h.session_digest
+			AND t.accepted AND t.ordinal<h.accepted_order`, p.Account, d[:], p.Fence, ordinal)
 		if err != nil {
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE h.account_id=$1 AND h.target_digest=$2 AND h.session_digest=$3 AND (h.terminal_seen OR h.accepted_order=0 AND h.fresh_hold AND h.provisional) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id AND t.session_digest=h.session_digest)`, p.Account, p.Target[:], d[:])
+	_, err = tx.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds h WHERE h.account_id=$1 AND h.target_digest=$2 AND h.session_digest=$3 AND (h.terminal_seen OR h.accepted_order=0 AND h.fresh_hold) AND NOT EXISTS(SELECT 1 FROM tool_gateway_run_posts t WHERE t.account_id=h.account_id AND t.session_digest=h.session_digest)`, p.Account, p.Target[:], d[:])
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *cellPinStore) HasToolWait(ctx context.Context, k service.CellSessionKey, account int64, target [32]byte) (bool, error) {
+	d := sha256.Sum256([]byte(k.ID))
+	var waiting bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM tool_gateway_run_holds
+		WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4
+			AND session_digest=$5 AND NOT provisional AND tool_wait)`, account, target[:], k.Group, k.User, d[:]).Scan(&waiting)
+	return waiting, err
 }

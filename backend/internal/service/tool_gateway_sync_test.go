@@ -92,6 +92,35 @@ func TestToolGatewaySyncValidatesBeforeStorage(t *testing.T) {
 	require.Equal(t, "https://node.example", r.batch.IngressBaseURL)
 	require.Equal(t, 4, r.batch.Cells[0].Concurrency)
 	require.Equal(t, 12, r.batch.Cells[0].MaxScopes)
+	withControl := valid
+	withControl.ControlBaseURL = "http://node.example"
+	withControl.NodeControlToken = "fixture-token"
+	r.batch = nil
+	_, err = s.SyncToolGatewayCells(t.Context(), &withControl)
+	require.ErrorContains(t, err, "invalid control_base_url")
+	require.Nil(t, r.batch)
+	for _, origin := range []string{"http://127.0.0.1:8080", "http://192.168.1.5:9090", "http://nodeadm:9090"} {
+		withControl.ControlBaseURL = origin
+		_, err = s.SyncToolGatewayCells(t.Context(), &withControl)
+		require.NoError(t, err)
+		require.Equal(t, origin, r.batch.ControlBaseURL)
+	}
+	for _, snapshotOnly := range []bool{false, true} {
+		for _, missingURL := range []bool{false, true} {
+			partial := withControl
+			partial.SnapshotOnly = snapshotOnly
+			if missingURL {
+				partial.ControlBaseURL = ""
+			} else {
+				partial.NodeControlToken = ""
+			}
+			_, err = s.SyncToolGatewayCells(t.Context(), &partial)
+			require.NoError(t, err)
+			require.Empty(t, r.batch.ControlBaseURL)
+			require.Empty(t, r.batch.NodeControlToken)
+			require.Equal(t, snapshotOnly, r.batch.SnapshotOnly)
+		}
+	}
 	s.cfg.Totp.EncryptionKeyConfigured = false
 	_, err = s.SyncToolGatewayCells(t.Context(), &valid)
 	require.Error(t, err)

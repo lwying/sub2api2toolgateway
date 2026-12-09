@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -2298,7 +2299,11 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 	if err != nil {
 		return nil, err
 	}
+	return s.recoverAccountState(ctx, account, options)
+}
 
+func (s *RateLimitService) recoverAccountState(ctx context.Context, account *Account, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
+	accountID := account.ID
 	result := &SuccessfulTestRecoveryResult{}
 	if account.Status == StatusError {
 		if err := s.accountRepo.ClearError(ctx, accountID); err != nil {
@@ -2330,8 +2335,66 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 
 // RecoverAccountAfterSuccessfulTest 将一次成功测试视为正常请求，
 // 按需恢复 error / rate-limit / overload / temp-unsched / model-rate-limit 等运行时状态。
-func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64) (*SuccessfulTestRecoveryResult, error) {
-	return s.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{})
+func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64, testedCell ...*Account) (*SuccessfulTestRecoveryResult, error) {
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	tested := account
+	if len(testedCell) > 0 {
+		tested = testedCell[0]
+		if (tested != nil || account.IsToolGateway()) && !matchesTestedCell(account, tested) {
+			return &SuccessfulTestRecoveryResult{}, nil
+		}
+	}
+	if account.IsToolGateway() {
+		if err := s.recoverCellAfterSuccessfulTest(ctx, tested); err != nil {
+			return nil, err
+		}
+	}
+	return s.recoverAccountState(ctx, account, AccountRecoveryOptions{})
+}
+
+func matchesTestedCell(current, tested *Account) bool {
+	return tested != nil && current.IsToolGateway() &&
+		current.CellTargetFingerprint() == tested.CellTargetFingerprint() &&
+		current.getExtraInt("account_binding_generation") == tested.getExtraInt("account_binding_generation") &&
+		current.getExtraInt("config_generation") == tested.getExtraInt("config_generation") &&
+		current.GetCredential("control_base_url") == tested.GetCredential("control_base_url") &&
+		current.GetCredential("node_control_token") == tested.GetCredential("node_control_token") &&
+		current.GetExtraString("route_auth_failed_at") == tested.GetExtraString("route_auth_failed_at")
+}
+
+func (s *RateLimitService) recoverCellAfterSuccessfulTest(ctx context.Context, account *Account) error {
+	health, _ := account.Extra["upstream_health"].(map[string]any)
+	state, _ := health["state"].(string)
+	if !account.CellRouteAuthFailed() && state != "action_required" && state != "cooldown" &&
+		state != "rate_limited" && state != "overloaded" && !hasNonEmptyMapValue(health, "model_cooldowns") {
+		return nil
+	}
+	var controlErr error
+	if account.hasCellControl() {
+		_, controlErr = callCellControl(ctx, s.accountRepo, account, CellClearUpstream, "", false)
+		if controlErr == nil {
+			return nil
+		}
+	}
+	patch := map[string]any{}
+	if account.CellRouteAuthFailed() {
+		patch["route_auth_failed"] = false
+		patch["route_auth_failed_at"] = nil
+	}
+	if !account.hasCellControl() {
+		patch["upstream_health"] = nil
+	}
+	if len(patch) > 0 {
+		repo, ok := s.accountRepo.(CellProjectionRepository)
+		if !ok {
+			return errors.Join(controlErr, errors.New("Cell projection is unavailable"))
+		}
+		return errors.Join(controlErr, repo.UpdateCellProjection(ctx, account, patch, "admin", ""))
+	}
+	return controlErr
 }
 
 func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID int64) error {

@@ -204,7 +204,7 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 			Notes:              acc.Notes,
 			Platform:           acc.Platform,
 			Type:               acc.Type,
-			Credentials:        acc.Credentials,
+			Credentials:        exportAccountCredentials(acc.Credentials),
 			Extra:              acc.Extra,
 			ProxyKey:           proxyKey,
 			Concurrency:        acc.Concurrency,
@@ -782,4 +782,17 @@ func normalizeProxyStatus(status string) string {
 	default:
 		return normalized
 	}
+}
+
+func exportAccountCredentials(credentials map[string]any) map[string]any {
+	if _, exists := credentials["node_control_token"]; !exists {
+		return credentials
+	}
+	out := make(map[string]any, len(credentials)-1)
+	for key, value := range credentials {
+		if key != "node_control_token" {
+			out[key] = value
+		}
+	}
+	return out
 }

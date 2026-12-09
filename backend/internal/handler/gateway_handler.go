@@ -298,7 +298,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	if cellRoute != nil {
-		defer h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
+		defer func() { h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute) }()
 	}
 
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
@@ -840,7 +840,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 终检与准入后绑定使用选号结果携带的门（见 responses 同名注释）。
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
-			if cellRoute != nil && (vetoed || !latest.IsToolGateway() || !latest.IsSchedulable()) {
+			if cellRoute != nil && (vetoed || !cellRoute.Admits(latest)) {
 				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
 				return // deferred release; never re-enter selection on a pinned request
 			}
@@ -1132,13 +1132,22 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
-					if cellRoute != nil {
+					if cellRoute != nil && !failoverErr.CellFirstPostRefused {
 						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
 						return
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
+						if cellRoute != nil {
+							h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
+							cellRoute, err = h.gatewayService.RouteCell(c.Request.Context(), currentAPIKey, c.Request.Header, cellBody, c.Request.URL.RawQuery, reqModel, false, fs.FailedAccountIDs)
+							if err != nil || cellRoute == nil {
+								h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
+								return
+							}
+							continue
+						}
 						// 本次尝试已确定性失败，立即释放该账号的会话注册
 						h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
 						delete(sessionSlotAccounts, account.ID)

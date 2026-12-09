@@ -13,6 +13,7 @@ import (
 // CellSessionRequest carries routing facts, not authorization. The caller must
 // also supply the authenticated customer/group when resolving a durable route.
 type CellSessionRequest struct {
+	ToolResult   bool
 	ID           string
 	Continuation bool
 	SideRequest  bool
@@ -30,6 +31,15 @@ func ParseCellSessionRequest(header http.Header, body []byte) (CellSessionReques
 		return CellSessionRequest{}, errors.New("invalid conversation identifier")
 	}
 	r := CellSessionRequest{ID: id, SideRequest: isCellSideRequest(body, false)}
+	turns := gjson.GetBytes(body, "messages").Array()
+	if len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
+		for _, block := range turns[len(turns)-1].Get("content").Array() {
+			if block.Get("type").String() == "tool_result" {
+				r.ToolResult = true
+				break
+			}
+		}
+	}
 	gjson.GetBytes(body, "messages").ForEach(func(_, m gjson.Result) bool {
 		if m.Get("role").String() == "assistant" {
 			r.Continuation = true

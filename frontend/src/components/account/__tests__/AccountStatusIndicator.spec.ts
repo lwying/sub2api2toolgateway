@@ -51,6 +51,35 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('shows independent commercial and node scheduling and Cell health badges', async () => {
+    const account = makeAccount({
+      platform: 'anthropic',
+      type: 'apikey',
+      extra: { tool_gateway_mode: true },
+      schedulable: false,
+      expires_at: 100,
+      node_schedulable: false,
+      node_reason: 'operator_disabled',
+      route_auth_failed: true,
+      identity_state: 'identity_changed',
+      cell_upstream_health: { state: 'cooldown', sticky_only: true, until: '2099-07-28T00:00:00Z' }
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.text()).toContain('admin.accounts.status.paused')
+    for (const key of ['commercialExpired', 'nodeUnschedulable', 'stickyOnly', 'cooldown', 'routeAuthFailed', 'identityChanged']) {
+      expect(wrapper.text()).toContain(`admin.accounts.toolGatewayCell.${key}`)
+    }
+    expect(wrapper.text()).toContain('operator_disabled')
+    expect(wrapper.text()).toContain('1h')
+    await wrapper.setProps({ account: { ...account, node_schedulable: true, cell_upstream_health: { state: 'probing', sticky_only: false } } })
+    expect(wrapper.text()).toContain('toolGatewayCell.nodeSchedulable')
+    expect(wrapper.text()).toContain('toolGatewayCell.probing')
+    expect(wrapper.text()).not.toContain('toolGatewayCell.cooldown')
+    await wrapper.setProps({ account: { ...account, cell_upstream_health: { state: 'action_required', sticky_only: false } } })
+    expect(wrapper.text()).toContain('toolGatewayCell.actionRequired')
+    wrapper.unmount()
+  })
+
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

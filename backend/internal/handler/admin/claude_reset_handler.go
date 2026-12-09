@@ -22,6 +22,13 @@ func (h *AccountHandler) ClaudeResetCredits(c *gin.Context) {
 		response.BadRequest(c, "Invalid account ID")
 		return
 	}
+	if result, handled, err := h.controlCell(c, id, service.CellResetCredits, ""); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	} else if handled {
+		response.Success(c, result)
+		return
+	}
 	if h.claudeResetCredits == nil {
 		response.Error(c, 503, "Claude reset service unavailable")
 		return
@@ -43,6 +50,13 @@ func (h *AccountHandler) RedeemClaudeResetCredit(c *gin.Context) {
 		response.BadRequest(c, "Invalid account ID")
 		return
 	}
+	if result, handled, err := h.controlCell(c, id, service.CellRedeemCredit, c.GetHeader("Idempotency-Key")); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	} else if handled {
+		response.Success(c, result)
+		return
+	}
 	if h.claudeResetCredits == nil {
 		response.Error(c, 503, "Claude reset service unavailable")
 		return
@@ -53,4 +67,14 @@ func (h *AccountHandler) RedeemClaudeResetCredit(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+func (h *AccountHandler) controlCell(c *gin.Context, id int64, action, key string) (any, bool, error) {
+	control, ok := h.adminService.(interface {
+		ControlCell(context.Context, int64, string, string) (any, bool, error)
+	})
+	if !ok {
+		return nil, false, nil
+	}
+	return control.ControlCell(c.Request.Context(), id, action, key)
 }

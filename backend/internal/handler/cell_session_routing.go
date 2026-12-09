@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -28,11 +29,21 @@ func (h *GatewayHandler) AllowOtherMessagesPlatform(c *gin.Context) bool {
 }
 
 func (h *GatewayHandler) selectCellRoute(c *gin.Context, key *service.APIKey, body []byte, model string, count bool) (*service.CellRoute, bool) {
-	r, err := h.gatewayService.RouteCell(c.Request.Context(), key, c.Request.Header, body, model, count)
+	r, err := h.gatewayService.RouteCell(c.Request.Context(), key, c.Request.Header, body, c.Request.URL.RawQuery, model, count)
 	if err == nil {
 		return r, true
 	}
+	var cooldown *service.CellCooldownError
 	switch {
+	case errors.As(err, &cooldown):
+		if seconds := cooldown.RetryAfterSeconds(service.DownstreamRetryAfterMaxSeconds(h.cfg)); seconds > 0 {
+			c.Header("Retry-After", strconv.Itoa(seconds))
+		}
+		if cooldown.State == "overloaded" {
+			h.errorResponse(c, 529, "overloaded_error", err.Error())
+		} else {
+			h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", err.Error())
+		}
 	case errors.Is(err, service.ErrInvalidCellSession):
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "An explicit valid conversation identifier is required")
 	case errors.Is(err, service.ErrCellSessionOwner):

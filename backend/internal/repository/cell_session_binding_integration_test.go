@@ -41,7 +41,7 @@ func TestCellSessionPersistentWinner(t *testing.T) {
 	errs := make([]error, len(posts))
 	for i := range posts {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs[i] = s.Begin(ctx, posts[i], false) }()
+		go func() { defer wg.Done(); errs[i] = s.Begin(ctx, &posts[i], false) }()
 	}
 	wg.Wait()
 	var p service.CellPost
@@ -78,7 +78,7 @@ func TestCellSessionPersistentWinner(t *testing.T) {
 		id, err := s.Lookup(ctx, other.Key)
 		require.ErrorIs(t, err, service.ErrCellSessionOwner)
 		require.Zero(t, id)
-		require.ErrorIs(t, s.Begin(ctx, other, true), service.ErrCellSessionOwner)
+		require.ErrorIs(t, s.Begin(ctx, &other, true), service.ErrCellSessionOwner)
 		require.Equal(t, first, get())
 		id, err = s.Lookup(ctx, k)
 		require.NoError(t, err)
@@ -87,7 +87,7 @@ func TestCellSessionPersistentWinner(t *testing.T) {
 	}
 	p.New = false
 	p.Fence = uuid.NewString()
-	require.NoError(t, s.Begin(ctx, p, true))
+	require.NoError(t, s.Begin(ctx, &p, true))
 	require.NoError(t, s.Accept(ctx, p))
 	require.True(t, get().After(first))
 	require.NoError(t, s.Finish(ctx, p, false))

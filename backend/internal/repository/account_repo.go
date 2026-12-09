@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -528,6 +529,33 @@ func (r *accountRepository) updateLockedAccount(
 	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
 	if err != nil {
 		return nil, err
+	}
+	if account.Platform == service.PlatformAnthropic && account.Type == service.AccountTypeAPIKey {
+		// The probe merge already holds the account row lock.
+		current, err := client.Account.Get(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if accountEntityToService(current).IsToolGateway() {
+			keys := append([]string{"tool_gateway_mode", "node_id", "cell_id"}, service.CellManagedExtraKeys...)
+			for _, key := range keys {
+				delete(extra, key)
+				if value, ok := current.Extra[key]; ok {
+					extra[key] = value
+				}
+			}
+			account.Credentials = maps.Clone(normalizeJSONMap(account.Credentials))
+			credentials := []string{"control_base_url", "node_control_token"}
+			if current.Extra["node_id"] != nil && current.Credentials["cell_key_ciphertext"] != nil {
+				credentials = append(credentials, "api_key", "base_url", "cell_key_ciphertext", "cell_key_sha256", "cell_target_digest")
+			}
+			for _, key := range credentials {
+				delete(account.Credentials, key)
+				if value, ok := current.Credentials[key]; ok {
+					account.Credentials[key] = value
+				}
+			}
+		}
 	}
 	account.Extra = extra
 

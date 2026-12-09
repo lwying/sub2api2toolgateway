@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -29,25 +30,46 @@ type ToolGatewaySyncService interface {
 }
 
 type ToolGatewaySyncCellInput struct {
-	CellID          string `json:"cell_id"`
-	Name            string `json:"name,omitempty"`
-	APIKey          string `json:"api_key,omitempty"`
-	Concurrency     int    `json:"concurrency,omitempty"`
-	MaxScopes       int    `json:"max_scopes,omitempty"`
-	MaxMainSessions int    `json:"max_main_sessions,omitempty"`
-	Schedulable     *bool  `json:"schedulable,omitempty"`
-	Reason          string `json:"reason,omitempty"`
+	ConfigGeneration         int64          `json:"config_generation,omitempty"`
+	AccountBindingGeneration int64          `json:"account_binding_generation,omitempty"`
+	Revision                 int64          `json:"revision,omitempty"`
+	ObservedAt               string         `json:"observed_at,omitempty"`
+	AuthMode                 *string        `json:"auth_mode,omitempty"`
+	SubscriptionType         *string        `json:"subscription_type,omitempty"`
+	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
+	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
+	SubjectHash              *string        `json:"subject_hash,omitempty"`
+	IdentityState            *string        `json:"identity_state,omitempty"`
+	NodeSchedulable          *bool          `json:"node_schedulable,omitempty"`
+	NodeReason               *string        `json:"node_reason,omitempty"`
+	UpstreamHealth           map[string]any `json:"upstream_health,omitempty"`
+	QuotaSnapshot            map[string]any `json:"quota_snapshot,omitempty"`
+	ResetCredits             map[string]any `json:"reset_credits,omitempty"`
+	ResetCreditsSummary      map[string]any `json:"reset_credits_summary,omitempty"`
+	OperationID              string         `json:"operation_id,omitempty"`
+	CellID                   string         `json:"cell_id"`
+	Name                     string         `json:"name,omitempty"`
+	APIKey                   string         `json:"api_key,omitempty"`
+	Concurrency              int            `json:"concurrency,omitempty"`
+	MaxScopes                int            `json:"max_scopes,omitempty"`
+	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
+	Schedulable              *bool          `json:"schedulable,omitempty"`
+	Reason                   string         `json:"reason,omitempty"`
 }
 
 type ToolGatewaySyncInput struct {
-	SchemaVersion  int                        `json:"schema_version"`
-	NodeID         string                     `json:"node_id"`
-	IngressBaseURL string                     `json:"ingress_base_url"`
-	TargetGroupID  int64                      `json:"target_group_id"`
-	Cells          []ToolGatewaySyncCellInput `json:"cells"`
+	ControlBaseURL   string                     `json:"control_base_url,omitempty"`
+	NodeControlToken string                     `json:"node_control_token,omitempty"`
+	SnapshotOnly     bool                       `json:"snapshot_only,omitempty"`
+	SchemaVersion    int                        `json:"schema_version"`
+	NodeID           string                     `json:"node_id"`
+	IngressBaseURL   string                     `json:"ingress_base_url"`
+	TargetGroupID    int64                      `json:"target_group_id"`
+	Cells            []ToolGatewaySyncCellInput `json:"cells"`
 }
 
 type ToolGatewaySyncItemResult struct {
+	Stale             bool   `json:"stale,omitempty"`
 	KeySHA256         string `json:"key_sha256,omitempty"`
 	CellID            string `json:"cell_id"`
 	AccountID         int64  `json:"account_id,omitempty"`
@@ -189,12 +211,36 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 	batch := *input
 	batch.NodeID = nodeID
 	batch.IngressBaseURL = ingressOrigin
+	batch.NodeControlToken = strings.TrimSpace(input.NodeControlToken)
+	if input.ControlBaseURL == "" || batch.NodeControlToken == "" {
+		batch.ControlBaseURL, batch.NodeControlToken = "", ""
+	} else {
+		u, err := parseCellControlOrigin(input.ControlBaseURL)
+		if err != nil {
+			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid control_base_url")
+		}
+		batch.ControlBaseURL = u.String()
+		if strings.ContainsFunc(batch.NodeControlToken, unicode.IsControl) {
+			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid node_control_token")
+		}
+	}
 	batch.Cells = append([]ToolGatewaySyncCellInput(nil), input.Cells...)
 	var cipher SecretEncryptor
 	for i := range batch.Cells {
 		c := &batch.Cells[i]
 		c.CellID = strings.TrimSpace(c.CellID)
 		c.APIKey = strings.TrimSpace(c.APIKey)
+		if batch.SnapshotOnly {
+			c.APIKey = ""
+		}
+		if c.ConfigGeneration < 0 || c.AccountBindingGeneration < 0 || c.Revision < 0 {
+			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid credential or generation in snapshot")
+		}
+		if c.ObservedAt != "" {
+			if _, err := time.Parse(time.RFC3339Nano, c.ObservedAt); err != nil {
+				return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid observed_at")
+			}
+		}
 		c.Name = truncateToolGatewayAccountName(c.Name, nodeID+"/"+c.CellID)
 		c.Reason = strings.TrimSpace(c.Reason)
 		if utf8.RuneCountInString(c.Reason) > 256 {
