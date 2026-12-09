@@ -19,10 +19,18 @@ func (s *cellPinStore) Admitted(ctx context.Context, account int64, target [32]b
 	return ok, err
 }
 
+func cellSessionLockKey(d [32]byte) int64 {
+	return int64(binary.BigEndian.Uint64(d[:8]))
+}
+
+func cellSessionLockKeyBytes(d []byte) int64 {
+	return int64(binary.BigEndian.Uint64(d[:8]))
+}
+
 // Hash collisions only serialize unrelated requests. The full digest remains
 // the identity in all ownership and reservation predicates.
 func lockCellSession(ctx context.Context, tx *sql.Tx, d [32]byte) error {
-	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(binary.BigEndian.Uint64(d[:8])))
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, cellSessionLockKey(d))
 	return err
 }
 
@@ -172,7 +180,8 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
           fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
           terminal_seen=CASE WHEN t.ordinal>h.accepted_order THEN false ELSE h.terminal_seen END,
           tool_wait=CASE WHEN $7 AND t.ordinal>=h.accepted_order THEN false ELSE h.tool_wait END,
-          accepted_order=GREATEST(h.accepted_order,t.ordinal)
+          accepted_order=GREATEST(h.accepted_order,t.ordinal),
+          updated_at=now()
           FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, p.ToolResult).Scan(&confirmed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellUnavailable
@@ -217,20 +226,20 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 // Complete just this POST. A rejected overlap cannot cancel an earlier success.
 // A terminal response can retire earlier accepted POSTs. Unknown POSTs remain fenced.
 func (s *cellPinStore) ToolWait(ctx context.Context, p service.CellPost) error {
-	return s.completePost(ctx, p, false, true)
+	return s.completePost(ctx, p, false, true, false)
 }
 func (s *cellPinStore) Retain(ctx context.Context, p service.CellPost) error {
-	return s.completePost(ctx, p, false, false)
+	return s.completePost(ctx, p, false, false, true)
 }
 func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
-	return s.completePost(ctx, p, !rejected, false)
+	return s.completePost(ctx, p, !rejected, false, false)
 }
-func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, terminal, waiting bool) error {
+func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, terminal, waiting, touchHold bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	d := sha256.Sum256([]byte(p.Key.ID))
 	if err = lockCellSession(ctx, tx, d); err != nil {
 		return err
@@ -244,20 +253,25 @@ func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, ter
 		return err
 	}
 	if waiting {
-		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false,tool_wait=true WHERE account_id=$1 AND session_digest=$2 AND accepted_order=$3`, p.Account, d[:], ordinal)
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false,tool_wait=true,updated_at=now() WHERE account_id=$1 AND session_digest=$2 AND accepted_order=$3`, p.Account, d[:], ordinal)
 		if err != nil {
 			return err
 		}
 	}
 	if terminal {
 		_, err = tx.ExecContext(ctx, `WITH terminal_hold AS (
-			UPDATE tool_gateway_run_holds SET terminal_seen=true
+			UPDATE tool_gateway_run_holds SET terminal_seen=true,updated_at=now()
 			WHERE account_id=$1 AND session_digest=$2 AND fence=$3 AND accepted_order=$4
 			RETURNING account_id,session_digest,accepted_order
 		)
 		DELETE FROM tool_gateway_run_posts t USING terminal_hold h
 		WHERE t.account_id=h.account_id AND t.session_digest=h.session_digest
 			AND t.accepted AND t.ordinal<h.accepted_order`, p.Account, d[:], p.Fence, ordinal)
+		if err != nil {
+			return err
+		}
+	} else if touchHold {
+		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET updated_at=now() WHERE account_id=$1 AND session_digest=$2`, p.Account, d[:])
 		if err != nil {
 			return err
 		}

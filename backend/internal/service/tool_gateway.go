@@ -300,12 +300,22 @@ func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *A
 	return nil
 }
 
+func isCellSubScopeRequest(header http.Header, body []byte, r *CellRoute) bool {
+	return headerHasAnyValue(header, "X-Claude-Code-Agent-Id") ||
+		headerHasAnyValue(header, "X-AGW-Branch") ||
+		(r != nil && !r.post.New &&
+			(strings.TrimSpace(header.Get("X-Claude-Code-Request-Class")) == "auxiliary" ||
+				isCellToollessSideRequest(body) ||
+				isCellNativeWebSearchRequest(body)))
+}
+
 func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context, a *Account, p *ParsedRequest, start time.Time) (*ForwardResult, error) {
 	if err := s.validateCellDispatch(p, a, c.Request.Header, false); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": ErrCellUnavailable.Error()}})
 		return nil, ErrCellResponseWritten
 	}
 	stateless := p.CellRoute != nil && p.CellRoute.post.New && p.CellRoute.post.SideRequest
+	subScope := isCellSubScopeRequest(c.Request.Header, p.Body.Bytes(), p.CellRoute)
 	resp, err := s.requestCell(ctx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
 		return nil, err
@@ -329,6 +339,17 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		case outcome == "accepted":
 			if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
 				slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
+			} else if stateless {
+				// A stateless side request can never be resumed after an error reply.
+				if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+					slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
+				}
+			} else if subScope {
+				// A bound sub-scope error reply finishes only its own POST fence while
+				// preserving the parent session's run hold.
+				if retainErr := s.retainCellPost(ctx, p.CellRoute); retainErr != nil {
+					slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
+				}
 			}
 		}
 		var partial *ForwardResult
@@ -356,32 +377,23 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	}
 	result, err := s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
 	if stateless {
-		if err == nil {
-			if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
-				slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
-			}
+		// Stateless side requests use a one-shot synthetic/unowned hold that can
+		// never be resumed; always release it once the HTTP exchange finishes.
+		if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+			slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
 		}
 		return result, err
 	}
-	if err == nil && p.CellRoute != nil && c.GetBool(cellToolWaitKey) {
-		mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		if e := s.cellPins.ToolWait(mark, p.CellRoute.post); e != nil {
+	if err == nil && c.GetBool(cellToolWaitKey) {
+		if e := s.toolWaitCellPost(ctx, p.CellRoute); e != nil {
 			slog.Warn("cell_tool_wait_hold_failed", "account_id", a.ID)
 		}
 	}
-	if err == nil && c.GetBool(cellTerminalKey) {
-		subScope := headerHasAnyValue(c.Request.Header, "X-Claude-Code-Agent-Id") ||
-			headerHasAnyValue(c.Request.Header, "X-AGW-Branch") ||
-			(p.CellRoute != nil && !p.CellRoute.post.New &&
-				(strings.TrimSpace(c.GetHeader("X-Claude-Code-Request-Class")) == "auxiliary" || isCellToollessSideRequest(p.Body.Bytes()) || isCellNativeWebSearchRequest(p.Body.Bytes())))
+	streamEnded := (err == nil && c.GetBool(cellTerminalKey)) || c.GetBool(CellStreamErrorWrittenKey)
+	if streamEnded {
 		if subScope {
-			if s.cellPins != nil && p.CellRoute != nil {
-				mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				defer cancel()
-				if e := s.cellPins.Retain(mark, p.CellRoute.post); e != nil {
-					slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
-				}
+			if e := s.retainCellPost(ctx, p.CellRoute); e != nil {
+				slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
 			}
 		} else if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", a.ID)

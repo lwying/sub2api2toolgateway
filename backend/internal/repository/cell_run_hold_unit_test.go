@@ -117,3 +117,103 @@ func TestCellAcceptOnlyClearsTerminalOnNewerOrdinal(t *testing.T) {
 	require.NoError(t, (&cellPinStore{db: db}).Accept(t.Context(), post))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestCellRetainAndToolWaitRefreshUpdatedAt(t *testing.T) {
+	p := service.CellPost{
+		Key:     service.CellSessionKey{Group: 1, User: 2, ID: "conversation"},
+		Account: 3, Target: sha256.Sum256([]byte("target")), Fence: "sub-fence",
+	}
+	session := sha256.Sum256([]byte(p.Key.ID))
+
+	t.Run("Retain refreshes updated_at", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h").
+			WithArgs(p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, session[:]).
+			WillReturnRows(sqlmock.NewRows([]string{"ordinal"}).AddRow(7))
+		mock.ExpectExec("UPDATE tool_gateway_run_holds SET updated_at=now\\(\\) WHERE account_id=\\$1 AND session_digest=\\$2").
+			WithArgs(p.Account, session[:]).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("DELETE FROM tool_gateway_run_holds h .* NOT EXISTS").
+			WithArgs(p.Account, p.Target[:], session[:]).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectCommit()
+		require.NoError(t, (&cellPinStore{db: db}).Retain(t.Context(), p))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Rejected Finish does not extend updated_at", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h").
+			WithArgs(p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, session[:]).
+			WillReturnRows(sqlmock.NewRows([]string{"ordinal"}).AddRow(9))
+		mock.ExpectExec("DELETE FROM tool_gateway_run_holds h .* NOT EXISTS").
+			WithArgs(p.Account, p.Target[:], session[:]).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		require.NoError(t, (&cellPinStore{db: db}).Finish(t.Context(), p, true))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ToolWait refreshes updated_at", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h").
+			WithArgs(p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, session[:]).
+			WillReturnRows(sqlmock.NewRows([]string{"ordinal"}).AddRow(8))
+		mock.ExpectExec("UPDATE tool_gateway_run_holds SET terminal_seen=false,tool_wait=true,updated_at=now\\(\\)").
+			WithArgs(p.Account, session[:], int64(8)).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("DELETE FROM tool_gateway_run_holds h .* NOT EXISTS").
+			WithArgs(p.Account, p.Target[:], session[:]).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectCommit()
+		require.NoError(t, (&cellPinStore{db: db}).ToolWait(t.Context(), p))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestCellPruneReclaimsStaleRunHolds(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	d1 := sha256.Sum256([]byte("stale-session-1"))
+	d2 := sha256.Sum256([]byte("busy-session-2"))
+	provSec := int64(cellProvisionalHoldTTL.Seconds())
+	termSec := int64(cellTerminalHoldTTL.Seconds())
+	activeSec := int64(cellActiveHoldTTL.Seconds())
+
+	mock.ExpectExec("DELETE FROM tool_gateway_session_bindings WHERE ctid IN").
+		WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectQuery("SELECT h.account_id, h.session_digest, h.group_id FROM tool_gateway_run_holds h WHERE").
+		WithArgs(provSec, termSec, activeSec).
+		WillReturnRows(sqlmock.NewRows([]string{"account_id", "session_digest", "group_id"}).
+			AddRow(int64(8), d1[:], int64(2)).
+			AddRow(int64(8), d2[:], int64(7)))
+
+	// Candidate 1 acquires advisory lock and is deleted after rechecking staleness.
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").
+		WithArgs(cellSessionLockKey(d1)).
+		WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+	mock.ExpectExec("DELETE FROM tool_gateway_run_holds h WHERE h.account_id = \\$4 AND h.session_digest = \\$5 AND").
+		WithArgs(provSec, termSec, activeSec, int64(8), d1[:]).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	// Candidate 2 skips cleanly when advisory lock is held by a concurrent hot-path transaction.
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").
+		WithArgs(cellSessionLockKey(d2)).
+		WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(false))
+	mock.ExpectRollback()
+
+	require.NoError(t, (&cellPinStore{db: db}).Prune(t.Context()))
+	require.NoError(t, mock.ExpectationsWereMet())
+}

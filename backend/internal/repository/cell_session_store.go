@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -130,7 +131,144 @@ func (s *cellPinStore) CellIDs(ctx context.Context, group int64) ([]int64, error
 	}
 	return ids, rows.Err()
 }
+const (
+	cellProvisionalHoldTTL = 15 * time.Minute // unconfirmed first POST (exceeds 10m ordinary_tool_timeout_ms headroom)
+	cellTerminalHoldTTL    = 5 * time.Minute  // turn already saw terminal stop_reason, only orphan posts remained
+	cellActiveHoldTTL      = 35 * time.Minute // exceeds AGW DefaultIngressStreamTimeout (1900s ~31.7m) and ordinary_tool_timeout_ms (10m)
+)
+
+const sqlStaleRunHoldPredicate = `(
+	(h.provisional
+		AND h.updated_at <= now() - ($1::bigint * interval '1 second')
+		AND NOT EXISTS (
+			SELECT 1 FROM tool_gateway_run_posts t
+			WHERE t.account_id = h.account_id
+			  AND t.session_digest = h.session_digest
+			  AND t.created_at > now() - ($1::bigint * interval '1 second')
+		))
+	OR (h.terminal_seen
+		AND h.updated_at <= now() - ($2::bigint * interval '1 second')
+		AND NOT EXISTS (
+			SELECT 1 FROM tool_gateway_run_posts t
+			WHERE t.account_id = h.account_id
+			  AND t.session_digest = h.session_digest
+			  AND t.created_at > now() - ($2::bigint * interval '1 second')
+		))
+	OR (NOT h.provisional AND NOT h.terminal_seen
+		AND h.updated_at <= now() - ($3::bigint * interval '1 second')
+		AND NOT EXISTS (
+			SELECT 1 FROM tool_gateway_run_posts t
+			WHERE t.account_id = h.account_id
+			  AND t.session_digest = h.session_digest
+			  AND t.created_at > now() - ($3::bigint * interval '1 second')
+		))
+)`
+
+type staleRunHoldCandidate struct {
+	accountID int64
+	digest    []byte
+	groupID   int64
+}
+
 func (s *cellPinStore) Prune(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM tool_gateway_session_bindings WHERE ctid IN (SELECT ctid FROM tool_gateway_session_bindings WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)`)
-	return err
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM tool_gateway_session_bindings WHERE ctid IN (SELECT ctid FROM tool_gateway_session_bindings WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)`); err != nil {
+		return err
+	}
+	return s.pruneStaleRunHolds(ctx)
+}
+
+// pruneStaleRunHolds reclaims abandoned/orphaned run holds while obeying the
+// exact same per-session advisory lock order as Begin/Accept/completePost so
+// Prune never AB-BA deadlocks with completePost or races a concurrent Begin.
+func (s *cellPinStore) pruneStaleRunHolds(ctx context.Context) error {
+	provSec := int64(cellProvisionalHoldTTL / time.Second)
+	termSec := int64(cellTerminalHoldTTL / time.Second)
+	activeSec := int64(cellActiveHoldTTL / time.Second)
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT h.account_id, h.session_digest, h.group_id
+		FROM tool_gateway_run_holds h
+		WHERE `+sqlStaleRunHoldPredicate+`
+		ORDER BY h.updated_at
+		LIMIT 200`,
+		provSec, termSec, activeSec,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var candidates []staleRunHoldCandidate
+	for rows.Next() {
+		var c staleRunHoldCandidate
+		if err := rows.Scan(&c.accountID, &c.digest, &c.groupID); err != nil {
+			return err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	woken := make(map[int64]struct{})
+	pruned := 0
+	for _, c := range candidates {
+		if len(c.digest) < 8 {
+			continue
+		}
+		deleted, err := s.pruneOneStaleRunHold(ctx, c, provSec, termSec, activeSec)
+		if err != nil {
+			return err
+		}
+		if deleted {
+			pruned++
+			woken[c.groupID] = struct{}{}
+		}
+	}
+	if pruned > 0 {
+		slog.Warn("tool_gateway_pruned_stale_holds", "count", pruned, "groups", len(woken))
+		if s.redis != nil {
+			for gid := range woken {
+				_ = s.Wake(ctx, gid)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *cellPinStore) pruneOneStaleRunHold(ctx context.Context, c staleRunHoldCandidate, provSec, termSec, activeSec int64) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var locked bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, cellSessionLockKeyBytes(c.digest)).Scan(&locked); err != nil {
+		return false, err
+	}
+	if !locked {
+		return false, nil
+	}
+	res, err := tx.ExecContext(ctx, `
+		DELETE FROM tool_gateway_run_holds h
+		WHERE h.account_id = $4
+		  AND h.session_digest = $5
+		  AND `+sqlStaleRunHoldPredicate,
+		provSec, termSec, activeSec, c.accountID, c.digest,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }

@@ -88,15 +88,31 @@ func (s *GatewayService) validateCellDispatch(p *ParsedRequest, a *Account, h ht
 	return nil
 }
 func (s *GatewayService) finishCellPost(ctx context.Context, r *CellRoute, rejected bool) error {
-	if r == nil {
+	if r == nil || s.cellPins == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	return s.cellPins.Finish(ctx, r.post, rejected)
 }
+func (s *GatewayService) retainCellPost(ctx context.Context, r *CellRoute) error {
+	if r == nil || s.cellPins == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.cellPins.Retain(ctx, r.post)
+}
+func (s *GatewayService) toolWaitCellPost(ctx context.Context, r *CellRoute) error {
+	if r == nil || s.cellPins == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.cellPins.ToolWait(ctx, r.post)
+}
 func (s *GatewayService) acceptCellPost(ctx context.Context, r *CellRoute) error {
-	if r == nil {
+	if r == nil || s.cellPins == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
