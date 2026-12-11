@@ -75,7 +75,7 @@ func parseAGWBillableUsageHeader(ctx context.Context, h http.Header) *ClaudeUsag
 
 func isCellToollessSideRequest(body []byte) bool {
 	tools := gjson.GetBytes(body, "tools")
-	if tools.Exists() && (!tools.IsArray() || len(tools.Array()) > 0) {
+	if tools.Exists() && tools.Type != gjson.Null && (!tools.IsArray() || len(tools.Array()) > 0) {
 		return false
 	}
 	hasToolBlock := false
@@ -306,7 +306,8 @@ func isCellSubScopeRequest(header http.Header, body []byte, r *CellRoute) bool {
 		(r != nil && !r.post.New &&
 			(strings.TrimSpace(header.Get("X-Claude-Code-Request-Class")) == "auxiliary" ||
 				isCellToollessSideRequest(body) ||
-				isCellNativeWebSearchRequest(body)))
+				isCellNativeWebSearchRequest(body) ||
+				isCellAutoClassifierRequest(body)))
 }
 
 func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context, a *Account, p *ParsedRequest, start time.Time) (*ForwardResult, error) {

@@ -80,6 +80,9 @@ func isCellSideRequest(body []byte, validateMessages bool) bool {
 	if hasAmbiguousCellFields(root, "messages", "tools") {
 		return false
 	}
+	if tools := root.Get("tools"); tools.Exists() && tools.Type == gjson.Null {
+		return false
+	}
 	firstRole := ""
 	for _, turn := range turns {
 		if hasAmbiguousCellFields(turn, "role", "content") {
@@ -200,12 +203,16 @@ func isCellAuxiliaryMessage(msg gjson.Result) bool {
 	if len(blocks) == 0 {
 		return false
 	}
+	hasNonEmpty := false
 	for _, block := range blocks {
-		if !isCellAuxiliaryTextBlock(block, true) {
+		if !isCellAuxiliaryTextBlock(block, false) {
 			return false
 		}
+		if strings.TrimSpace(block.Get("text").String()) != "" {
+			hasNonEmpty = true
+		}
 	}
-	return true
+	return hasNonEmpty
 }
 
 func isCellAuxiliarySystem(sys gjson.Result) bool {
@@ -315,6 +322,124 @@ func isCellSingleTurnAuxiliaryRequest(body []byte) bool {
 	return isCellAuxiliarySystem(root.Get("system"))
 }
 
+func cellAuxiliarySystemText(sys gjson.Result) string {
+	if sys.Type == gjson.String {
+		return sys.String()
+	}
+	if !sys.IsArray() {
+		return ""
+	}
+	var sb strings.Builder
+	for _, block := range sys.Array() {
+		if block.Get("type").String() == "text" && block.Get("text").Type == gjson.String {
+			sb.WriteString(block.Get("text").String())
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+func isCellClassifierPrefillMessage(msg gjson.Result) bool {
+	if !msg.IsObject() || hasAmbiguousCellFields(msg, "role", "content") {
+		return false
+	}
+	validFields := true
+	msg.ForEach(func(k, _ gjson.Result) bool {
+		if key := k.String(); key != "role" && key != "content" {
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields || msg.Get("role").Type != gjson.String || msg.Get("role").String() != "assistant" {
+		return false
+	}
+	content := msg.Get("content")
+	var text string
+	switch {
+	case content.Type == gjson.String:
+		text = content.String()
+	case content.IsArray():
+		blocks := content.Array()
+		if len(blocks) != 1 || !isCellAuxiliaryTextBlock(blocks[0], true) {
+			return false
+		}
+		text = blocks[0].Get("text").String()
+	default:
+		return false
+	}
+	switch strings.TrimSpace(text) {
+	case "<block>", "<thinking>", "<severity>":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasCellAutoClassifierAnchor(root gjson.Result) bool {
+	stops := root.Get("stop_sequences")
+	if stops.IsArray() {
+		items := stops.Array()
+		if len(items) == 1 {
+			if items[0].Type != gjson.String {
+				return false
+			}
+			switch items[0].String() {
+			case "</block>", "</severity>":
+				return true
+			default:
+				return false
+			}
+		}
+		if len(items) > 1 {
+			return false
+		}
+	} else if stops.Exists() && stops.Type != gjson.Null {
+		return false
+	}
+	sysText := cellAuxiliarySystemText(root.Get("system"))
+	return strings.Contains(sysText, "You are a security monitor for autonomous AI coding agents.") &&
+		(strings.Contains(sysText, "<severity>") || strings.Contains(sysText, "<block>"))
+}
+
+// isCellAutoClassifierRequest strictly matches official Claude Desktop/Code
+// Auto-mode safety classifier requests (stop_sequences </block> or </severity>,
+// or stopless security-monitor system prompt contract), including 2.1.345
+// segmented <transcript> user content arrays, optional "tools": null, and an
+// optional bounded assistant XML prefill (<block>/<thinking>/<severity>).
+func isCellAutoClassifierRequest(body []byte) bool {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() || hasAmbiguousCellFields(root, "model", "messages", "system", "tools", "stream", "stop_sequences", "max_tokens", "thinking") {
+		return false
+	}
+	if stream := root.Get("stream"); stream.Exists() && stream.Type != gjson.False {
+		return false
+	}
+	tools := root.Get("tools")
+	if tools.Exists() && tools.Type != gjson.Null && (!tools.IsArray() || len(tools.Array()) > 0) {
+		return false
+	}
+	if !isCellAuxiliarySystem(root.Get("system")) || !hasCellAutoClassifierAnchor(root) {
+		return false
+	}
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := messages.Array()
+	switch len(turns) {
+	case 1:
+		return isCellAuxiliaryMessage(turns[0])
+	case 2:
+		return isCellAuxiliaryMessage(turns[0]) && isCellClassifierPrefillMessage(turns[1])
+	default:
+		return false
+	}
+}
+
 func shouldInferCellAuxiliaryClass(header http.Header, body []byte, r *CellRoute) bool {
 	if r == nil || r.post.New || r.post.CountOnly || r.syntheticSession {
 		return false
@@ -325,5 +450,5 @@ func shouldInferCellAuxiliaryClass(header http.Header, body []byte, r *CellRoute
 	if headerHasAnyValue(header, "X-Claude-Code-Agent-Id") || headerHasAnyValue(header, "X-AGW-Branch") {
 		return false
 	}
-	return isCellNativeWebSearchRequest(body) || isCellSingleTurnAuxiliaryRequest(body)
+	return isCellNativeWebSearchRequest(body) || isCellSingleTurnAuxiliaryRequest(body) || isCellAutoClassifierRequest(body)
 }

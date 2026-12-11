@@ -105,7 +105,116 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 			wantClassHdr: "",
 			wantFinished: 1,
 		},
+		{
+			name:         "bound headerless 2.1.345 sonnet-5-5 stop_sequences classifier with segmented empty block and null tools infers auxiliary and retains hold",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stream":false,"stop_sequences":["</block>"],"tools":null,"system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents. Respond with <block>yes</block> or <block>no</block>."}],"messages":[{"role":"user","content":[{"type":"text","text":"   "},{"type":"text","text":"<transcript>user: ls</transcript>"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 sonnet-5-5 stop_sequences classifier with assistant block prefill infers auxiliary and retains hold",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"You are a safety classifier. Output <block>no</block> or <block>yes</block>.","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]},{"role":"assistant","content":"<block>"}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 sonnet-5-5 stop_sequences classifier with assistant thinking text-block prefill infers auxiliary and retains hold",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stream":false,"stop_sequences":["</block>"],"tools":[],"system":[{"type":"text","text":"Safety classifier"}],"messages":[{"role":"user","content":"<transcript>tool: Bash pwd</transcript>"},{"role":"assistant","content":[{"type":"text","text":" <thinking>\n"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 stopless Stage 2 security monitor with segmented transcript, null tools, and severity prefill infers auxiliary and retains hold",
+			body:         `{"model":"claude-sonnet-5","max_tokens":10240,"stream":false,"tools":null,"system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents."},{"type":"text","text":"Emit <severity>low</severity>."}],"messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash echo ok</transcript>"}]},{"role":"assistant","content":"<severity>"}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 stopless security monitor with block format and empty stop_sequences infers auxiliary and retains hold",
+			body:         `{"model":"claude-sonnet-5","max_tokens":64,"stop_sequences":[],"system":"You are a security monitor for autonomous AI coding agents. Return <block>no</block>.","messages":[{"role":"user","content":[{"type":"text","text":"\t"},{"type":"text","text":"<transcript>tool: Read README.md</transcript>"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 severity stop_sequence classifier with severity prefill infers auxiliary and retains hold",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":512,"stop_sequences":["</severity>"],"system":"Classify severity.","messages":[{"role":"user","content":"<transcript>tool: Bash git status</transcript>"},{"role":"assistant","content":"<severity>"}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "unbound fresh session does not infer auxiliary for 2.1.345 classifier",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]},{"role":"assistant","content":"<block>"}]}`,
+			fresh:        true,
+			wantClassHdr: "",
+			wantFinished: 1,
+		},
+		{
+			name:          "explicit main class is never overwritten on 2.1.345 classifier",
+			body:          `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Bash ls</transcript>"},{"role":"assistant","content":"<block>"}]}`,
+			inClassHeader: "main",
+			wantClassHdr:  "main",
+			wantRetained:  1,
+		},
+		{
+			name:         "multi-turn non-classifier toolless side request with security monitor system keeps header absent",
+			body:         `{"model":"claude-sonnet-5","stream":false,"tools":[],"system":"You are a security monitor for autonomous AI coding agents. <severity>","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title?"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "non-classifier assistant prefill Sure: does not infer auxiliary even with classifier stop_sequences",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Bash ls</transcript>"},{"role":"assistant","content":"Sure:"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "assistant XML prefill without classifier anchor does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"tools":[],"system":"You are a helpful assistant.","messages":[{"role":"user","content":"say block"},{"role":"assistant","content":"<block>"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "all-empty segmented user content array does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"  \n\t "}]}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "classifier-shaped request with non-empty non-search tools does not infer auxiliary and does not retain hold",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Read main.go</transcript>"},{"role":"assistant","content":"<block>"}]}`,
+			wantClassHdr: "",
+			wantFinished: 1,
+		},
+		{
+			name:         "streaming two-message classifier payload does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stream":true,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Bash ls</transcript>"},{"role":"assistant","content":"<block>"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "ambiguous top-level stop_sequences key does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"Stop_Sequences":["other"],"tools":[],"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Bash ls</transcript>"},{"role":"assistant","content":"<block>"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "assistant prefill containing tool_use block does not infer auxiliary and does not retain hold",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Bash ls</transcript>"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`,
+			wantClassHdr: "",
+			wantFinished: 1,
+		},
 	}
+
+	t.Run("isCellSubScopeRequest covers bound 2.1.345 auto classifier and rejects non-search tools", func(t *testing.T) {
+		boundRoute := &CellRoute{post: CellPost{Key: CellSessionKey{ID: "sess-bound-1"}, New: false}}
+		classifierBody := []byte(`{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]},{"role":"assistant","content":"<block>"}]}`)
+		require.True(t, isCellToollessSideRequest(classifierBody))
+		require.True(t, isCellSubScopeRequest(http.Header{}, classifierBody, boundRoute))
+
+		withToolsBody := []byte(`{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Read a.go</transcript>"},{"role":"assistant","content":"<block>"}]}`)
+		require.False(t, isCellToollessSideRequest(withToolsBody))
+		require.False(t, isCellSubScopeRequest(http.Header{}, withToolsBody, boundRoute))
+	})
 
 	t.Run("leading empty duplicate X-Claude-Code-Agent-Id does not bypass subagent guard", func(t *testing.T) {
 		h := http.Header{}
