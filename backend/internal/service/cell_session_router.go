@@ -168,7 +168,7 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	if !dedicated {
 		return nil, nil
 	}
-	platform, forced, err := s.resolvePlatform(ctx, key.GroupID, key.Group, model)
+	ctx, platform, forced, err := s.resolvePlatform(ctx, key.GroupID, key.Group, model)
 	if err != nil || platform != PlatformAnthropic {
 		return nil, ErrCellUnavailable
 	}

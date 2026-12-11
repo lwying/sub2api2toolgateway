@@ -244,7 +244,7 @@ func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *AP
 		dedicated, err := s.HasCellGroup(ctx, key.GroupID, session)
 		return err == nil && !dedicated
 	}
-	platform, forced, err := s.resolvePlatform(ctx, key.GroupID, key.Group, model)
+	ctx, platform, forced, err := s.resolvePlatform(ctx, key.GroupID, key.Group, model)
 	if err != nil {
 		return false
 	}
