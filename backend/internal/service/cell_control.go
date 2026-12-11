@@ -40,7 +40,7 @@ func parseCellControlOrigin(raw string) (*url.URL, error) {
 		return nil, errors.New("invalid Cell control origin")
 	}
 	if u.Scheme == "http" && !cellControlHTTPHostAllowed(u.Hostname()) {
-		return nil, errors.New("Cell control requires HTTPS or a private HTTP origin")
+		return nil, errors.New("cell control requires HTTPS or a private HTTP origin")
 	}
 	u.Path = ""
 	u.RawPath = ""
@@ -103,7 +103,7 @@ func callCellControl(ctx context.Context, repo AccountRepository, a *Account, ac
 	if err != nil {
 		return nil, infraerrors.New(502, "CELL_CONTROL_FAILED", "Cell control request failed")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		status := resp.StatusCode
 		if status < 400 || status == 401 || status == 403 {
@@ -113,7 +113,7 @@ func callCellControl(ctx context.Context, repo AccountRepository, a *Account, ac
 	}
 	var raw map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil &&
-		!(errors.Is(err, io.EOF) && resp.StatusCode == http.StatusNoContent && action == CellClearUpstream) {
+		(!errors.Is(err, io.EOF) || resp.StatusCode != http.StatusNoContent || action != CellClearUpstream) {
 		return nil, infraerrors.New(502, "CELL_CONTROL_FAILED", "Invalid Cell control response")
 	}
 	if data, ok := raw["data"].(map[string]any); ok {

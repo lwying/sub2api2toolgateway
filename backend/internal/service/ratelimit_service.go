@@ -2390,7 +2390,7 @@ func (s *RateLimitService) recoverCellAfterSuccessfulTest(ctx context.Context, a
 	if len(patch) > 0 {
 		repo, ok := s.accountRepo.(CellProjectionRepository)
 		if !ok {
-			return errors.Join(controlErr, errors.New("Cell projection is unavailable"))
+			return errors.Join(controlErr, errors.New("cell projection is unavailable"))
 		}
 		return errors.Join(controlErr, repo.UpdateCellProjection(ctx, account, patch, "admin", ""))
 	}

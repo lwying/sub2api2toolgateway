@@ -32,7 +32,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var platform string
 	if err = tx.QueryRowContext(ctx, `SELECT platform FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, b.TargetGroupID).Scan(&platform); err != nil {
 		return nil, err
@@ -109,15 +109,15 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 	for rows.Next() {
 		matches++
 		if err = rows.Scan(&out.AccountID, &out.Name, &node, &origin, &sameOrigin, &adminSchedulable, &rawExtra, &oldGroups, &digest, &sealed, &out.KeySHA256, &member, &pausedOnExpiry); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return out, err
 		}
 	}
 	if err = rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return out, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if matches > 1 || matches == 1 && ((node != "" && node != b.NodeID) || !sameOrigin) {
 		return out, conflict()
 	}
@@ -301,5 +301,5 @@ func staleCellSync(extra map[string]any, c service.ToolGatewaySyncCellInput) boo
 	stop := enabled != nil && !*enabled && (reason == "decommissioned" || reason == "retired" || c.AccountBindingGeneration == 0 && !hasBindingSnapshot)
 	return (c.ConfigGeneration > 0 && c.ConfigGeneration < cellExtraInt(extra, "config_generation")) ||
 		(!stop && (c.AccountBindingGeneration != 0 || hasBindingSnapshot) && c.AccountBindingGeneration < cellExtraInt(extra, "account_binding_generation")) ||
-		(!(stop && c.Revision == 0) && cellExtraInt(extra, "revision") > 0 && c.Revision <= cellExtraInt(extra, "revision"))
+		((!stop || c.Revision != 0) && cellExtraInt(extra, "revision") > 0 && c.Revision <= cellExtraInt(extra, "revision"))
 }

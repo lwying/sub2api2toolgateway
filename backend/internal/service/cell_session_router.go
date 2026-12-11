@@ -207,7 +207,7 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	}
 	waitSameSession := post.SideRequest || count
 	winner, err := s.cellPins.Lookup(ctx, k)
-	if err != nil && !(waitSameSession && errors.Is(err, ErrCellBusy)) {
+	if err != nil && (!waitSameSession || !errors.Is(err, ErrCellBusy)) {
 		return nil, err
 	}
 	if winner != 0 {

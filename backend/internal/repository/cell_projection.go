@@ -93,13 +93,13 @@ func recordCellTransition(ctx context.Context, tx *sql.Tx, t *cellTransition) er
 func (r *accountRepository) UpdateCellProjection(ctx context.Context, expected *service.Account, patch map[string]any, actor, operationID string) error {
 	db, ok := r.sql.(*sql.DB)
 	if !ok {
-		return errors.New("Cell projection requires transactional PostgreSQL")
+		return errors.New("cell projection requires transactional PostgreSQL")
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var raw []byte
 	var target, origin, token string
 	err = tx.QueryRowContext(ctx, `SELECT a.extra,encode(tool_gateway_target_digest(a.credentials,a.extra),'hex'),

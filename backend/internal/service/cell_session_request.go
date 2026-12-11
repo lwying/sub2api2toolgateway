@@ -332,8 +332,8 @@ func cellAuxiliarySystemText(sys gjson.Result) string {
 	var sb strings.Builder
 	for _, block := range sys.Array() {
 		if block.Get("type").String() == "text" && block.Get("text").Type == gjson.String {
-			sb.WriteString(block.Get("text").String())
-			sb.WriteByte('\n')
+			_, _ = sb.WriteString(block.Get("text").String())
+			_ = sb.WriteByte('\n')
 		}
 	}
 	return sb.String()

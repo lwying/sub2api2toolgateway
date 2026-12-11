@@ -21,14 +21,14 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 	localToolMainBody := `{"model":"claude-sonnet-5","stream":true,"messages":[{"role":"user","content":"read main.go"}],"tools":[{"name":"Read","input_schema":{"type":"object"}}]}`
 
 	cases := []struct {
-		name           string
-		body           string
-		inClassHeader  string
-		agentHeader    string
-		fresh          bool
-		wantClassHdr   string
-		wantRetained   int
-		wantFinished   int
+		name          string
+		body          string
+		inClassHeader string
+		agentHeader   string
+		fresh         bool
+		wantClassHdr  string
+		wantRetained  int
+		wantFinished  int
 	}{
 		{
 			name:         "bound headerless native web_search gets auxiliary class and retains main hold",

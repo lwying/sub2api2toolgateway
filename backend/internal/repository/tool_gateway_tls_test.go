@@ -38,7 +38,7 @@ func TestToolGatewayControlledCA(t *testing.T) {
 		if r.Header.Get("X-Api-Key") != "test-cell" {
 			t.Error("wrong Cell credential at TLS receiver")
 		}
-		w.Write([]byte(`{"input_tokens":3}`))
+		_, _ = w.Write([]byte(`{"input_tokens":3}`))
 	}))
 	defer node.Close()
 	ca := filepath.Join(t.TempDir(), "root.pem")
@@ -79,7 +79,7 @@ func TestToolGatewayControlledCA(t *testing.T) {
 	req, _ := http.NewRequest("GET", node.URL, nil)
 	resp, err := upstream.Do(req, "", a.ID, 1)
 	if resp != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	require.Error(t, err)
 }

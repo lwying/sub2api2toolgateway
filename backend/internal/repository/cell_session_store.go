@@ -120,7 +120,7 @@ func (s *cellPinStore) CellIDs(ctx context.Context, group int64) ([]int64, error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var ids []int64
 	for rows.Next() {
 		var id int64
@@ -131,6 +131,7 @@ func (s *cellPinStore) CellIDs(ctx context.Context, group int64) ([]int64, error
 	}
 	return ids, rows.Err()
 }
+
 const (
 	cellProvisionalHoldTTL = 15 * time.Minute // unconfirmed first POST (exceeds 10m ordinary_tool_timeout_ms headroom)
 	cellTerminalHoldTTL    = 5 * time.Minute  // turn already saw terminal stop_reason, only orphan posts remained

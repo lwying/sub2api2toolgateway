@@ -43,7 +43,7 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	d := sha256.Sum256([]byte(p.Key.ID))
 	// Serialize even a missing owner/route. The same transaction-scoped lock is
 	// taken by Begin, Accept and Finish; no lock is held during upstream I/O.
@@ -166,7 +166,7 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	d := sha256.Sum256([]byte(p.Key.ID))
 	// Serialize even a missing owner/route. The same transaction-scoped lock is
 	// taken by Begin, Accept and Finish; no lock is held during upstream I/O.

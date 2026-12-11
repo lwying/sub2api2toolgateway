@@ -162,15 +162,17 @@ func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) 
 	}
 	key := CellSessionKey{Group: 910, User: 1, ID: "sess-active"}
 
-	// Continuation (tool_result / active history) on a bound run must pass through
+	// ToolResult continuation on an active bound run must pass through
 	// to the Cell's own continuation fence instead of failing with 503 at Sub2API.
-	route, err := svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5", Continuation: true}, 911)
-	require.NoError(t, err, "bound continuation must not be rejected with 503 on transient gateway_unready")
+	route, err := svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5", Continuation: true, ToolResult: true}, 911)
+	require.NoError(t, err, "bound tool_result continuation must not be rejected with 503 on transient gateway_unready")
 	require.NotNil(t, route)
 	require.Equal(t, 1, pins.begins)
 	route.Selection.ReleaseFunc()
 
-	// Non-continuation on an unschedulable Cell must still be rejected.
+	// Ordinary continuation without tool_result and non-continuation on an unschedulable Cell must still be rejected.
+	_, err = svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5", Continuation: true}, 911)
+	require.ErrorIs(t, err, ErrCellUnavailable)
 	_, err = svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5"}, 911)
 	require.ErrorIs(t, err, ErrCellUnavailable)
 }

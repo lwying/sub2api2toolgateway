@@ -132,7 +132,7 @@ func (a *Account) resolveCellAPIKey(cfg *config.Config) (string, error) {
 		decrypted, err := cipher.Decrypt(encrypted)
 		id, _ := a.Extra["cell_id"].(string)
 		if err != nil || decrypted == "" || cellDigest(a.GetCredential("base_url"), id, decrypted) != cellTarget(a) {
-			return "", errors.New("Cell credential binding unavailable")
+			return "", errors.New("cell credential binding unavailable")
 		}
 		return decrypted, nil
 	}
@@ -199,7 +199,7 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 	resp, err := s.httpUpstream.Do(req, proxy, a.ID, a.Concurrency)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -221,7 +221,7 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 
 func (a *Account) cellProxyURL() (string, error) {
 	if a.ProxyFallbackOriginID != nil && a.ProxyID == nil {
-		return "", errors.New("Cell proxy unavailable; direct fallback disabled")
+		return "", errors.New("cell proxy unavailable; direct fallback disabled")
 	}
 	proxy := ""
 	if a.ProxyID != nil {
@@ -321,11 +321,11 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		outcome := strings.TrimSpace(resp.Header.Get("X-AGW-Segment-Outcome"))
-		switch {
-		case outcome == "refused_before_start":
+		switch outcome {
+		case "refused_before_start":
 			if err := s.finishCellPost(ctx, p.CellRoute, true); err == nil &&
 				p.CellRoute != nil && p.CellRoute.post.New && !stateless &&
 				cellRetryStatus(resp.StatusCode) {
@@ -337,7 +337,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 				c.Writer.Header().Del("X-AGW-Operation-Id")
 				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
 			}
-		case outcome == "accepted":
+		case "accepted":
 			if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
 				slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
 			} else if stateless {
