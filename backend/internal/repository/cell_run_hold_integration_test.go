@@ -280,6 +280,7 @@ func TestCellUnconfirmedAndMixedGroup(t *testing.T) {
 	r.Selection.ReleaseFunc()
 	cl := testEntClient(t)
 	normal := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "normal"}, Priority: 999})
+	registerToolGatewayCleanup(t, &toolGatewayFixtureCleanup{accountIDs: []int64{normal.ID}})
 	require.NoError(t, NewAccountRepository(cl, integrationDB, nil).BindGroups(ctx, normal.ID, []int64{l.group}))
 	r, err = l.route(ctx, uuid.NewString(), false)
 	require.NoError(t, err)

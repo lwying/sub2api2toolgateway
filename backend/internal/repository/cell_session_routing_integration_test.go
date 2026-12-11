@@ -16,8 +16,130 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
+
+type toolGatewayFixtureCleanup struct {
+	groupIDs   []int64
+	userIDs    []int64
+	apiKeyIDs  []int64
+	accountIDs []int64
+}
+
+func registerToolGatewayCleanup(t *testing.T, cleanup *toolGatewayFixtureCleanup) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		accountIDs := append([]int64(nil), cleanup.accountIDs...)
+		if len(cleanup.groupIDs) > 0 {
+			rows, err := integrationDB.QueryContext(ctx,
+				`SELECT DISTINCT account_id FROM account_groups WHERE group_id = ANY($1)`,
+				pq.Array(cleanup.groupIDs),
+			)
+			require.NoError(t, err)
+			for rows.Next() {
+				var id int64
+				require.NoError(t, rows.Scan(&id))
+				accountIDs = append(accountIDs, id)
+			}
+			require.NoError(t, rows.Err())
+			require.NoError(t, rows.Close())
+		}
+
+		apiKeyIDs := append([]int64(nil), cleanup.apiKeyIDs...)
+		if len(cleanup.userIDs) > 0 || len(cleanup.groupIDs) > 0 {
+			rows, err := integrationDB.QueryContext(ctx,
+				`SELECT DISTINCT id FROM api_keys WHERE user_id = ANY($1) OR group_id = ANY($2)`,
+				pq.Array(cleanup.userIDs), pq.Array(cleanup.groupIDs),
+			)
+			require.NoError(t, err)
+			for rows.Next() {
+				var id int64
+				require.NoError(t, rows.Scan(&id))
+				apiKeyIDs = append(apiKeyIDs, id)
+			}
+			require.NoError(t, rows.Err())
+			require.NoError(t, rows.Close())
+		}
+
+		if len(cleanup.groupIDs) > 0 {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds WHERE group_id = ANY($1)`, pq.Array(cleanup.groupIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_session_bindings WHERE group_id = ANY($1)`, pq.Array(cleanup.groupIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM scheduler_outbox WHERE group_id = ANY($1)`, pq.Array(cleanup.groupIDs))
+			require.NoError(t, err)
+		}
+		if len(cleanup.userIDs) > 0 {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds WHERE user_id = ANY($1)`, pq.Array(cleanup.userIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_session_bindings WHERE user_id = ANY($1)`, pq.Array(cleanup.userIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_session_owners WHERE user_id = ANY($1)`, pq.Array(cleanup.userIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE user_id = ANY($1)`, pq.Array(cleanup.userIDs))
+			require.NoError(t, err)
+		}
+		if len(apiKeyIDs) > 0 {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM usage_billing_dedup WHERE api_key_id = ANY($1)`, pq.Array(apiKeyIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE api_key_id = ANY($1)`, pq.Array(apiKeyIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM api_keys WHERE id = ANY($1)`, pq.Array(apiKeyIDs))
+			require.NoError(t, err)
+		}
+		if len(accountIDs) > 0 {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_run_holds WHERE account_id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_session_bindings WHERE account_id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM tool_gateway_cell_admissions WHERE account_id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE account_id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM scheduler_outbox WHERE account_id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM account_groups WHERE account_id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM accounts WHERE id = ANY($1)`, pq.Array(accountIDs))
+			require.NoError(t, err)
+		}
+		if len(cleanup.groupIDs) > 0 {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM account_groups WHERE group_id = ANY($1)`, pq.Array(cleanup.groupIDs))
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM groups WHERE id = ANY($1)`, pq.Array(cleanup.groupIDs))
+			require.NoError(t, err)
+		}
+		if len(cleanup.userIDs) > 0 {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM users WHERE id = ANY($1)`, pq.Array(cleanup.userIDs))
+			require.NoError(t, err)
+		}
+		if integrationRedis != nil {
+			for _, gid := range cleanup.groupIDs {
+				for _, pattern := range []string{
+					fmt.Sprintf("tg_pin:%d:*", gid),
+					fmt.Sprintf("tg_wait:{%d}:*", gid),
+				} {
+					var cursor uint64
+					for {
+						keys, next, err := integrationRedis.Scan(ctx, cursor, pattern, 200).Result()
+						require.NoError(t, err)
+						if len(keys) > 0 {
+							require.NoError(t, integrationRedis.Unlink(ctx, keys...).Err())
+						}
+						cursor = next
+						if cursor == 0 {
+							break
+						}
+					}
+				}
+			}
+		}
+	})
+}
 
 type cellRoutingLab struct {
 	up      *cellHTTPRecorder
@@ -32,9 +154,14 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 	ctx := context.Background()
 	cl := testEntClient(t)
 	accounts := NewAccountRepository(cl, integrationDB, nil)
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, cl, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	user := mustCreateUser(t, cl, &service.User{})
+	cleanup.userIDs = append(cleanup.userIDs, user.ID)
 	key := mustCreateApiKey(t, cl, &service.APIKey{UserID: user.ID, GroupID: &group.ID})
+	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
 	key.Group = group
 	up := &cellHTTPRecorder{}
 	gw := service.NewGatewayService(accounts, NewGroupRepository(cl, integrationDB), nil, nil, nil, nil, nil, nil, &config.Config{}, nil, service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30)), nil, nil, nil, nil, up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -42,6 +169,7 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 	lab := cellRoutingLab{up: up, gateway: gw, key: key, group: group.ID}
 	for i := range 2 {
 		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Concurrency: 1, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprintf("g%d-c%d", group.ID, i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
+		cleanup.accountIDs = append(cleanup.accountIDs, a.ID)
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
 		admitFixtureCell(t, a.ID)
 		lab.ids = append(lab.ids, a.ID)

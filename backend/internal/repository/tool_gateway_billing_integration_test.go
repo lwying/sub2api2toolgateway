@@ -51,11 +51,17 @@ func TestToolGatewayPostgresSettlement(t *testing.T) {
 	defer node.Close()
 	cfg.Gateway.ToolGatewayCAFile = filepath.Join(t.TempDir(), "ca.pem")
 	require.NoError(t, os.WriteFile(cfg.Gateway.ToolGatewayCAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: node.Certificate().Raw}), 0600))
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, client, &service.Group{Name: session, RateMultiplier: 2})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	user := mustCreateUser(t, client, &service.User{Balance: 5})
+	cleanup.userIDs = append(cleanup.userIDs, user.ID)
 	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: uuid.NewString(), Name: "cell-test"})
+	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
 	key.Group = group
 	account := mustCreateAccount(t, client, &service.Account{Name: session, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"base_url": node.URL, "api_key": "dummy"}, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-1"}})
+	cleanup.accountIDs = append(cleanup.accountIDs, account.ID)
 	accounts := NewAccountRepository(client, integrationDB, nil)
 	usageLogs := NewUsageLogRepository(client, integrationDB)
 	limits := service.NewRateLimitService(accounts, usageLogs, cfg, nil, nil)

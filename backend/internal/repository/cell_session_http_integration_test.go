@@ -76,9 +76,14 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	cfg := &config.Config{}
 	accounts := NewAccountRepository(cl, integrationDB, nil)
 	users := NewUserRepository(cl, integrationDB)
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, cl, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	user := mustCreateUser(t, cl, &service.User{Balance: 10})
+	cleanup.userIDs = append(cleanup.userIDs, user.ID)
 	key := mustCreateApiKey(t, cl, &service.APIKey{UserID: user.ID, GroupID: &group.ID})
+	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
 	key.Group = group
 	key.User = user
 	slots := service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30))
@@ -92,6 +97,7 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	ids := map[int64]int{}
 	for i := range 2 {
 		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Concurrency: 1, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprint(i)}, Credentials: map[string]any{"base_url": "https://cell.example", "api_key": fmt.Sprintf("fixture-%d", i)}})
+		cleanup.accountIDs = append(cleanup.accountIDs, a.ID)
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
 		admitFixtureCell(t, a.ID)
 		ids[a.ID] = i

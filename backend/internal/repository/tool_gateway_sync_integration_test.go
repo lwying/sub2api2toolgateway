@@ -24,8 +24,12 @@ import (
 
 func TestToolGatewaySyncPostgres(t *testing.T) {
 	ctx := t.Context()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	other := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, other.ID)
 	r := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
 	r2 := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
 	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
@@ -158,6 +162,7 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	// registration seals the old key while preserving that key's target digest.
 	legacyKey := "fixture-manual"
 	legacy := mustCreateAccount(t, integrationEntClient, &service.Account{Name: uuid.NewString(), Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "legacy"}, Credentials: map[string]any{"base_url": url, "api_key": legacyKey}})
+	cleanup.accountIDs = append(cleanup.accountIDs, legacy.ID)
 	legacyBundle := batch
 	legacyBundle.Cells = []service.ToolGatewaySyncCellInput{{CellID: "legacy", Schedulable: &off}}
 	lr, e := r.ApplyToolGatewaySync(ctx, &legacyBundle, nil)
@@ -172,6 +177,7 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	require.NoError(t, integrationDB.QueryRowContext(ctx, `select not (credentials ? 'api_key') and credentials ? 'cell_key_ciphertext' and encode(tool_gateway_target_digest(credentials,extra),'hex')=$2 from accounts where id=$1`, legacy.ID, service.CellTargetDigest(url, "legacy", legacyKey)).Scan(&sealedOK))
 	require.True(t, sealedOK)
 	ordinary := mustCreateAccount(t, integrationEntClient, &service.Account{Name: uuid.NewString(), Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: "disabled"})
+	cleanup.accountIDs = append(cleanup.accountIDs, ordinary.ID)
 	_, err = integrationDB.ExecContext(ctx, `insert into account_groups(account_id,group_id)values($1,$2)`, ordinary.ID, other.ID)
 	require.NoError(t, err)
 	_, err = r.ApplyToolGatewaySync(context.Background(), &stale, nil)
@@ -217,7 +223,10 @@ func TestCellLegacyNodePauseMigrationIsIdempotent(t *testing.T) {
 
 func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 	ctx := t.Context()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
 	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
 	require.NoError(t, err)
@@ -258,7 +267,10 @@ func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 
 func TestToolGatewaySyncKeylessSnapshotAndDecommissionPostgres(t *testing.T) {
 	ctx := t.Context()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
 	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
 	require.NoError(t, err)
@@ -330,7 +342,10 @@ func TestCellDrainingOnlyAllowsExistingRunContinuation(t *testing.T) {
 // Pass a real Node Admin export to this test for cross-checkout interop. CI
 // without the other checkout still exercises the HTTP contract with a fixture.
 func TestToolGatewaySyncHTTPImportPostgres(t *testing.T) {
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
 	g := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, g.ID)
 	cfg := &config.Config{Totp: config.TotpConfig{EncryptionKeyConfigured: true, EncryptionKey: strings.Repeat("34", 32)}}
 	repo := NewAdminAccountRepository(integrationEntClient, integrationDB, nil)
 	groups := NewAdminGroupRepository(integrationEntClient, integrationDB)
