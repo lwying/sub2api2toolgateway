@@ -334,7 +334,7 @@ func TestToolGatewaySyncHTTPImportPostgres(t *testing.T) {
 	cfg := &config.Config{Totp: config.TotpConfig{EncryptionKeyConfigured: true, EncryptionKey: strings.Repeat("34", 32)}}
 	repo := NewAdminAccountRepository(integrationEntClient, integrationDB, nil)
 	groups := NewAdminGroupRepository(integrationEntClient, integrationDB)
-	svc := service.NewAdminService(cfg, nil, groups, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	svc := service.NewAdminService(cfg, nil, groups, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	var body = map[string]any{"schema_version": 1, "node_id": uuid.NewString(), "ingress_base_url": "https://interop.example", "cells": []map[string]any{{"cell_id": "fixture", "api_key": "fixture-import", "schedulable": false}}}
 	if p := os.Getenv("S307_TEST_EXPORT"); p != "" {
