@@ -142,6 +142,36 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 			wantRetained: 1,
 		},
 		{
+			name:         "bound headerless 2.1.345 multi-user [user,user] stopless sonnet-5 classifier infers auxiliary",
+			body:         `{"model":"claude-sonnet-5","max_tokens":64,"thinking":{"type":"disabled"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.345;"},{"type":"text","text":"You are a security monitor for autonomous AI coding agents. Output <severity>N</severity>.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"cached project rules prefix","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":[{"type":"text","text":"Evaluate:"},{"type":"text","text":"<transcript>"},{"type":"text","text":"Bash: echo ${VAR}","cache_control":{"type":"ephemeral"}},{"type":"text","text":"</transcript>"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 multi-user [user,user] stopless sonnet-5-5 classifier infers auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents. Output <severity>N</severity>."}],"messages":[{"role":"user","content":[{"type":"text","text":"cached prefix","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":[{"type":"text","text":"<transcript>Bash: echo ${VAR}</transcript>"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 multi-user [user,user] stop_sequences </block> classifier infers auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents. Output <block>yes</block> or <block>no</block>."}],"messages":[{"role":"user","content":[{"type":"text","text":"cached prefix","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":[{"type":"text","text":"<transcript>Bash: echo ${VAR}</transcript>"}]}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 multi-user [user,user,assistant] XML prefill classifier infers auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":"Safety classifier","messages":[{"role":"user","content":"cached prefix"},{"role":"user","content":"<transcript>Bash: echo ${VAR}</transcript>"},{"role":"assistant","content":"<block>"}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
+			name:         "bound headerless 2.1.345 classifier at max 8 messages (7 user + assistant prefill) infers auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</severity>"],"system":"Safety classifier","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"},{"role":"user","content":"u3"},{"role":"user","content":"u4"},{"role":"user","content":"u5"},{"role":"user","content":"u6"},{"role":"user","content":"<transcript>u7</transcript>"},{"role":"assistant","content":"<severity>"}]}`,
+			wantClassHdr: "auxiliary",
+			wantRetained: 1,
+		},
+		{
 			name:         "unbound fresh session does not infer auxiliary for 2.1.345 classifier",
 			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]},{"role":"assistant","content":"<block>"}]}`,
 			fresh:        true,
@@ -202,6 +232,36 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Bash ls</transcript>"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`,
 			wantClassHdr: "",
 			wantFinished: 1,
+		},
+		{
+			name:         "non-final assistant XML prefill [user,assistant,user] does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":"Safety classifier","messages":[{"role":"user","content":"u1"},{"role":"assistant","content":"<block>"},{"role":"user","content":"u2"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "multi-user with non-XML assistant prefill Sure: does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":"Safety classifier","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"},{"role":"assistant","content":"Sure:"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "classifier exceeding max 8 messages (9 user turns) does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":"Safety classifier","messages":[{"role":"user","content":"u1"},{"role":"user","content":"u2"},{"role":"user","content":"u3"},{"role":"user","content":"u4"},{"role":"user","content":"u5"},{"role":"user","content":"u6"},{"role":"user","content":"u7"},{"role":"user","content":"u8"},{"role":"user","content":"u9"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "unanchored [user,user] without classifier stops or monitor prompt does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","stream":false,"tools":[],"system":"You are a helpful assistant.","messages":[{"role":"user","content":"one"},{"role":"user","content":"two"}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
+		},
+		{
+			name:         "multi-user classifier with an all-empty second user message does not infer auxiliary",
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":"Safety classifier","messages":[{"role":"user","content":"u1"},{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"   "}]}]}`,
+			wantClassHdr: "",
+			wantRetained: 1,
 		},
 	}
 

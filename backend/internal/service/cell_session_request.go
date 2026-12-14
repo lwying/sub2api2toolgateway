@@ -402,11 +402,15 @@ func hasCellAutoClassifierAnchor(root gjson.Result) bool {
 		(strings.Contains(sysText, "<severity>") || strings.Contains(sysText, "<block>"))
 }
 
+const maxCellAutoClassifierMessages = 8
+
 // isCellAutoClassifierRequest strictly matches official Claude Desktop/Code
 // Auto-mode safety classifier requests (stop_sequences </block> or </severity>,
 // or stopless security-monitor system prompt contract), including 2.1.345
-// segmented <transcript> user content arrays, optional "tools": null, and an
-// optional bounded assistant XML prefill (<block>/<thinking>/<severity>).
+// segmented <transcript> user content arrays, bounded consecutive leading user
+// messages (1..8 total messages, e.g. GrowthBook cached prefix + transcript),
+// optional "tools": null, and an optional trailing bounded assistant XML
+// prefill (<block>/<thinking>/<severity>).
 func isCellAutoClassifierRequest(body []byte) bool {
 	if !gjson.ValidBytes(body) {
 		return false
@@ -430,14 +434,22 @@ func isCellAutoClassifierRequest(body []byte) bool {
 		return false
 	}
 	turns := messages.Array()
-	switch len(turns) {
-	case 1:
-		return isCellAuxiliaryMessage(turns[0])
-	case 2:
-		return isCellAuxiliaryMessage(turns[0]) && isCellClassifierPrefillMessage(turns[1])
-	default:
+	if len(turns) < 1 || len(turns) > maxCellAutoClassifierMessages {
 		return false
 	}
+	userCount := len(turns)
+	if turns[len(turns)-1].Get("role").String() == "assistant" {
+		if len(turns) < 2 || !isCellClassifierPrefillMessage(turns[len(turns)-1]) {
+			return false
+		}
+		userCount = len(turns) - 1
+	}
+	for i := 0; i < userCount; i++ {
+		if !isCellAuxiliaryMessage(turns[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func shouldInferCellAuxiliaryClass(header http.Header, body []byte, r *CellRoute) bool {
