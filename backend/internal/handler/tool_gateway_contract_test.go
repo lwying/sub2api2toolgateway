@@ -464,3 +464,198 @@ func TestToolGatewayHandlerBillsAbortedStreamNon2xxAndSkipsReplayDoubleCharge(t 
 		require.Equal(t, 0.0, row.ActualCost)
 	})
 }
+
+func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
+	t.Run("stateless non-streaming side request drains after client 499 and bills X-AGW-Billable-Usage", func(t *testing.T) {
+		dispatched := make(chan struct{})
+		releaseCell := make(chan struct{})
+		f := cellGateway(t, func(r *http.Request) (*http.Response, error) {
+			close(dispatched)
+			<-releaseCell
+			if r.Context().Err() != nil {
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header: http.Header{
+					"Content-Type":         {"application/json"},
+					"X-AGW-Operation-Id":   {"op-side-499"},
+					"X-Agw-Billable-Usage": {`{"input_tokens":1,"output_tokens":241,"cache_read_input_tokens":3525,"cache_creation_input_tokens":3220}`},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"id":"msg_side_499","type":"message","role":"assistant","model":"claude-sonnet-4.5","content":[{"type":"text","text":"title"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":241,"cache_read_input_tokens":3525,"cache_creation_input_tokens":3220}}`)),
+			}, nil
+		})
+		pins := &recordingCellPinStore{}
+		f.handler.gatewayService.SetCellPins(pins)
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		body := `{"model":"claude-sonnet-4.5","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"Generate title"}]}`
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)).WithContext(reqCtx)
+		c.Request.Header = http.Header{"Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.handler.Messages(c)
+		}()
+		<-dispatched
+		cancelReq()
+		// Give client cancellation a moment to propagate before Cell completes.
+		time.Sleep(20 * time.Millisecond)
+		close(releaseCell)
+		<-done
+
+		require.Equal(t, 499, c.Writer.Status(), "disconnected client must observe 499 status")
+		require.False(t, c.Writer.Written(), "must not commit headers to already-disconnected client")
+		require.Empty(t, w.Body.String(), "must not write body to already-disconnected client")
+		require.Len(t, f.usage.created, 1, "drained Cell billable usage must be recorded")
+		row := <-f.usage.created
+		require.Equal(t, 1, row.InputTokens)
+		require.Equal(t, 241, row.OutputTokens)
+		require.Equal(t, 3525, row.CacheReadTokens)
+		require.Equal(t, 3220, row.CacheCreationTokens)
+		require.Len(t, f.charges.commands, 1)
+		require.Equal(t, 1, pins.finishes, "stateless hold must be released once drained")
+	})
+
+	t.Run("streaming request drains after pre-header client 499 and bills agw-billable-usage", func(t *testing.T) {
+		dispatched := make(chan struct{})
+		releaseCell := make(chan struct{})
+		f := cellGateway(t, func(r *http.Request) (*http.Response, error) {
+			close(dispatched)
+			<-releaseCell
+			if r.Context().Err() != nil {
+				return nil, r.Context().Err()
+			}
+			sse := strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_ws_499","type":"message","role":"assistant","model":"claude-sonnet-4.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}`,
+				``,
+				`: agw-billable-usage {"input_tokens":8668,"output_tokens":865,"cache_read_input_tokens":8810,"cache_creation_input_tokens":7979}`,
+				``,
+				`event: message_delta`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":865}}`,
+				``,
+				`event: message_stop`,
+				`data: {"type":"message_stop"}`,
+				``,
+				``,
+			}, "\n")
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		})
+		pins := &recordingCellPinStore{}
+		f.handler.gatewayService.SetCellPins(pins)
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		body := strings.Replace(cellRequest, `"max_tokens":64`, `"stream":true,"max_tokens":64`, 1)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)).WithContext(reqCtx)
+		c.Request.Header = http.Header{"Content-Type": {"application/json"}, "X-Claude-Code-Session-Id": {"s-ws-499"}, "Anthropic-Version": {"2023-06-01"}}
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.handler.Messages(c)
+		}()
+		<-dispatched
+		cancelReq()
+		time.Sleep(20 * time.Millisecond)
+		close(releaseCell)
+		<-done
+
+		require.Equal(t, 499, c.Writer.Status())
+		require.False(t, c.Writer.Written())
+		require.Empty(t, w.Body.String())
+		require.Len(t, f.usage.created, 1)
+		row := <-f.usage.created
+		require.Equal(t, 8668, row.InputTokens)
+		require.Equal(t, 865, row.OutputTokens)
+		require.Equal(t, 8810, row.CacheReadTokens)
+		require.Equal(t, 7979, row.CacheCreationTokens)
+		require.Equal(t, 1, pins.finishes)
+	})
+
+	t.Run("non-2xx Cell error with X-AGW-Billable-Usage after client 499 still bills without writing response", func(t *testing.T) {
+		dispatched := make(chan struct{})
+		releaseCell := make(chan struct{})
+		f := cellGateway(t, func(r *http.Request) (*http.Response, error) {
+			close(dispatched)
+			<-releaseCell
+			if r.Context().Err() != nil {
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: 409,
+				Header: http.Header{
+					"Content-Type":          {"application/json"},
+					"X-AGW-Segment-Outcome": {"accepted"},
+					"X-Agw-Billable-Usage":  {`{"input_tokens":4,"output_tokens":310,"cache_read_input_tokens":5000,"cache_creation_input_tokens":200}`},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"turn_interrupted"}}`)),
+			}, nil
+		})
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(cellRequest)).WithContext(reqCtx)
+		c.Request.Header = http.Header{"Content-Type": {"application/json"}, "X-Claude-Code-Session-Id": {"s-err-499"}, "Anthropic-Version": {"2023-06-01"}}
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.handler.Messages(c)
+		}()
+		<-dispatched
+		cancelReq()
+		time.Sleep(20 * time.Millisecond)
+		close(releaseCell)
+		<-done
+
+		require.Equal(t, 499, c.Writer.Status())
+		require.False(t, c.Writer.Written())
+		require.Empty(t, w.Body.String())
+		require.Len(t, f.usage.created, 1)
+		row := <-f.usage.created
+		require.Equal(t, 4, row.InputTokens)
+		require.Equal(t, 310, row.OutputTokens)
+		require.Equal(t, 5000, row.CacheReadTokens)
+		require.Equal(t, 200, row.CacheCreationTokens)
+	})
+
+	t.Run("pre-dispatch client cancel fails fast without calling Cell or billing", func(t *testing.T) {
+		var calls int
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			calls++
+			t.Fatal("must not call Cell when client context is already canceled before dispatch")
+			return nil, nil
+		})
+		pins := &recordingCellPinStore{}
+		f.handler.gatewayService.SetCellPins(pins)
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		cancelReq()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(cellRequest)).WithContext(reqCtx)
+		c.Request.Header = http.Header{"Content-Type": {"application/json"}, "X-Claude-Code-Session-Id": {"s-pre-cancel"}, "Anthropic-Version": {"2023-06-01"}}
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+
+		f.handler.Messages(c)
+		require.Zero(t, calls)
+		require.Empty(t, f.usage.created)
+	})
+}

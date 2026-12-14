@@ -277,6 +277,9 @@ func (s *GatewayService) finishAnthropicPassthrough(ctx context.Context, c *gin.
 		if err != nil {
 			return nil, err
 		}
+		if account.IsToolGateway() && isClientContextCanceled(c) {
+			clientDisconnect = true
+		}
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
@@ -399,30 +402,33 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	c.Writer.Header().Del(agwBillableUsageHeader)
+	preDisconnected := account.IsToolGateway() && isClientContextCanceled(c)
+	if !preDisconnected {
+		writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		c.Writer.Header().Del(agwBillableUsageHeader)
 
-	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-	if contentType == "" {
-		contentType = "text/event-stream"
-	}
-	c.Header("Content-Type", contentType)
-	if c.Writer.Header().Get("Cache-Control") == "" {
-		c.Header("Cache-Control", "no-cache")
-	}
-	if c.Request != nil && c.Request.ProtoMajor >= 2 {
-		c.Writer.Header().Del("Connection")
-	} else if c.Writer.Header().Get("Connection") == "" {
-		c.Header("Connection", "keep-alive")
-	}
-	c.Header("X-Accel-Buffering", "no")
-	if v := resp.Header.Get("x-request-id"); v != "" {
-		c.Header("x-request-id", v)
+		contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		if contentType == "" {
+			contentType = "text/event-stream"
+		}
+		c.Header("Content-Type", contentType)
+		if c.Writer.Header().Get("Cache-Control") == "" {
+			c.Header("Cache-Control", "no-cache")
+		}
+		if c.Request != nil && c.Request.ProtoMajor >= 2 {
+			c.Writer.Header().Del("Connection")
+		} else if c.Writer.Header().Get("Connection") == "" {
+			c.Header("Connection", "keep-alive")
+		}
+		c.Header("X-Accel-Buffering", "no")
+		if v := resp.Header.Get("x-request-id"); v != "" {
+			c.Header("x-request-id", v)
+		}
 	}
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if !ok && !preDisconnected {
 		return nil, errors.New("streaming not supported")
 	}
 
@@ -430,7 +436,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	var agwBillableUsage *ClaudeUsage
 	skipBlankAfterAGWComment := false
 	var firstTokenMs *int
-	clientDisconnected := false
+	clientDisconnected := preDisconnected
 	sawTerminalEvent := false
 	cellReason := ""
 
@@ -879,7 +885,12 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+	preDisconnected := account.IsToolGateway() && isClientContextCanceled(c)
+	onTooLarge := anthropicTooLargeError
+	if preDisconnected {
+		onTooLarge = nil
+	}
+	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, onTooLarge)
 	if err != nil {
 		return nil, err
 	}
@@ -915,6 +926,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if account.IsToolGateway() {
 		if billable := parseAGWBillableUsageHeader(ctx, resp.Header); billable != nil {
 			usage = billable
+		}
+		if preDisconnected || isClientContextCanceled(c) {
+			return usage, nil
 		}
 	}
 

@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -18,10 +20,15 @@ import (
 )
 
 const (
-	agwBillableUsageHeader    = "X-AGW-Billable-Usage"
-	agwBillableUsageSSEPrefix = ": agw-billable-usage "
-	CellStreamErrorWrittenKey = "tool_gateway_stream_error_written"
+	agwBillableUsageHeader           = "X-AGW-Billable-Usage"
+	agwBillableUsageSSEPrefix        = ": agw-billable-usage "
+	CellStreamErrorWrittenKey        = "tool_gateway_stream_error_written"
+	cellClientDisconnectDrainTimeout = 90 * time.Second
 )
+
+func isClientContextCanceled(c *gin.Context) bool {
+	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
+}
 
 func parseAGWBillableUsage(raw string) *ClaudeUsage {
 	trimmed := strings.TrimSpace(raw)
@@ -213,7 +220,7 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		}
 		return nil, errors.New(reason)
 	}
-	if id := resp.Header.Get("X-AGW-Operation-Id"); id != "" {
+	if id := resp.Header.Get("X-AGW-Operation-Id"); id != "" && !isClientContextCanceled(c) {
 		c.Header("X-AGW-Operation-Id", id)
 	}
 	return resp, nil
@@ -315,9 +322,44 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": ErrCellUnavailable.Error()}})
 		return nil, ErrCellResponseWritten
 	}
+	clientCanceled := func() bool {
+		return ctx.Err() != nil || isClientContextCanceled(c)
+	}
+	if clientCanceled() {
+		return nil, context.Canceled
+	}
+	// Once dispatched to a Cell, HTTP disconnect does not abort the Cell's run.
+	// Keep a bounded post-disconnect drain window so pre-header client timeouts
+	// (e.g. stateless side requests or WebSearch) still settle billable usage
+	// and release Cell holds cleanly without leaking upstream spend.
+	cellCtx, cancelCell := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelCell()
+	var drainTimerMu sync.Mutex
+	var drainTimer *time.Timer
+	armDrain := func() {
+		drainTimerMu.Lock()
+		defer drainTimerMu.Unlock()
+		if drainTimer == nil {
+			drainTimer = time.AfterFunc(cellClientDisconnectDrainTimeout, cancelCell)
+		}
+	}
+	stopCtxWatch := context.AfterFunc(ctx, armDrain)
+	defer stopCtxWatch()
+	if c != nil && c.Request != nil && c.Request.Context() != ctx {
+		stopReqWatch := context.AfterFunc(c.Request.Context(), armDrain)
+		defer stopReqWatch()
+	}
+	defer func() {
+		drainTimerMu.Lock()
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+		drainTimerMu.Unlock()
+	}()
+
 	stateless := p.CellRoute != nil && p.CellRoute.post.New && p.CellRoute.post.SideRequest
 	subScope := isCellSubScopeRequest(c.Request.Header, p.Body.Bytes(), p.CellRoute)
-	resp, err := s.requestCell(ctx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
+	resp, err := s.requestCell(cellCtx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +368,8 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		outcome := strings.TrimSpace(resp.Header.Get("X-AGW-Segment-Outcome"))
 		switch outcome {
 		case "refused_before_start":
-			if err := s.finishCellPost(ctx, p.CellRoute, true); err == nil &&
+			if err := s.finishCellPost(cellCtx, p.CellRoute, true); err == nil &&
+				!clientCanceled() &&
 				p.CellRoute != nil && p.CellRoute.post.New && !stateless &&
 				cellRetryStatus(resp.StatusCode) {
 				body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
@@ -338,23 +381,23 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
 			}
 		case "accepted":
-			if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
+			if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {
 				slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
 			} else if stateless {
 				// A stateless side request can never be resumed after an error reply.
-				if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+				if releaseErr := s.finishCellPost(cellCtx, p.CellRoute, false); releaseErr != nil {
 					slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
 				}
 			} else if subScope {
 				// A bound sub-scope error reply finishes only its own POST fence while
 				// preserving the parent session's run hold.
-				if retainErr := s.retainCellPost(ctx, p.CellRoute); retainErr != nil {
+				if retainErr := s.retainCellPost(cellCtx, p.CellRoute); retainErr != nil {
 					slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
 				}
 			}
 		}
 		var partial *ForwardResult
-		if billable := parseAGWBillableUsageHeader(ctx, resp.Header); billable != nil && billable.hasObservedTokens() {
+		if billable := parseAGWBillableUsageHeader(cellCtx, resp.Header); billable != nil && billable.hasObservedTokens() {
 			partial = &ForwardResult{
 				RequestID:       resp.Header.Get("x-request-id"),
 				UpstreamHeaders: resp.Header,
@@ -365,40 +408,59 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 				Duration:        time.Since(start),
 			}
 		}
-		if err := s.writeCellJSON(ctx, c, a, resp); err != nil {
+		if clientCanceled() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			if partial != nil {
+				partial.ClientDisconnect = true
+			}
+			return partial, context.Canceled
+		}
+		if err := s.writeCellJSON(cellCtx, c, a, resp); err != nil {
 			return nil, err
 		}
 		return partial, ErrCellResponseWritten
 	}
-	if err := s.acceptCellPost(ctx, p.CellRoute); err != nil {
+	if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {
 		return nil, ErrCellUnavailable
 	}
 	if p.OnUpstreamAccepted != nil {
 		p.OnUpstreamAccepted()
 	}
-	result, err := s.finishAnthropicPassthrough(ctx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
+	result, err := s.finishAnthropicPassthrough(cellCtx, c, a, anthropicPassthroughForwardInput{RequestStream: p.Stream, RequestModel: p.Model, OriginalModel: p.Model, StartTime: start}, resp)
 	if stateless {
 		// Stateless side requests use a one-shot synthetic/unowned hold that can
 		// never be resumed; always release it once the HTTP exchange finishes.
-		if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+		if releaseErr := s.finishCellPost(cellCtx, p.CellRoute, false); releaseErr != nil {
 			slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
+		}
+		if err == nil && clientCanceled() && (c == nil || c.Writer == nil || !c.Writer.Written()) {
+			if result != nil {
+				result.ClientDisconnect = true
+			}
+			return result, context.Canceled
 		}
 		return result, err
 	}
 	if err == nil && c.GetBool(cellToolWaitKey) {
-		if e := s.toolWaitCellPost(ctx, p.CellRoute); e != nil {
+		if e := s.toolWaitCellPost(cellCtx, p.CellRoute); e != nil {
 			slog.Warn("cell_tool_wait_hold_failed", "account_id", a.ID)
 		}
 	}
 	streamEnded := (err == nil && c.GetBool(cellTerminalKey)) || c.GetBool(CellStreamErrorWrittenKey)
 	if streamEnded {
 		if subScope {
-			if e := s.retainCellPost(ctx, p.CellRoute); e != nil {
+			if e := s.retainCellPost(cellCtx, p.CellRoute); e != nil {
 				slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
 			}
-		} else if releaseErr := s.finishCellPost(ctx, p.CellRoute, false); releaseErr != nil {
+		} else if releaseErr := s.finishCellPost(cellCtx, p.CellRoute, false); releaseErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", a.ID)
 		}
+	}
+	if err == nil && clientCanceled() && (c == nil || c.Writer == nil || !c.Writer.Written()) {
+		if result != nil {
+			result.ClientDisconnect = true
+		}
+		return result, context.Canceled
 	}
 	return result, err
 }
