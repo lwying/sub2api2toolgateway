@@ -11,11 +11,9 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -475,16 +473,6 @@ type cachedCellGroupStickyPolicies struct {
 	expiresAt int64
 }
 
-var (
-	cellGroupStickyPoliciesCache atomic.Value
-	cellGroupStickyPoliciesSF    singleflight.Group
-)
-
-func resetCellGroupStickyPoliciesCache() {
-	cellGroupStickyPoliciesSF.Forget(SettingKeyToolGatewayGroupStickyPolicies)
-	cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{})
-}
-
 func parseCellGroupStickyPoliciesJSON(raw string) map[string]CellStickyPolicy {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -543,13 +531,13 @@ func (s *SettingService) GetToolGatewayGroupStickyPolicy(ctx context.Context, gr
 }
 
 func (s *SettingService) loadCellGroupStickyPolicies(ctx context.Context) map[string]CellStickyPolicy {
-	if cached, ok := cellGroupStickyPoliciesCache.Load().(*cachedCellGroupStickyPolicies); ok && cached != nil {
+	if cached, ok := s.cellGroupStickyPoliciesCache.Load().(*cachedCellGroupStickyPolicies); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
 			return cached.policies
 		}
 	}
-	res, _, _ := cellGroupStickyPoliciesSF.Do(SettingKeyToolGatewayGroupStickyPolicies, func() (any, error) {
-		if cached, ok := cellGroupStickyPoliciesCache.Load().(*cachedCellGroupStickyPolicies); ok && cached != nil {
+	res, _, _ := s.cellGroupStickyPoliciesSF.Do(SettingKeyToolGatewayGroupStickyPolicies, func() (any, error) {
+		if cached, ok := s.cellGroupStickyPoliciesCache.Load().(*cachedCellGroupStickyPolicies); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return cached.policies, nil
 			}
@@ -559,21 +547,21 @@ func (s *SettingService) loadCellGroupStickyPolicies(ctx context.Context) map[st
 		raw, err := s.settingRepo.GetValue(dbCtx, SettingKeyToolGatewayGroupStickyPolicies)
 		if err != nil {
 			if errors.Is(err, ErrSettingNotFound) {
-				cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{
+				s.cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{
 					policies:  nil,
 					expiresAt: time.Now().Add(cellStickyPolicyCacheTTL).UnixNano(),
 				})
 				return map[string]CellStickyPolicy(nil), nil
 			}
 			slog.Warn("failed to load tool_gateway_group_sticky_policies", "error", err)
-			cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{
+			s.cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{
 				policies:  nil,
 				expiresAt: time.Now().Add(cellStickyPolicyErrorTTL).UnixNano(),
 			})
 			return map[string]CellStickyPolicy(nil), nil
 		}
 		policies := parseCellGroupStickyPoliciesJSON(raw)
-		cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{
+		s.cellGroupStickyPoliciesCache.Store(&cachedCellGroupStickyPolicies{
 			policies:  policies,
 			expiresAt: time.Now().Add(cellStickyPolicyCacheTTL).UnixNano(),
 		})

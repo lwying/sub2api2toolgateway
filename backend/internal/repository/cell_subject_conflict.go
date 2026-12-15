@@ -378,14 +378,29 @@ func (r *accountRepository) HasActiveDuplicateCellSubject(ctx context.Context, e
 }
 
 // ClearCellDuplicateSubjectConflict removes the duplicate_subject_conflict markers
-// from an account's extra JSONB after an admin explicitly pauses or re-enables it.
+// from an account's extra JSONB after an admin explicitly pauses or re-enables it,
+// and publishes a scheduler outbox + snapshot refresh so Redis never retains a stale flag.
 func (r *accountRepository) ClearCellDuplicateSubjectConflict(ctx context.Context, accountID int64) error {
 	if accountID <= 0 || r == nil || r.sql == nil {
 		return nil
 	}
-	_, err := r.sql.ExecContext(ctx, `UPDATE accounts
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearCellDuplicateSubjectConflict(ctx, accountID)
+	}
+	res, err := r.sql.ExecContext(ctx, `UPDATE accounts
 		SET extra = extra - 'duplicate_subject_conflict' - 'duplicate_subject_conflict_reason' - 'duplicate_subject_conflict_at',
 		    updated_at = now()
-		WHERE id = $1 AND deleted_at IS NULL`, accountID)
-	return err
+		WHERE id = $1 AND deleted_at IS NULL
+		  AND (extra ? 'duplicate_subject_conflict' OR extra ? 'duplicate_subject_conflict_reason' OR extra ? 'duplicate_subject_conflict_at')`, accountID)
+	if err != nil {
+		return err
+	}
+	if affected, affErr := res.RowsAffected(); affErr == nil && affected == 0 {
+		return nil
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &accountID, nil, nil); err != nil {
+		return err
+	}
+	r.syncSchedulerAccountSnapshot(ctx, accountID)
+	return nil
 }

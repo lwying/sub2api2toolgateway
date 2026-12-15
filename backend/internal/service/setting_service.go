@@ -133,8 +133,10 @@ type SettingService struct {
 	openAICodexVersionSF        singleflight.Group
 	claudeCodeVersionCache      atomic.Value // *cachedClaudeCodeClientVersion
 	claudeCodeVersionSF         singleflight.Group
-	codexRestrictionPolicyCache atomic.Value // *cachedCodexRestrictionPolicy
-	codexRestrictionPolicySF    singleflight.Group
+	codexRestrictionPolicyCache  atomic.Value // *cachedCodexRestrictionPolicy
+	codexRestrictionPolicySF     singleflight.Group
+	cellGroupStickyPoliciesCache atomic.Value // *cachedCellGroupStickyPolicies
+	cellGroupStickyPoliciesSF    singleflight.Group
 
 	cyberSessionBlockRuntimeMu    sync.Mutex
 	cyberSessionBlockRuntimeCache atomic.Value // *cachedCyberSessionBlockRuntime

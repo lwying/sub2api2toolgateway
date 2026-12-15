@@ -190,6 +190,38 @@ func TestInsertDuplicateSubjectOpsLogZeroPlaintextEmail(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestClearCellDuplicateSubjectConflictEnqueuesOutbox(t *testing.T) {
+	t.Run("enqueues scheduler outbox when conflict marker was cleared", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		mock.ExpectExec("UPDATE accounts\\s+SET extra = extra - 'duplicate_subject_conflict'").
+			WithArgs(int64(505)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		repo := &accountRepository{sql: db}
+		require.NoError(t, repo.ClearCellDuplicateSubjectConflict(t.Context(), 505))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("skips outbox when no conflict marker existed", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		mock.ExpectExec("UPDATE accounts\\s+SET extra = extra - 'duplicate_subject_conflict'").
+			WithArgs(int64(506)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		repo := &accountRepository{sql: db}
+		require.NoError(t, repo.ClearCellDuplicateSubjectConflict(t.Context(), 506))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
 func TestApplySyncCellNonResidentialTestInProdVsTestGroup(t *testing.T) {
 	const (
 		node   = "node-1"

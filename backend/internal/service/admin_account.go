@@ -1594,12 +1594,21 @@ func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, 
 			}
 		}
 	}
+	if schedulable && existingAccount != nil && existingAccount.CellDuplicateSubjectConflict() {
+		if conflictRepo, ok := s.accountRepo.(ToolGatewaySubjectConflictRepository); ok {
+			if err := conflictRepo.ClearCellDuplicateSubjectConflict(ctx, id); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := s.accountRepo.SetSchedulable(ctx, id, schedulable); err != nil {
 		return nil, err
 	}
-	if conflictRepo, ok := s.accountRepo.(ToolGatewaySubjectConflictRepository); ok {
-		if (existingAccount != nil && existingAccount.CellDuplicateSubjectConflict()) || !schedulable {
-			_ = conflictRepo.ClearCellDuplicateSubjectConflict(ctx, id)
+	if !schedulable {
+		if conflictRepo, ok := s.accountRepo.(ToolGatewaySubjectConflictRepository); ok {
+			if err := conflictRepo.ClearCellDuplicateSubjectConflict(ctx, id); err != nil {
+				return nil, err
+			}
 		}
 	}
 	updated, err := s.accountRepo.GetByID(ctx, id)

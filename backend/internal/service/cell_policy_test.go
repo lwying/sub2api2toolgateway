@@ -122,7 +122,6 @@ func TestCellStickyOnlyConfigurableThresholdHysteresisAndResetJitter(t *testing.
 	})
 
 	t.Run("group policy parsed from setting service and group description", func(t *testing.T) {
-		resetCellGroupStickyPoliciesCache()
 		repo := newMockSettingRepo()
 		repo.data[SettingKeyToolGatewayGroupStickyPolicies] = `{"42":{"enter_percent":80,"exit_percent":75},"default":{"enter_percent":83,"exit_percent":75}}`
 		settingSvc := NewSettingService(repo, &config.Config{})
@@ -406,7 +405,9 @@ type subjectConflictAdminRepoStub struct {
 	AccountRepository
 	accounts       map[int64]*Account
 	hasDuplicate   bool
+	clearErr       error
 	clearedIDs     []int64
+	callOrder      []string
 	setSchedCalled bool
 }
 
@@ -421,6 +422,7 @@ func (r *subjectConflictAdminRepoStub) GetByID(_ context.Context, id int64) (*Ac
 
 func (r *subjectConflictAdminRepoStub) SetSchedulable(_ context.Context, id int64, sched bool) error {
 	r.setSchedCalled = true
+	r.callOrder = append(r.callOrder, "set_schedulable")
 	if a, ok := r.accounts[id]; ok {
 		a.Schedulable = sched
 	}
@@ -432,6 +434,10 @@ func (r *subjectConflictAdminRepoStub) HasActiveDuplicateCellSubject(_ context.C
 }
 
 func (r *subjectConflictAdminRepoStub) ClearCellDuplicateSubjectConflict(_ context.Context, id int64) error {
+	r.callOrder = append(r.callOrder, "clear_conflict")
+	if r.clearErr != nil {
+		return r.clearErr
+	}
 	r.clearedIDs = append(r.clearedIDs, id)
 	if a, ok := r.accounts[id]; ok {
 		delete(a.Extra, "duplicate_subject_conflict")
@@ -471,6 +477,25 @@ func TestSetAccountSchedulableEnforcesDuplicateSubjectAndNonResidentialGates(t *
 		require.NoError(t, err)
 		require.True(t, updated.Schedulable)
 		require.Equal(t, []int64{302}, repo.clearedIDs)
+		require.Equal(t, []string{"clear_conflict", "set_schedulable"}, repo.callOrder, "must clear conflict marker before SetSchedulable to avoid stale Redis snapshot race")
+	})
+
+	t.Run("propagates error when clearing conflict marker fails during re-enable", func(t *testing.T) {
+		a := lifecycleTestAccount()
+		a.ID = 304
+		a.Schedulable = false
+		a.Extra["node_id"] = "node-b"
+		a.Extra["subject_hash"] = hash
+		a.Extra["duplicate_subject_conflict"] = true
+		repo := &subjectConflictAdminRepoStub{
+			accounts:     map[int64]*Account{304: a},
+			hasDuplicate: false,
+			clearErr:     errors.New("db write failed"),
+		}
+		svc := &adminServiceImpl{accountRepo: repo}
+		_, err := svc.SetAccountSchedulable(t.Context(), 304, true)
+		require.ErrorContains(t, err, "db write failed")
+		require.False(t, repo.setSchedCalled, "must not enable schedulable when clearing conflict flag fails")
 	})
 
 	t.Run("blocks enabling non_residential_test login cell in production group", func(t *testing.T) {
