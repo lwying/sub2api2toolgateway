@@ -294,6 +294,54 @@ func (s *cellPinStore) HasToolWait(ctx context.Context, k service.CellSessionKey
 	return waiting, err
 }
 
+// TenantAffinityCells returns candidate Cell account IDs ordered by descending
+// soft affinity for (group_id, user_id), prioritizing active non-expired
+// tool_gateway_run_holds ahead of recent unexpired tool_gateway_session_bindings.
+// Reuses existing tables/columns with zero PostgreSQL schema migrations.
+func (s *cellPinStore) TenantAffinityCells(ctx context.Context, groupID, userID int64) ([]int64, error) {
+	if s == nil || s.db == nil || groupID <= 0 || userID <= 0 {
+		return nil, nil
+	}
+	provSec := int64(cellProvisionalHoldTTL / time.Second)
+	termSec := int64(cellTerminalHoldTTL / time.Second)
+	activeSec := int64(cellActiveHoldTTL / time.Second)
+	rows, err := s.db.QueryContext(ctx, `WITH affinity AS (
+		SELECT h.account_id, 2 AS tier, MAX(h.updated_at) AS last_at
+		FROM tool_gateway_run_holds h
+		WHERE h.group_id = $4 AND h.user_id = $5
+		  AND NOT h.terminal_seen
+		  AND NOT `+sqlStaleRunHoldPredicate+`
+		GROUP BY h.account_id
+		UNION ALL
+		SELECT b.account_id, 1 AS tier, MAX(b.updated_at) AS last_at
+		FROM tool_gateway_session_bindings b
+		WHERE b.group_id = $4 AND b.user_id = $5
+		  AND b.expires_at > clock_timestamp()
+		GROUP BY b.account_id
+	)
+	SELECT account_id
+	FROM affinity
+	GROUP BY account_id
+	ORDER BY MAX(tier) DESC, MAX(last_at) DESC, account_id ASC
+	LIMIT 16`, provSec, termSec, activeSec, groupID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 // GetToolGatewayActiveRunHoldCountMap returns a batched map of active,
 // non-expired, non-terminal main-session run-hold counts from PostgreSQL
 // tool_gateway_run_holds for the requested ToolGateway Cell account IDs.

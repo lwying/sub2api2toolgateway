@@ -1718,11 +1718,21 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 走网关报 no available accounts"。
 		// The user-slot wait heartbeat consults the candidate list before choosing a Cell.
 		"tool_gateway_mode",
+		"node_id",
+		"cell_id",
+		"auth_mode",
 		"node_schedulable",
 		"node_reason",
 		"route_auth_failed",
 		"identity_state",
 		"upstream_health",
+		"quota_snapshot",
+		"sticky_only_enter_percent",
+		"sticky_only_exit_percent",
+		"sticky_only_active",
+		"duplicate_subject_conflict",
+		"non_residential_test",
+		"non_residential_test_blocked",
 		"openai_passthrough",
 		"openai_oauth_passthrough",
 		// 透传账号显式开启按模型筛选后，候选过滤同样依赖本投影里的开关判定白名单。

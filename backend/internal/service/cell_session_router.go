@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -196,6 +198,7 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	post := CellPost{
 		Key: k, Model: model, CountOnly: count, SideRequest: !count && req.SideRequest,
 		Continuation: req.Continuation, ToolResult: !count && req.ToolResult,
+		StickyPolicy: s.resolveCellStickyPolicy(ctx, groupID),
 	}
 	var excluded map[int64]struct{}
 	if len(exclusions) > 0 {
@@ -221,9 +224,31 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	return s.newCell(ctx, post, forced, false, excluded)
 }
 
-func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *Account, model string) bool {
+func (s *GatewayService) resolveCellStickyPolicy(ctx context.Context, groupID int64) *CellStickyPolicy {
+	if s != nil && s.settingService != nil {
+		if p := s.settingService.GetToolGatewayGroupStickyPolicy(ctx, groupID); p != nil {
+			return p
+		}
+	}
+	if ctx != nil {
+		if g, ok := ctx.Value(ctxkey.Group).(*Group); ok && g != nil {
+			if p := ParseCellStickyPolicyFromGroupDescription(g.Description); p != nil {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *Account, model string, stickyPolicy ...*CellStickyPolicy) bool {
 	now := time.Now()
-	return a != nil && !a.CellHardCooldown(model, now) && s.eligibleCellPost(ctx, a, CellPost{Key: k, Model: model, New: true}, now)
+	var policy *CellStickyPolicy
+	if len(stickyPolicy) > 0 {
+		policy = stickyPolicy[0]
+	} else {
+		policy = s.resolveCellStickyPolicy(ctx, k.Group)
+	}
+	return a != nil && !a.CellHardCooldown(model, now) && s.eligibleCellPost(ctx, a, CellPost{Key: k, Model: model, New: true, StickyPolicy: policy}, now)
 }
 
 func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p CellPost, now time.Time) bool {
@@ -232,6 +257,9 @@ func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p Cel
 		return false
 	}
 	if g, ok := ctx.Value(ctxkey.Group).(*Group); ok && g != nil {
+		if a.IsCellNonResidentialTestLogin() && IsToolGatewayProductionGroup(g.Name, g.Description) {
+			return false
+		}
 		if ids := g.GetRoutingAccountIDs(model); len(ids) > 0 {
 			for _, id := range ids {
 				if id == a.ID {
@@ -242,6 +270,48 @@ func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p Cel
 		}
 	}
 	return true
+}
+
+// orderCellCandidatesWithAffinity stably moves Cells where (group_id, user_id)
+// already holds active run_holds or recent session bindings to the front of the
+// candidate list in descending affinity order, preserving original ordering for
+// all remaining Cells. It is strictly a soft ordering preference: downstream
+// checks still enforce eligibility, Sticky-only, admission, and max_main_sessions.
+func orderCellCandidatesWithAffinity(rows []Account, preferredIDs []int64) []Account {
+	if len(preferredIDs) == 0 || len(rows) <= 1 {
+		return rows
+	}
+	rank := make(map[int64]int, len(preferredIDs))
+	for i, id := range preferredIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := rank[id]; !exists {
+			rank[id] = i
+		}
+	}
+	if len(rank) == 0 {
+		return rows
+	}
+	preferred := make([]Account, 0, len(rank))
+	others := make([]Account, 0, len(rows))
+	for _, row := range rows {
+		if _, ok := rank[row.ID]; ok {
+			preferred = append(preferred, row)
+		} else {
+			others = append(others, row)
+		}
+	}
+	if len(preferred) == 0 {
+		return rows
+	}
+	sort.SliceStable(preferred, func(i, j int) bool {
+		return rank[preferred[i].ID] < rank[preferred[j].ID]
+	})
+	ordered := make([]Account, 0, len(rows))
+	ordered = append(ordered, preferred...)
+	ordered = append(ordered, others...)
+	return ordered
 }
 func (s *GatewayService) cellAccount(ctx context.Context, id int64) (*Account, error) {
 	if s.accountRepo != nil {
@@ -382,6 +452,14 @@ func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, 
 			if err != nil {
 				return nil, ErrCellUnavailable
 			}
+			if affinityStore, ok := s.cellPins.(CellTenantAffinityStore); ok && k.Group > 0 && k.User > 0 {
+				preferredIDs, affErr := affinityStore.TenantAffinityCells(ctx, k.Group, k.User)
+				if affErr != nil {
+					slog.Warn("cell_tenant_affinity_lookup_failed", "group_id", k.Group, "user_id", k.User, "error", affErr)
+				} else if len(preferredIDs) > 0 {
+					rows = orderCellCandidatesWithAffinity(rows, preferredIDs)
+				}
+			}
 			healthy := false
 			for i := range rows {
 				a := &rows[i]
@@ -390,7 +468,7 @@ func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, 
 						continue
 					}
 				}
-				if !s.eligibleCell(ctx, k, a, model) {
+				if !s.eligibleCell(ctx, k, a, model, post.StickyPolicy) {
 					continue
 				}
 				// Candidate snapshots deliberately omit some target identity fields.
@@ -399,7 +477,7 @@ func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, 
 				if err != nil {
 					return nil, err
 				}
-				if !s.eligibleCell(ctx, k, latest, model) {
+				if !s.eligibleCell(ctx, k, latest, model, post.StickyPolicy) {
 					continue
 				}
 				admitted, err := s.cellPins.Admitted(ctx, latest.ID, cellTarget(latest))

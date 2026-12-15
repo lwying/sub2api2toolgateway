@@ -50,6 +50,16 @@ func mergeCellProjection(id int64, extra, patch map[string]any, actor, operation
 			extra[key] = value
 		}
 	}
+	if quota, ok := extra["quota_snapshot"].(map[string]any); ok && quota != nil {
+		acc := &service.Account{ID: id, Extra: extra}
+		if acc.CellStickyOnly(time.Now().UTC(), nil) {
+			extra["sticky_only_active"] = true
+		} else {
+			delete(extra, "sticky_only_active")
+		}
+	} else {
+		delete(extra, "sticky_only_active")
+	}
 	to, reason := service.CellLifecycleState(extra)
 	if from == to && oldReason == reason {
 		return nil

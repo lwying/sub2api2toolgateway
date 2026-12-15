@@ -53,20 +53,25 @@ type ToolGatewaySyncCellInput struct {
 	Concurrency              int            `json:"concurrency,omitempty"`
 	MaxScopes                int            `json:"max_scopes,omitempty"`
 	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
-	Schedulable              *bool          `json:"schedulable,omitempty"`
-	Reason                   string         `json:"reason,omitempty"`
-	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
+	Schedulable            *bool    `json:"schedulable,omitempty"`
+	Reason                 string   `json:"reason,omitempty"`
+	FreshEmptyVolume       bool     `json:"fresh_empty_volume,omitempty"`
+	NonResidentialTest     *bool    `json:"non_residential_test,omitempty"`
+	StickyOnlyEnterPercent *float64 `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent  *float64 `json:"sticky_only_exit_percent,omitempty"`
 }
 
 type ToolGatewaySyncInput struct {
-	ControlBaseURL   string                     `json:"control_base_url,omitempty"`
-	NodeControlToken string                     `json:"node_control_token,omitempty"`
-	SnapshotOnly     bool                       `json:"snapshot_only,omitempty"`
-	SchemaVersion    int                        `json:"schema_version"`
-	NodeID           string                     `json:"node_id"`
-	IngressBaseURL   string                     `json:"ingress_base_url"`
-	TargetGroupID    int64                      `json:"target_group_id"`
-	Cells            []ToolGatewaySyncCellInput `json:"cells"`
+	ControlBaseURL         string                     `json:"control_base_url,omitempty"`
+	NodeControlToken       string                     `json:"node_control_token,omitempty"`
+	SnapshotOnly           bool                       `json:"snapshot_only,omitempty"`
+	SchemaVersion          int                        `json:"schema_version"`
+	NodeID                 string                     `json:"node_id"`
+	IngressBaseURL         string                     `json:"ingress_base_url"`
+	TargetGroupID          int64                      `json:"target_group_id"`
+	StickyOnlyEnterPercent *float64                   `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent  *float64                   `json:"sticky_only_exit_percent,omitempty"`
+	Cells                  []ToolGatewaySyncCellInput `json:"cells"`
 }
 
 type ToolGatewaySyncItemResult struct {
@@ -175,6 +180,10 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 		return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", fmt.Sprintf("cells must contain between 1 and %d items", maxToolGatewaySyncBatchSize))
 	}
 
+	if err := ValidateCellStickyThresholds(input.StickyOnlyEnterPercent, input.StickyOnlyExitPercent); err != nil {
+		return nil, err
+	}
+
 	seenCells := make(map[string]struct{}, len(input.Cells))
 	for _, c := range input.Cells {
 		cellID, err := validateToolGatewaySyncIdentifier("cell_id", c.CellID)
@@ -190,6 +199,17 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 		}
 		if c.MaxScopes > 0 && c.MaxMainSessions > c.MaxScopes {
 			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "max_main_sessions must not exceed max_scopes")
+		}
+		effEnter := c.StickyOnlyEnterPercent
+		if effEnter == nil {
+			effEnter = input.StickyOnlyEnterPercent
+		}
+		effExit := c.StickyOnlyExitPercent
+		if effExit == nil {
+			effExit = input.StickyOnlyExitPercent
+		}
+		if err := ValidateCellStickyThresholds(effEnter, effExit); err != nil {
+			return nil, err
 		}
 	}
 
@@ -248,6 +268,14 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 		c.Reason = strings.TrimSpace(c.Reason)
 		if utf8.RuneCountInString(c.Reason) > 256 {
 			c.Reason = string([]rune(c.Reason)[:256])
+		}
+		if c.StickyOnlyEnterPercent == nil && input.StickyOnlyEnterPercent != nil {
+			v := *input.StickyOnlyEnterPercent
+			c.StickyOnlyEnterPercent = &v
+		}
+		if c.StickyOnlyExitPercent == nil && input.StickyOnlyExitPercent != nil {
+			v := *input.StickyOnlyExitPercent
+			c.StickyOnlyExitPercent = &v
 		}
 		if c.APIKey != "" && cipher == nil {
 			var err error

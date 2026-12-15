@@ -276,7 +276,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 
 	accountCols := []string{
 		"platform", "type", "tool_gateway_mode", "cell_id", "base_url",
-		"has_plain_key", "has_sealed_creds", "target_digest", "group_ids",
+		"has_plain_key", "has_sealed_creds", "target_digest", "group_ids", "non_residential_test_login",
 	}
 
 	t.Run("succeeds for plaintext account", func(t *testing.T) {
@@ -288,7 +288,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(101)).
 			WillReturnRows(sqlmock.NewRows(accountCols).AddRow(
 				service.PlatformAnthropic, service.AccountTypeAPIKey, true, "cell-01", "https://node.example",
-				true, false, digestA, "{5}",
+				true, false, digestA, "{5}", false,
 			))
 		mock.ExpectQuery("SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id = \\$1 FOR UPDATE").
 			WithArgs(int64(101)).
@@ -322,7 +322,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(102)).
 			WillReturnRows(sqlmock.NewRows(accountCols).AddRow(
 				service.PlatformAnthropic, service.AccountTypeAPIKey, true, "cell-02", "https://node.example",
-				false, true, digestA, "{5}",
+				false, true, digestA, "{5}", false,
 			))
 		mock.ExpectQuery("SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id = \\$1 FOR UPDATE").
 			WithArgs(int64(102)).
@@ -352,7 +352,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(103)).
 			WillReturnRows(sqlmock.NewRows(accountCols).AddRow(
 				service.PlatformAnthropic, service.AccountTypeAPIKey, true, "cell-03", "https://node.example",
-				false, true, digestA, "{5}",
+				false, true, digestA, "{5}", false,
 			))
 		mock.ExpectQuery("SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id = \\$1 FOR UPDATE").
 			WithArgs(int64(103)).
@@ -381,7 +381,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(104)).
 			WillReturnRows(sqlmock.NewRows(accountCols).AddRow(
 				service.PlatformAnthropic, service.AccountTypeAPIKey, true, "cell-04", "https://node.example",
-				false, true, digestB, "{5}",
+				false, true, digestB, "{5}", false,
 			))
 		mock.ExpectQuery("SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id = \\$1 FOR UPDATE").
 			WithArgs(int64(104)).
@@ -410,7 +410,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(105)).
 			WillReturnRows(sqlmock.NewRows(accountCols).AddRow(
 				service.PlatformAnthropic, service.AccountTypeAPIKey, true, "cell-05", "https://node.example",
-				false, true, digestA, "{5}",
+				false, true, digestA, "{5}", false,
 			))
 		mock.ExpectQuery("SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id = \\$1 FOR UPDATE").
 			WithArgs(int64(105)).
@@ -504,7 +504,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 			mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(200)).
 				WillReturnRows(sqlmock.NewRows(accountCols).AddRow(
 					tc.platform, tc.accountType, tc.toolGatewayMode, tc.cellID, tc.baseURL,
-					tc.hasPlain, tc.hasSealed, tc.digest, "{}",
+					tc.hasPlain, tc.hasSealed, tc.digest, "{}", false,
 				))
 			mock.ExpectRollback()
 

@@ -47,11 +47,11 @@ func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
 	if !a.CellNodeSchedulable() && (!p.canCheckCooldownException() || !IsCellContinuationSyncReasonAllowed(a.CellNodeReason())) {
 		return false
 	}
-	health, _ := a.Extra["upstream_health"].(map[string]any)
-	identity := a.GetExtraString("identity_state")
-	if identity == "" {
-		identity, _ = health["identity_state"].(string)
+	if a.CellDuplicateSubjectConflict() || a.CellNonResidentialTestBlocked() {
+		return false
 	}
+	health, _ := a.Extra["upstream_health"].(map[string]any)
+	identity := a.cellIdentityState()
 	switch identity {
 	case "identity_changed", "duplicate_subject", "signed_out":
 		return false
@@ -59,7 +59,7 @@ func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
 	if health["state"] == "action_required" || a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
 		return false
 	}
-	if p.New && health["sticky_only"] == true {
+	if p.New && a.CellStickyOnly(now, p.StickyPolicy) {
 		return false
 	}
 	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {

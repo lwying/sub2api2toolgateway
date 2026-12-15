@@ -1008,15 +1008,31 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 	if !a.IsToolGateway() {
 		return nil
 	}
+	now := time.Now()
+	health := a.CellPublicSnapshot("upstream_health")
+	stickyNow := a.CellStickyOnly(now, nil)
+	if health != nil {
+		health["sticky_only"] = stickyNow
+	} else if stickyNow {
+		health = map[string]any{"state": "available", "sticky_only": true}
+	}
+	identityState := service.CellSafeCode(a.GetExtraString("identity_state"))
+	if a.CellDuplicateSubjectConflict() && (identityState == "" || identityState == "ready") {
+		identityState = "duplicate_subject"
+	}
+	nodeReason := service.CellSafeCode(a.CellNodeReason())
+	if a.CellNonResidentialTestBlocked() && nodeReason == "" {
+		nodeReason = service.CellNonResidentialTestProdReason
+	}
 	return &CellAccountProjection{
 		NodeSchedulable:    a.CellNodeSchedulable(),
-		NodeReason:         service.CellSafeCode(a.CellNodeReason()),
+		NodeReason:         nodeReason,
 		CellAuthMode:       service.CellSafeCode(a.GetExtraString("auth_mode")),
 		SubscriptionType:   service.CellSafeCode(a.GetExtraString("subscription_type")),
 		LoginExpiresAt:     service.CellSafeCode(a.GetExtraString("login_expires_at")),
-		IdentityState:      service.CellSafeCode(a.GetExtraString("identity_state")),
+		IdentityState:      identityState,
 		RouteAuthFailed:    a.CellRouteAuthFailed(),
-		CellUpstreamHealth: a.CellPublicSnapshot("upstream_health"),
+		CellUpstreamHealth: health,
 		CellQuotaSnapshot:  a.CellPublicSnapshot("quota_snapshot"),
 		CellResetCredits:   a.CellPublicSnapshot("reset_credits"),
 	}

@@ -45,8 +45,23 @@ func (c ToolGatewaySyncCellInput) Projection() map[string]any {
 	}
 	for key, value := range map[string]*string{"auth_mode": c.AuthMode, "subscription_type": c.SubscriptionType, "login_expires_at": c.LoginExpiresAt, "subject_hash": c.SubjectHash, "identity_state": c.IdentityState} {
 		if value != nil {
-			patch[key] = CellSafeCode(*value)
+			safe := CellSafeCode(*value)
+			if key == "subject_hash" {
+				if normalized := NormalizeCellSubjectHash(safe); normalized != "" {
+					safe = normalized
+				}
+			}
+			patch[key] = safe
 		}
+	}
+	if c.NonResidentialTest != nil {
+		patch["non_residential_test"] = *c.NonResidentialTest
+	}
+	if c.StickyOnlyEnterPercent != nil {
+		patch["sticky_only_enter_percent"] = *c.StickyOnlyEnterPercent
+	}
+	if c.StickyOnlyExitPercent != nil {
+		patch["sticky_only_exit_percent"] = *c.StickyOnlyExitPercent
 	}
 	if c.LoginExpiresSupported != nil {
 		patch["login_expires_supported"] = *c.LoginExpiresSupported
@@ -154,11 +169,13 @@ func (a *Account) CellStateAndReason(now time.Time) (string, string) {
 	if a.CellRouteAuthFailed() {
 		return "route_auth_failed", "cell_key"
 	}
-	identity := a.GetExtraString("identity_state")
-	if identity == "" {
-		health, _ := a.Extra["upstream_health"].(map[string]any)
-		identity, _ = health["identity_state"].(string)
+	if a.CellDuplicateSubjectConflict() {
+		return "duplicate_subject", CellDuplicateSubjectReason
 	}
+	if a.CellNonResidentialTestBlocked() {
+		return "node_unschedulable", CellNonResidentialTestProdReason
+	}
+	identity := a.cellIdentityState()
 	switch identity {
 	case "identity_changed", "duplicate_subject", "signed_out":
 		return identity, identity
@@ -172,7 +189,7 @@ func (a *Account) CellStateAndReason(now time.Time) (string, string) {
 		return "cooldown", CellSafeCode(reason)
 	case !a.CellNodeSchedulable():
 		return "node_unschedulable", CellSafeCode(a.CellNodeReason())
-	case health["sticky_only"] == true:
+	case a.CellStickyOnly(now, nil):
 		return "sticky_only", "sticky_only"
 	}
 	return "available", ""
@@ -194,7 +211,7 @@ func CellLifecycleState(extra map[string]any) (state, reason string) {
 		state += "+node_unschedulable"
 		reason = CellSafeCode(a.CellNodeReason())
 	}
-	if health["sticky_only"] == true && state != "sticky_only" {
+	if a.CellStickyOnly(now, nil) && state != "sticky_only" {
 		state += "+sticky_only"
 	}
 	models, _ := health["model_cooldowns"].(map[string]any)
@@ -226,4 +243,7 @@ var CellManagedExtraKeys = []string{
 	"revision", "observed_at", "auth_mode", "subscription_type", "login_expires_at", "login_expires_supported",
 	"subject_hash", "identity_state", "upstream_health", "quota_snapshot", "reset_credits",
 	"route_auth_failed", "route_auth_failed_at", "state_transitions",
+	"non_residential_test", "non_residential_test_blocked",
+	"duplicate_subject_conflict", "duplicate_subject_conflict_at", "duplicate_subject_conflict_reason",
+	"sticky_only_active",
 }

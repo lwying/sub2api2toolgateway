@@ -33,13 +33,14 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var platform string
-	if err = tx.QueryRowContext(ctx, `SELECT platform FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, b.TargetGroupID).Scan(&platform); err != nil {
+	var platform, groupName, groupDesc string
+	if err = tx.QueryRowContext(ctx, `SELECT platform, name, coalesce(description,'') FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, b.TargetGroupID).Scan(&platform, &groupName, &groupDesc); err != nil {
 		return nil, err
 	}
 	if platform != service.PlatformAnthropic {
 		return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_GROUP", "Anthropic group required")
 	}
+	isProdGroup := service.IsToolGatewayProductionGroup(groupName, groupDesc)
 	var mixed bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_groups g JOIN accounts a ON a.id=g.account_id WHERE g.group_id=$1 AND a.deleted_at IS NULL AND NOT `+sqlCellMember+`)`, b.TargetGroupID).Scan(&mixed); err != nil {
 		return nil, err
@@ -53,12 +54,14 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 		order[i] = i
 	}
 	sort.Slice(order, func(i, j int) bool { return b.Cells[order[i]].CellID < b.Cells[order[j]].CellID })
+	var affectedSubjectHashes []string
 	for _, i := range order {
-		item, err := applySyncCell(ctx, tx, b, b.Cells[i], cipher)
+		item, hashes, err := applySyncCellWithGroupPolicy(ctx, tx, b, b.Cells[i], cipher, isProdGroup)
 		if err != nil {
 			return nil, err
 		}
 		result.Items[i] = item
+		affectedSubjectHashes = append(affectedSubjectHashes, hashes...)
 		switch item.Action {
 		case "created":
 			result.Created++
@@ -68,18 +71,38 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 			result.Skipped++
 		}
 	}
+	var reconciledIDs []int64
+	if len(affectedSubjectHashes) > 0 {
+		reconciledIDs, err = reconcileCellSubjectConflicts(ctx, tx, affectedSubjectHashes, result)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	syncedIDs := make(map[int64]struct{}, len(result.Items)+len(reconciledIDs))
 	for _, item := range result.Items {
 		if !item.Stale && (item.Action == "created" || item.Action == "updated") {
+			syncedIDs[item.AccountID] = struct{}{}
 			r.syncSchedulerAccountSnapshot(ctx, item.AccountID)
+		}
+	}
+	for _, id := range reconciledIDs {
+		if _, done := syncedIDs[id]; !done {
+			syncedIDs[id] = struct{}{}
+			r.syncSchedulerAccountSnapshot(ctx, id)
 		}
 	}
 	return result, nil
 }
 
 func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncInput, c service.ToolGatewaySyncCellInput, cipher service.SecretEncryptor) (service.ToolGatewaySyncItemResult, error) {
+	out, _, err := applySyncCellWithGroupPolicy(ctx, tx, b, c, cipher, true)
+	return out, err
+}
+
+func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncInput, c service.ToolGatewaySyncCellInput, cipher service.SecretEncryptor, isProdGroup bool) (service.ToolGatewaySyncItemResult, []string, error) {
 	out := service.ToolGatewaySyncItemResult{CellID: c.CellID}
 	if b.SnapshotOnly {
 		c.APIKey = ""
@@ -91,16 +114,16 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 	// Look up ONLY the two candidate keys. The second branch includes legacy manual Cells.
 	var reserved bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts a WHERE a.deleted_at IS NULL AND a.extra->>'node_id'=$1 AND a.extra->>'cell_id'=$2 AND NOT `+sqlCellMember+`)`, b.NodeID, c.CellID).Scan(&reserved); err != nil {
-		return out, err
+		return out, nil, err
 	}
 	if reserved {
-		return out, conflict()
+		return out, nil, conflict()
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.name,coalesce(a.extra->>'node_id',''),coalesce(a.credentials->>'base_url',''),tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($4),a.schedulable,a.extra,ARRAY(SELECT old.group_id FROM account_groups old WHERE old.account_id=a.id ORDER BY old.group_id)::text,coalesce(a.credentials->>'cell_target_digest',''),a.credentials ? 'cell_key_ciphertext',coalesce(a.credentials->>'cell_key_sha256',encode(sha256(convert_to(a.credentials->>'api_key','UTF8')),'hex'),''),EXISTS(SELECT 1 FROM account_groups g WHERE g.account_id=a.id AND g.group_id=$3),
 		(a.auto_pause_on_expired AND a.expires_at IS NOT NULL AND a.expires_at <= now())
 		FROM accounts a WHERE a.deleted_at IS NULL AND `+sqlCellMember+` AND a.extra->>'cell_id'=$1 AND (a.extra->>'node_id'=$2 OR tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($4)) ORDER BY a.id FOR UPDATE OF a`, c.CellID, b.NodeID, b.TargetGroupID, b.IngressBaseURL)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	var node, origin, digest string
 	var oldGroups pq.Int64Array
@@ -111,33 +134,34 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		matches++
 		if err = rows.Scan(&out.AccountID, &out.Name, &node, &origin, &sameOrigin, &adminSchedulable, &rawExtra, &oldGroups, &digest, &sealed, &out.KeySHA256, &member, &pausedOnExpiry); err != nil {
 			_ = rows.Close()
-			return out, err
+			return out, nil, err
 		}
 	}
 	if err = rows.Err(); err != nil {
 		_ = rows.Close()
-		return out, err
+		return out, nil, err
 	}
 	_ = rows.Close()
 	if matches > 1 || matches == 1 && ((node != "" && node != b.NodeID) || !sameOrigin) {
-		return out, conflict()
+		return out, nil, conflict()
 	}
 	if c.APIKey == "" && (matches == 0 || node == "") {
 		out.AccountID = 0
 		out.KeySHA256 = ""
 		out.Action = "skipped_unregistered"
-		return out, nil
+		return out, nil, nil
 	}
 	if c.APIKey == "" && !member {
-		return out, conflict()
+		return out, nil, conflict()
 	}
 	extra := map[string]any{}
 	if matches > 0 {
 		if err := decodeCellExtra(rawExtra, &extra); err != nil {
-			return out, err
+			return out, nil, err
 		}
 	}
 	current := &service.Account{Extra: extra}
+	oldSubjectHash := current.CellSubjectHash()
 	_, hasNodeSchedulable := extra["node_schedulable"]
 	legacyReason := current.GetExtraString("sync_reason")
 	legacyNodePause := matches > 0 && !adminSchedulable && !hasNodeSchedulable &&
@@ -156,7 +180,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 			out.Action = "updated"
 			out.Schedulable = *c.Schedulable
 		}
-		return out, nil
+		return out, nil, nil
 	}
 	patch := c.Projection()
 	if enabled, ok := patch["node_schedulable"].(bool); ok {
@@ -174,7 +198,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 	var targetDigestBytes []byte
 	if c.APIKey != "" {
 		if cipher == nil {
-			return out, errors.New("missing Cell credential encryption")
+			return out, nil, errors.New("missing Cell credential encryption")
 		}
 		if matches == 0 {
 			origin = b.IngressBaseURL
@@ -187,7 +211,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		if !sealed || target != digest || keyChanged {
 			encrypted, e := cipher.Encrypt(c.APIKey)
 			if e != nil {
-				return out, errors.New("could not seal Cell credential")
+				return out, nil, errors.New("could not seal Cell credential")
 			}
 			out.KeySHA256 = verifiedKeyHash
 			maps.Copy(cred, map[string]any{"cell_key_sha256": verifiedKeyHash, "base_url": origin, "cell_key_ciphertext": encrypted, "cell_target_digest": target})
@@ -222,18 +246,64 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		}
 		dropOlderCellSnapshots(extra, patch, false)
 	}
+	// Reject non_residential_test login Cells in production groups (RC-05):
+	// persist non_residential_test in extra, force unschedulable with clear
+	// reason code, and never auto-admit into production groups.
+	effNonResTest, _ := extra["non_residential_test"].(bool)
+	if v, ok := patch["non_residential_test"].(bool); ok {
+		effNonResTest = v
+	}
+	effAuthMode := current.GetExtraString("auth_mode")
+	if v, ok := patch["auth_mode"].(string); ok {
+		effAuthMode = v
+	}
+	blockedNonResProd := isProdGroup && effNonResTest && effAuthMode != "env"
+	if blockedNonResProd {
+		patch["non_residential_test_blocked"] = true
+		patch["node_reason"] = service.CellNonResidentialTestProdReason
+		patch["sync_reason"] = service.CellNonResidentialTestProdReason
+		adminSchedulable = false
+		out.Schedulable = false
+		out.Message = service.CellNonResidentialTestProdReason
+	} else if current.CellNonResidentialTestBlocked() {
+		patch["non_residential_test_blocked"] = nil
+	}
+	// If a previously conflict-paused Cell rebounds to a different subject_hash
+	// (or drops its subject_hash), clear its old conflict flag cleanly.
+	effSubjectHash := oldSubjectHash
+	if rawSubj, exists := patch["subject_hash"]; exists {
+		if rawSubj == nil {
+			effSubjectHash = ""
+		} else if s, ok := rawSubj.(string); ok {
+			effSubjectHash = service.NormalizeCellSubjectHash(s)
+		}
+	}
+	if current.CellDuplicateSubjectConflict() && oldSubjectHash != effSubjectHash {
+		patch["duplicate_subject_conflict"] = nil
+		patch["duplicate_subject_conflict_reason"] = nil
+		patch["duplicate_subject_conflict_at"] = nil
+		if !pausedOnExpiry && !blockedNonResProd {
+			adminSchedulable = true
+		}
+	}
 	credJSON, _ := json.Marshal(cred)
 	transition := mergeCellProjection(out.AccountID, extra, patch, "nodeadm", c.OperationID)
 	extraJSON, err := json.Marshal(extra)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	if matches == 0 {
 		out.Action = "created"
 		out.Name = c.Name
-		err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency)
-			VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4) RETURNING id`,
-			out.Name, string(credJSON), string(extraJSON), max(1, c.Concurrency)).Scan(&out.AccountID)
+		if blockedNonResProd {
+			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency,schedulable)
+				VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4,false) RETURNING id`,
+				out.Name, string(credJSON), string(extraJSON), max(1, c.Concurrency)).Scan(&out.AccountID)
+		} else {
+			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency)
+				VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4) RETURNING id`,
+				out.Name, string(credJSON), string(extraJSON), max(1, c.Concurrency)).Scan(&out.AccountID)
+		}
 	} else {
 		out.Action = "updated"
 		if c.APIKey != "" {
@@ -252,7 +322,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 			_, err = tx.ExecContext(ctx, `INSERT INTO account_groups(account_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, out.AccountID, b.TargetGroupID)
 		}
 	}
-	if err == nil && matches == 0 && !b.SnapshotOnly && c.APIKey != "" && c.FreshEmptyVolume && len(targetDigestBytes) == 32 {
+	if err == nil && !blockedNonResProd && matches == 0 && !b.SnapshotOnly && c.APIKey != "" && c.FreshEmptyVolume && len(targetDigestBytes) == 32 {
 		var res sql.Result
 		res, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_cell_admissions(account_id, target_digest) VALUES ($1, $2) ON CONFLICT DO NOTHING`, out.AccountID, targetDigestBytes)
 		if err == nil {
@@ -277,12 +347,19 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 	if err != nil {
 		var pg interface{ SQLState() string }
 		if errors.As(err, &pg) && pg.SQLState() == "23505" {
-			return out, conflict()
+			return out, nil, conflict()
 		}
-		return out, err
+		return out, nil, err
 	}
 	err = enqueueSchedulerOutbox(ctx, tx, service.SchedulerOutboxEventAccountChanged, &out.AccountID, nil, buildSchedulerGroupPayload(append(oldGroups, b.TargetGroupID)))
-	return out, err
+	var hashes []string
+	if oldSubjectHash != "" {
+		hashes = append(hashes, oldSubjectHash)
+	}
+	if effSubjectHash != "" && effSubjectHash != oldSubjectHash {
+		hashes = append(hashes, effSubjectHash)
+	}
+	return out, hashes, err
 }
 
 func decodeCellExtra(raw []byte, into *map[string]any) error {

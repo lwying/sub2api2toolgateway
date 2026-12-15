@@ -96,15 +96,16 @@ func (r *accountRepository) AdmitToolGatewayCell(parent context.Context, account
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		platform        string
-		accountType     string
-		toolGatewayMode bool
-		cellID          string
-		baseURL         string
-		hasPlainKey     bool
-		hasSealedCreds  bool
-		targetDigest    []byte
-		groupIDs        pq.Int64Array
+		platform               string
+		accountType            string
+		toolGatewayMode        bool
+		cellID                 string
+		baseURL                string
+		hasPlainKey            bool
+		hasSealedCreds         bool
+		targetDigest           []byte
+		groupIDs               pq.Int64Array
+		nonResidentialTestFlag bool
 	)
 	err = tx.QueryRowContext(ctx, `SELECT
 			a.platform,
@@ -120,7 +121,8 @@ func (r *accountRepository) AdmitToolGatewayCell(parent context.Context, account
 				false
 			),
 			tool_gateway_target_digest(a.credentials, a.extra),
-			ARRAY(SELECT g.group_id FROM account_groups g WHERE g.account_id = a.id ORDER BY g.group_id)::text
+			ARRAY(SELECT g.group_id FROM account_groups g WHERE g.account_id = a.id ORDER BY g.group_id)::text,
+			(COALESCE((a.extra->>'non_residential_test')::boolean, false) AND COALESCE(a.extra->>'auth_mode', '') <> 'env')
 		FROM accounts a
 		WHERE a.id = $1 AND a.deleted_at IS NULL
 		FOR UPDATE`, accountID).Scan(
@@ -133,6 +135,7 @@ func (r *accountRepository) AdmitToolGatewayCell(parent context.Context, account
 		&hasSealedCreds,
 		&targetDigest,
 		&groupIDs,
+		&nonResidentialTestFlag,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, infraerrors.NotFound("ACCOUNT_NOT_FOUND", "Account not found")
@@ -142,6 +145,31 @@ func (r *accountRepository) AdmitToolGatewayCell(parent context.Context, account
 	}
 	if platform != service.PlatformAnthropic || accountType != service.AccountTypeAPIKey || !toolGatewayMode {
 		return nil, infraerrors.BadRequest("NOT_TOOL_GATEWAY_ACCOUNT", "Account is not a ToolGateway Cell account")
+	}
+	if nonResidentialTestFlag {
+		gRows, gErr := tx.QueryContext(ctx, `SELECT g.name, COALESCE(g.description, '')
+			FROM groups g
+			JOIN account_groups ag ON ag.group_id = g.id
+			WHERE ag.account_id = $1 AND g.deleted_at IS NULL`, accountID)
+		if gErr != nil {
+			return nil, gErr
+		}
+		for gRows.Next() {
+			var gName, gDesc string
+			if scanErr := gRows.Scan(&gName, &gDesc); scanErr != nil {
+				_ = gRows.Close()
+				return nil, scanErr
+			}
+			if service.IsToolGatewayProductionGroup(gName, gDesc) {
+				_ = gRows.Close()
+				return nil, infraerrors.BadRequest("NON_RESIDENTIAL_TEST_IN_PROD_GROUP", "non-residential test login Cell cannot be admitted into a production group")
+			}
+		}
+		if rowsErr := gRows.Err(); rowsErr != nil {
+			_ = gRows.Close()
+			return nil, rowsErr
+		}
+		_ = gRows.Close()
 	}
 	cellID = strings.TrimSpace(cellID)
 	if cellID == "" {

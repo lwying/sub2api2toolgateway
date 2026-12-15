@@ -33,7 +33,8 @@ type CellPost struct {
 	Fence                  string
 	CountOnly              bool
 	New                    bool
-	SideRequest            bool // A stateless request selected before a session binding exists.
+	SideRequest            bool              // A stateless request selected before a session binding exists.
+	StickyPolicy           *CellStickyPolicy // Optional group-level Sticky-only policy resolved by GatewayService.
 }
 
 func (p CellPost) canCheckCooldownException() bool {
@@ -61,4 +62,12 @@ type CellPinStore interface {
 	GroupMode(context.Context, int64, string) (CellGroupMode, error)
 	CellIDs(context.Context, int64) ([]int64, error)
 	Prune(context.Context) error
+}
+
+// CellTenantAffinityStore is an optional extension of CellPinStore that returns
+// preferred Cell account IDs for (group_id, user_id) based on active
+// tool_gateway_run_holds and recent unexpired tool_gateway_session_bindings
+// (zero PostgreSQL schema migrations).
+type CellTenantAffinityStore interface {
+	TenantAffinityCells(ctx context.Context, groupID, userID int64) ([]int64, error)
 }
