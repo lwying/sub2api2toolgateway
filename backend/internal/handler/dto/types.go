@@ -212,6 +212,7 @@ type AdminGroup struct {
 
 type CellAccountProjection struct {
 	NodeSchedulable    bool           `json:"node_schedulable"`
+	CellAdmitted       bool           `json:"cell_admitted"`
 	NodeReason         string         `json:"node_reason,omitempty"`
 	CellAuthMode       string         `json:"cell_auth_mode,omitempty"`
 	SubscriptionType   string         `json:"subscription_type,omitempty"`

@@ -1352,6 +1352,7 @@ export interface Account {
   schedulable: boolean
   node_schedulable?: boolean
   node_reason?: string
+  cell_admitted?: boolean
   cell_auth_mode?: 'login' | 'env' | string
   subscription_type?: string
   login_expires_at?: string | null

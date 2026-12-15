@@ -80,6 +80,45 @@ describe('AccountStatusIndicator', () => {
     wrapper.unmount()
   })
 
+  it('shows pending admission badge with tooltip and emits admit-cell on click when cell_admitted is false', async () => {
+    const account = makeAccount({
+      id: 77,
+      name: 'tg-cell-01',
+      platform: 'anthropic',
+      type: 'apikey',
+      extra: { tool_gateway_mode: true },
+      node_schedulable: true,
+      cell_admitted: false,
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+
+    const admitBtn = wrapper.findAll('button').find(b => b.text().includes('admin.accounts.toolGatewayCell.pendingAdmission'))
+    expect(admitBtn).toBeDefined()
+    expect(admitBtn!.classes()).toContain('badge-warning')
+    expect(admitBtn!.attributes('title')).toBe('admin.accounts.toolGatewayCell.pendingAdmissionHint')
+    expect(wrapper.text()).toContain('admin.accounts.toolGatewayCell.pendingAdmissionHint')
+    expect(wrapper.text()).not.toContain('admin.accounts.toolGatewayCell.admitted')
+
+    await admitBtn!.trigger('click')
+    const emitted = wrapper.emitted('admit-cell')
+    expect(emitted).toBeTruthy()
+    expect(emitted![0][0]).toMatchObject({ id: 77, name: 'tg-cell-01' })
+
+    await wrapper.setProps({ account: { ...account, cell_admitted: true } })
+    expect(wrapper.text()).toContain('admin.accounts.toolGatewayCell.admitted')
+    expect(wrapper.text()).not.toContain('admin.accounts.toolGatewayCell.pendingAdmission')
+    wrapper.unmount()
+  })
+
+  it('does not show cell admission badges for ordinary accounts without cell_admitted', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ id: 88, platform: 'anthropic', type: 'apikey' }) }
+    })
+    expect(wrapper.text()).not.toContain('admin.accounts.toolGatewayCell.pendingAdmission')
+    expect(wrapper.text()).not.toContain('admin.accounts.toolGatewayCell.admitted')
+    wrapper.unmount()
+  })
+
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

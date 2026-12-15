@@ -14,7 +14,7 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 	}
 	out = make(map[string]any, len(in))
 	for k, v := range in {
-		if k == "node_control_token" {
+		if k == "node_control_token" || k == "cell_key_ciphertext" || k == "cell_target_digest" || k == "cell_key_sha256" {
 			continue
 		}
 		if service.IsSensitiveCredentialKey(k) {

@@ -1029,7 +1029,7 @@ func redactCellAccountExtra(extra map[string]any) map[string]any {
 		case "subject_hash", "node_control_token", "email", "account_email":
 			continue
 		case "upstream_health", "quota_snapshot", "reset_credits", "auth_mode", "identity_state", "subscription_type",
-			"login_expires_at", "node_schedulable", "node_reason", "route_auth_failed":
+			"login_expires_at", "node_schedulable", "node_reason", "route_auth_failed", "cell_admitted":
 			continue // Exposed through the explicit read-only Cell projection.
 		case "sync_reason":
 			reason, _ := value.(string)

@@ -83,6 +83,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 	out := service.ToolGatewaySyncItemResult{CellID: c.CellID}
 	if b.SnapshotOnly {
 		c.APIKey = ""
+		c.FreshEmptyVolume = false
 	}
 	conflict := func() error {
 		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", "conflicting Cell identity or group; reconcile before registration")
@@ -170,6 +171,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		cred["control_base_url"] = b.ControlBaseURL
 		cred["node_control_token"] = b.NodeControlToken
 	}
+	var targetDigestBytes []byte
 	if c.APIKey != "" {
 		if cipher == nil {
 			return out, errors.New("missing Cell credential encryption")
@@ -178,6 +180,7 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 			origin = b.IngressBaseURL
 		}
 		target := service.CellTargetDigest(origin, c.CellID, c.APIKey)
+		targetDigestBytes, _ = hex.DecodeString(target)
 		ksum := sha256.Sum256([]byte(c.APIKey))
 		verifiedKeyHash := hex.EncodeToString(ksum[:])
 		keyChanged := out.KeySHA256 != verifiedKeyHash
@@ -247,6 +250,15 @@ func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncIn
 		_, err = tx.ExecContext(ctx, `DELETE FROM account_groups WHERE account_id=$1 AND group_id<>$2`, out.AccountID, b.TargetGroupID)
 		if err == nil {
 			_, err = tx.ExecContext(ctx, `INSERT INTO account_groups(account_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, out.AccountID, b.TargetGroupID)
+		}
+	}
+	if err == nil && matches == 0 && !b.SnapshotOnly && c.APIKey != "" && c.FreshEmptyVolume && len(targetDigestBytes) == 32 {
+		var res sql.Result
+		res, err = tx.ExecContext(ctx, `INSERT INTO tool_gateway_cell_admissions(account_id, target_digest) VALUES ($1, $2) ON CONFLICT DO NOTHING`, out.AccountID, targetDigestBytes)
+		if err == nil {
+			if affected, affErr := res.RowsAffected(); affErr == nil && affected > 0 {
+				out.Admitted = true
+			}
 		}
 	}
 	if err == nil && transition != nil {

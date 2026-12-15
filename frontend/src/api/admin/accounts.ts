@@ -728,6 +728,7 @@ export interface ToolGatewaySyncCellInput {
   concurrency?: number
   schedulable?: boolean
   reason?: string
+  fresh_empty_volume?: boolean
 }
 
 export interface ToolGatewaySyncInput {
@@ -743,6 +744,7 @@ export interface ToolGatewaySyncItemResult {
   account_id?: number
   name?: string
   schedulable: boolean
+  admitted?: boolean
   action: 'created' | 'updated' | 'skipped_unregistered' | string
   credential_updated?: boolean
   message?: string
@@ -756,8 +758,24 @@ export interface ToolGatewaySyncResult {
   items: ToolGatewaySyncItemResult[]
 }
 
+export interface AdmitToolGatewayCellResult {
+  account_id: number
+  cell_id: string
+  admitted: boolean
+  already_admitted: boolean
+  confirmed_at: string
+}
+
 export async function syncToolGatewayCells(payload: ToolGatewaySyncInput): Promise<ToolGatewaySyncResult> {
   const { data } = await apiClient.post<ToolGatewaySyncResult>('/admin/tool-gateway/cells/sync', payload)
+  return data
+}
+
+/**
+ * Confirm admission of a ToolGateway Cell account so it can serve routed traffic.
+ */
+export async function admitCell(id: number): Promise<AdmitToolGatewayCellResult> {
+  const { data } = await apiClient.post<AdmitToolGatewayCellResult>(`/admin/accounts/${id}/admit-cell`)
   return data
 }
 
@@ -1231,6 +1249,7 @@ export const accountsAPI = {
   previewFromCrs,
   syncFromCrs,
   syncToolGatewayCells,
+  admitCell,
   exportData,
   importData,
   importCodexSession,

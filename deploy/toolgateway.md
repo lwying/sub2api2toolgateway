@@ -6,18 +6,33 @@ ToolGateway is opt-in for Anthropic API-key accounts. The configured HTTPS Node 
 
 1. Drain the old gateway and stop all writers that do not enforce session ownership. Apply the normal migrations. Admission is **empty by default**, including on upgrade. Older versions did not record authoritative native-history owners. Usage logs, an empty cache and missing billing records are not proof that a volume is clean.
 2. Identify the specific node, Cell, bound key and history volume through the private administrative plane. Admit only a fresh/verified-empty volume, or one whose retained sessions have been authoritatively reconciled to the same customer ownership records. If that proof is unavailable, keep the account disabled and use a clean Cell. Do not remove old history to make a check pass. Do not register aliases of one Cell as separate destinations.
-3. As an authorized database operator, explicitly register the **one reviewed account**, not its group or the whole installation. In the parameterized SQL below, `$1` is that account's numeric ID. The database computes the digest without returning credentials. Expect one inserted row; zero means no new admission was made.
+3. Explicitly register the **one reviewed account**, not its group or the whole installation, using either the Admin API/UI or the parameterized SQL below:
+
+   - **Admin API / UI (recommended)**: After confirming the Cell's native history volume is fresh/empty or reconciled, an operator with full admin access may call `POST /api/v1/admin/accounts/:id/admit-cell` (or use the Admin UI's **Admit Cell** / 「确认准入」 confirmation flow shown on unadmitted ToolGateway accounts where `cell_admitted: false`). The endpoint requires full admin privileges (restricted scoped admin keys are rejected with `403`), is recorded in the admin audit log as `admin.accounts.admit_cell`, validates account eligibility and plaintext or sealed credentials inside a PostgreSQL transaction, upserts `tool_gateway_cell_admissions`, and returns `409 Conflict` if another account already holds the same target digest. Re-calling it when the current target digest is already admitted is idempotent (`already_admitted: true`); calling it after a reviewed key rotation updates the stored digest to the new key.
+   - **Direct PostgreSQL SQL (break-glass / DB operator)**: In the parameterized SQL below, `$1` is that account's numeric ID. It supports both legacy plaintext rows (`credentials->>'api_key'`) and sealed rows (`credentials ? 'cell_key_ciphertext'` with a 64-hex `credentials->>'cell_target_digest'` and no plaintext `api_key`). The database computes the digest via `tool_gateway_target_digest(credentials, extra)` without returning credentials. Expect one affected row; zero means the account did not meet the eligibility predicate.
 
 ```sql
-INSERT INTO tool_gateway_cell_admissions(account_id, target_digest)
-SELECT id, tool_gateway_target_digest(credentials, extra)
+INSERT INTO tool_gateway_cell_admissions(account_id, target_digest, confirmed_at)
+SELECT id, tool_gateway_target_digest(credentials, extra), now()
 FROM accounts
 WHERE id = $1 AND deleted_at IS NULL AND platform = 'anthropic' AND type = 'apikey'
   AND extra @> '{"tool_gateway_mode":true}'::jsonb
-  AND coalesce(extra->>'cell_id','') <> '' AND coalesce(credentials->>'api_key','') <> ''
+  AND coalesce(extra->>'cell_id','') <> ''
   AND coalesce(credentials->>'base_url','') <> ''
-ON CONFLICT DO NOTHING;
+  AND (
+    coalesce(credentials->>'api_key','') <> ''
+    OR (
+      credentials ? 'cell_key_ciphertext'
+      AND NOT (credentials ? 'api_key')
+      AND coalesce(credentials->>'cell_target_digest','') ~ '^[0-9a-f]{64}$'
+    )
+  )
+ON CONFLICT (account_id) DO UPDATE
+  SET target_digest = EXCLUDED.target_digest,
+      confirmed_at = now();
 ```
+
+   - **Fresh-empty-volume auto-admission boundaries**: During initial node sync (`POST /api/v1/admin/tool-gateway/cells/sync`), a cell item may set `fresh_empty_volume: true` to attest that a brand-new Cell was provisioned on a verified fresh/empty history volume. `sub2api` auto-inserts into `tool_gateway_cell_admissions` (`ON CONFLICT DO NOTHING`) **only** when **all** of the following hold simultaneously: (1) brand-new account creation (`matches == 0`), (2) `snapshot_only` is `false`, (3) a non-empty `api_key` is provided, and (4) `fresh_empty_volume` is `true`. Updates to existing accounts (`matches > 0`), credential/key rotations, backup restores, status-only snapshots, and offline export bundles **never** auto-admit and still require explicit operator reconciliation and admission.
 
 Editing the origin, Cell ID or Cell key invalidates the match. Do not update an old route to point at a newly configured destination. Provision a separately verified account/Cell; a session pinned to the unavailable old destination must not follow it. A known same-Cell credential rotation still requires explicit reconciliation rather than silently treating a new key as equivalent.
 
@@ -34,7 +49,7 @@ Rollback to an older binary removes these protections. Drain and disable the cha
 
 A status-only item cannot change the account key, origin, membership, name or concurrency. A node reporting Ready does not clear an independently observed transport cooldown. `draining_inflight` and transient node/gateway readiness sync states (`gateway_unready`, `role_unhealthy`) suspend fresh scheduling; an already admitted Cell may finish the exact owner's already confirmed run hold while the Cell gateway continues to enforce its own fixed-exit and continuation fences. Hard blocks (`disabled`, `stopped`, `broken`, `isolation_failed`) reject all traffic. This does not admit another conversation or reassign a session.
 
-Give every node a distinct, stable node ID and HTTPS origin. Duplicate origins or conflicting node identities are rejected, not merged. Before migration 256 resolve historical duplicate registrations manually with the Cell offline; the unique indexes deliberately fail on duplicates. Do not erase a binding or a hold to upgrade. Explicit registration or rotation requires the deployment's stable, operator-supplied TOTP encryption key (not an ephemeral development key). The sync writer seals the Cell API key using the existing AES-256-GCM mechanism; only the forwarding path opens it. Legacy plaintext rows are readable for compatibility and are sealed on the next explicit keyed registration; status-only traffic never rewrites credentials. Migrate each existing row with the same key before retiring its plaintext copy; safeguard older database backups separately. Stop before rolling back to a binary that cannot read sealed keys. Key rotation changes the target digest and requires the existing independent admission/reconciliation process; channel registration never authorizes traffic by itself.
+Give every node a distinct, stable node ID and HTTPS origin. Duplicate origins or conflicting node identities are rejected, not merged. Before migration 256 resolve historical duplicate registrations manually with the Cell offline; the unique indexes deliberately fail on duplicates. Do not erase a binding or a hold to upgrade. Explicit registration or rotation requires the deployment's stable, operator-supplied TOTP encryption key (not an ephemeral development key). The sync writer seals the Cell API key using the existing AES-256-GCM mechanism; only the forwarding path opens it. Legacy plaintext rows are readable for compatibility and are sealed on the next explicit keyed registration; status-only traffic never rewrites credentials. Migrate each existing row with the same key before retiring its plaintext copy; safeguard older database backups separately. Stop before rolling back to a binary that cannot read sealed keys. Key rotation changes the target digest and requires explicit operator admission/reconciliation (`POST /api/v1/admin/accounts/:id/admit-cell` or manual SQL); existing-account updates and rotations never auto-admit even if `fresh_empty_volume` is set, and status-only/offline sync never authorizes traffic.
 
 ## EZL-01: Commercial Gateway deployment hygiene
 

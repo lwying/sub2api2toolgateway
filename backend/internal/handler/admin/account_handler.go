@@ -410,6 +410,7 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 	}
 
 	h.enrichShadowParents(ctx, []AccountWithConcurrency{item})
+	h.enrichToolGatewayCellAdmissions(ctx, []AccountWithConcurrency{item})
 
 	return item
 }
@@ -843,6 +844,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 
 	h.enrichShadowParents(c.Request.Context(), result)
+	h.enrichToolGatewayCellAdmissions(c.Request.Context(), result)
 
 	if lite {
 		compact := make([]AccountListItemWithConcurrency, len(result))

@@ -46,6 +46,32 @@
         class="max-w-[180px] break-words text-[10px] text-gray-500 dark:text-gray-400"
       >{{ account.node_reason }}</span>
     </div>
+    <div v-if="showCellAdmission && account.cell_admitted === false" class="group/admit relative">
+      <button
+        type="button"
+        class="badge badge-warning inline-flex cursor-pointer items-center gap-1 text-xs ring-1 ring-amber-400/60 transition-colors hover:bg-amber-200/80 dark:ring-amber-500/40 dark:hover:bg-amber-900/50"
+        :title="t('admin.accounts.toolGatewayCell.pendingAdmissionHint')"
+        @click="handleAdmitCellClick"
+      >
+        <Icon name="exclamationTriangle" size="xs" :stroke-width="2" />
+        {{ t('admin.accounts.toolGatewayCell.pendingAdmission') }}
+      </button>
+      <div
+        class="pointer-events-none invisible absolute left-0 top-full z-[100] mt-1.5 w-64 whitespace-normal rounded-lg bg-gray-900 px-3 py-2 text-xs leading-relaxed text-white opacity-0 shadow-xl transition-all duration-150 group-hover/admit:visible group-hover/admit:opacity-100 dark:bg-gray-800"
+      >
+        {{ t('admin.accounts.toolGatewayCell.pendingAdmissionHint') }}
+        <div
+          class="absolute bottom-full left-4 border-[6px] border-transparent border-b-gray-900 dark:border-b-gray-800"
+        ></div>
+      </div>
+    </div>
+    <span
+      v-else-if="showCellAdmission && account.cell_admitted === true"
+      class="badge badge-success text-xs"
+      :title="t('admin.accounts.toolGatewayCell.admittedHint')"
+    >
+      {{ t('admin.accounts.toolGatewayCell.admitted') }}
+    </span>
     <span v-if="cellHealth?.sticky_only" class="badge badge-warning text-xs">
       {{ t('admin.accounts.toolGatewayCell.stickyOnly') }}
     </span>
@@ -199,6 +225,7 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
+import { isToolGatewayAccount } from '@/utils/toolGatewayAccount'
 
 const { t } = useI18n()
 
@@ -208,7 +235,12 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void
+  (e: 'admit-cell', account: Account): void
 }>()
+
+const showCellAdmission = computed(() =>
+  isToolGatewayAccount(props.account) && props.account.cell_admitted !== undefined
+)
 
 const commercialExpired = computed(() =>
   Boolean(props.account.extra?.tool_gateway_mode && props.account.expires_at && props.account.expires_at * 1000 <= Date.now())
@@ -412,5 +444,10 @@ const statusText = computed(() => {
 const handleTempUnschedClick = () => {
   if (!isTempUnschedulable.value) return
   emit('show-temp-unsched', props.account)
+}
+
+const handleAdmitCellClick = () => {
+  if (props.account.cell_admitted !== false) return
+  emit('admit-cell', props.account)
 }
 </script>

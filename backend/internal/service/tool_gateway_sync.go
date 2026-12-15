@@ -55,6 +55,7 @@ type ToolGatewaySyncCellInput struct {
 	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
 	Schedulable              *bool          `json:"schedulable,omitempty"`
 	Reason                   string         `json:"reason,omitempty"`
+	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
 }
 
 type ToolGatewaySyncInput struct {
@@ -77,6 +78,7 @@ type ToolGatewaySyncItemResult struct {
 	Schedulable       bool   `json:"schedulable"`
 	Action            string `json:"action"` // created / updated / skipped_unregistered
 	CredentialUpdated bool   `json:"credential_updated,omitempty"`
+	Admitted          bool   `json:"admitted,omitempty"`
 	Message           string `json:"message,omitempty"`
 }
 
@@ -232,6 +234,7 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 		c.APIKey = strings.TrimSpace(c.APIKey)
 		if batch.SnapshotOnly {
 			c.APIKey = ""
+			c.FreshEmptyVolume = false
 		}
 		if c.ConfigGeneration < 0 || c.AccountBindingGeneration < 0 || c.Revision < 0 {
 			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid credential or generation in snapshot")
