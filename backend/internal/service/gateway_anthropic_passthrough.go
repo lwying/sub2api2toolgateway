@@ -603,7 +603,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
+				if firstTokenMs == nil && isAnthropicSSEFirstTokenEvent(trimmed) {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
@@ -683,6 +683,64 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			lastDataAt = time.Now()
 			resetKeepaliveTimer()
 		}
+	}
+}
+
+// isAnthropicSSEFirstTokenEvent reports whether an Anthropic Messages SSE data
+// payload carries actual model output suitable for recording TTFT
+// (firstTokenMs), rather than a stream envelope or transport control event.
+//
+// Envelope/control events (message_start, ping, content_block_stop,
+// message_delta, message_stop, error) do not represent generated tokens; AGW
+// ToolGateway emits message_start immediately on stream open and periodic ping
+// frames while awaiting upstream inference, so counting them records Cell
+// startup latency instead of real TTFT.
+//
+// Content rules:
+//   - content_block_delta: true when the delta carries non-empty payload
+//     (text_delta.text, thinking_delta.thinking, input_json_delta.partial_json,
+//     signature_delta.signature), or for any other non-empty delta.type (such
+//     as citations_delta). Empty keepalive deltas are ignored.
+//   - content_block_start: false for empty placeholder text/thinking blocks
+//     ({"type":"text","text":""} or {"type":"thinking","thinking":""}) that may
+//     be opened before tokens arrive; true when text/thinking is already
+//     non-empty, or for any other content_block.type (tool_use,
+//     server_tool_use, mcp_tool_use, redacted_thinking, etc.) which carries
+//     model output directly and may emit no subsequent content_block_delta
+//     (e.g. parameterless tool calls).
+func isAnthropicSSEFirstTokenEvent(trimmed string) bool {
+	if trimmed == "" || trimmed == "[DONE]" {
+		return false
+	}
+	switch gjson.Get(trimmed, "type").String() {
+	case "content_block_delta":
+		switch gjson.Get(trimmed, "delta.type").String() {
+		case "":
+			return false
+		case "text_delta":
+			return gjson.Get(trimmed, "delta.text").String() != ""
+		case "thinking_delta":
+			return gjson.Get(trimmed, "delta.thinking").String() != ""
+		case "input_json_delta":
+			return gjson.Get(trimmed, "delta.partial_json").String() != ""
+		case "signature_delta":
+			return gjson.Get(trimmed, "delta.signature").String() != ""
+		default:
+			return true
+		}
+	case "content_block_start":
+		switch gjson.Get(trimmed, "content_block.type").String() {
+		case "":
+			return false
+		case "text":
+			return gjson.Get(trimmed, "content_block.text").String() != ""
+		case "thinking":
+			return gjson.Get(trimmed, "content_block.thinking").String() != ""
+		default:
+			return true
+		}
+	default:
+		return false
 	}
 }
 
