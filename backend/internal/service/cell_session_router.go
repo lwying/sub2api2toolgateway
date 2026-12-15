@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"math"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -47,7 +46,7 @@ func (s *GatewayService) CloseCellRoute(ctx context.Context, r *CellRoute) {
 	if r == nil {
 		return
 	}
-	if !r.sent.Load() {
+	if !r.sent.Load() && !(r.post.CountOnly && !r.post.New) {
 		_ = s.finishCellPost(ctx, r, true)
 	}
 	r.Selection.ReleaseFunc()
@@ -284,16 +283,12 @@ func (s *GatewayService) boundCell(ctx context.Context, p CellPost, id int64) (*
 		}
 		return nil, ErrCellUnavailable
 	}
-	// Existing owner bypasses the idle-only admission gate, but still counts as
-	// active so a different new conversation cannot claim this Cell as idle.
-	if s.concurrencyService == nil {
-		return nil, ErrCellUnavailable
-	}
-	slot, err := s.concurrencyService.AcquireAccountSlot(ctx, id, math.MaxInt32)
-	if err != nil || !slot.Acquired {
-		return nil, ErrCellUnavailable
-	}
-	return s.reserveCell(ctx, a, slot.ReleaseFunc, p)
+	// Read-only count_tokens and bound same-session continuations/sub-requests
+	// must never acquire unbounded (math.MaxInt32) Redis account concurrency
+	// slots. Main-session capacity is enforced transactionally by
+	// tool_gateway_run_holds in cellPins.Begin (with CountOnly acquiring zero
+	// slots and zero run holds).
+	return s.reserveCell(ctx, a, func() {}, p)
 }
 
 func (r *CellRoute) Admits(a *Account) bool {
@@ -309,6 +304,9 @@ func (s *GatewayService) reserveCell(ctx context.Context, a *Account, release fu
 	}
 	return &CellRoute{Key: post.Key, post: post, Selection: attachSelectionProfitGate(ctx, &AccountSelectionResult{Account: a, Acquired: true, ReleaseFunc: sync.OnceFunc(func() {
 		release()
+		if post.CountOnly && !post.New {
+			return
+		}
 		wake, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.cellPins.Wake(wake, post.Key.Group)
@@ -316,7 +314,7 @@ func (s *GatewayService) reserveCell(ctx context.Context, a *Account, release fu
 }
 func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, syntheticSession bool, exclusions ...map[int64]struct{}) (*CellRoute, error) {
 	k, model := post.Key, post.Model
-	if s.concurrencyService == nil {
+	if !post.CountOnly && s.concurrencyService == nil {
 		return nil, ErrCellUnavailable
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
@@ -412,16 +410,20 @@ func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, 
 					continue
 				}
 				healthy = true
-				slot, err := s.concurrencyService.AcquireAccountSlot(ctx, a.ID, max(1, latest.Concurrency))
-				if err != nil {
-					return nil, err
-				}
-				if !slot.Acquired {
-					continue
+				release := func() {}
+				if !post.CountOnly {
+					slot, err := s.concurrencyService.AcquireAccountSlot(ctx, a.ID, max(1, latest.Concurrency))
+					if err != nil {
+						return nil, err
+					}
+					if !slot.Acquired {
+						continue
+					}
+					release = slot.ReleaseFunc
 				}
 
 				post.New = true
-				route, err := s.reserveCell(ctx, latest, slot.ReleaseFunc, post)
+				route, err := s.reserveCell(ctx, latest, release, post)
 				if errors.Is(err, ErrCellBusy) {
 					continue
 				}

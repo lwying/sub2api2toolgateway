@@ -9,6 +9,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -216,4 +217,40 @@ func TestCellPruneReclaimsStaleRunHolds(t *testing.T) {
 
 	require.NoError(t, (&cellPinStore{db: db}).Prune(t.Context()))
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetToolGatewayActiveRunHoldCountMap(t *testing.T) {
+	provSec := int64(cellProvisionalHoldTTL.Seconds())
+	termSec := int64(cellTerminalHoldTTL.Seconds())
+	activeSec := int64(cellActiveHoldTTL.Seconds())
+
+	t.Run("batches active non-expired non-terminal holds and deduplicates input", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectQuery("SELECT h\\.account_id, COUNT\\(\\*\\)::int\\s+FROM tool_gateway_run_holds h\\s+WHERE h\\.account_id = ANY\\(\\$4\\)\\s+AND NOT h\\.terminal_seen\\s+AND NOT \\(.*GROUP BY h\\.account_id").
+			WithArgs(provSec, termSec, activeSec, pq.Array([]int64{10, 20})).
+			WillReturnRows(sqlmock.NewRows([]string{"account_id", "count"}).
+				AddRow(int64(10), 2))
+
+		repo := &accountRepository{sql: db}
+		got, err := repo.GetToolGatewayActiveRunHoldCountMap(t.Context(), []int64{10, 0, -5, 20, 10})
+		require.NoError(t, err)
+		require.Equal(t, 2, got[10])
+		require.Equal(t, 0, got[20])
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("empty or non-positive input skips database query", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		repo := &accountRepository{sql: db}
+		got, err := repo.GetToolGatewayActiveRunHoldCountMap(t.Context(), []int64{0, -1})
+		require.NoError(t, err)
+		require.Empty(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

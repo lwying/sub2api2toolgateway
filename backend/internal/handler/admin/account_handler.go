@@ -377,7 +377,13 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 		return item
 	}
 
-	if h.concurrencyService != nil {
+	if account.IsToolGateway() {
+		if holdSvc, ok := h.adminService.(service.ToolGatewayRunHoldConcurrencyService); ok {
+			if counts, err := holdSvc.GetToolGatewayActiveRunHoldCountMap(ctx, []int64{account.ID}); err == nil && counts != nil {
+				item.CurrentConcurrency = counts[account.ID]
+			}
+		}
+	} else if h.concurrencyService != nil {
 		if counts, err := h.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{account.ID}); err == nil {
 			item.CurrentConcurrency = counts[account.ID]
 		}
@@ -703,10 +709,18 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	// Get current concurrency counts for all accounts
-	accountIDs := make([]int64, len(accounts))
-	for i, acc := range accounts {
-		accountIDs[i] = acc.ID
+	// Get current concurrency counts: ordinary accounts use Redis ZCARD;
+	// ToolGateway Cell accounts use a single batched PostgreSQL aggregation on
+	// active non-expired tool_gateway_run_holds (0..max_main_sessions).
+	ordinaryAccountIDs := make([]int64, 0, len(accounts))
+	toolGatewayAccountIDs := make([]int64, 0)
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.IsToolGateway() {
+			toolGatewayAccountIDs = append(toolGatewayAccountIDs, acc.ID)
+		} else {
+			ordinaryAccountIDs = append(ordinaryAccountIDs, acc.ID)
+		}
 	}
 
 	concurrencyCounts := make(map[int64]int)
@@ -728,10 +742,20 @@ func (h *AccountHandler) List(c *gin.Context) {
 		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(c.Request.Context(), accounts, schedulerFilterPool)
 	}
 
-	// 始终获取并发数（Redis ZCARD，极低开销）
-	if h.concurrencyService != nil {
-		if cc, ccErr := h.concurrencyService.GetAccountConcurrencyBatch(c.Request.Context(), accountIDs); ccErr == nil && cc != nil {
+	// 普通账号始终获取 Redis 并发数（Redis ZCARD，极低开销）
+	if len(ordinaryAccountIDs) > 0 && h.concurrencyService != nil {
+		if cc, ccErr := h.concurrencyService.GetAccountConcurrencyBatch(c.Request.Context(), ordinaryAccountIDs); ccErr == nil && cc != nil {
 			concurrencyCounts = cc
+		}
+	}
+	// ToolGateway Cell 账号单次批量查询活跃主会话持锁数，避免 N+1 查询与 Redis 并发虚高
+	if len(toolGatewayAccountIDs) > 0 {
+		if holdSvc, ok := h.adminService.(service.ToolGatewayRunHoldConcurrencyService); ok {
+			if holdCounts, holdErr := holdSvc.GetToolGatewayActiveRunHoldCountMap(c.Request.Context(), toolGatewayAccountIDs); holdErr == nil && holdCounts != nil {
+				for id, cnt := range holdCounts {
+					concurrencyCounts[id] = cnt
+				}
+			}
 		}
 	}
 

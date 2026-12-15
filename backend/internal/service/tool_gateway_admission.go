@@ -32,6 +32,33 @@ type ToolGatewayAdmissionRepository interface {
 	AdmitToolGatewayCell(ctx context.Context, accountID int64) (*ToolGatewayAdmissionResult, error)
 }
 
+// ToolGatewayRunHoldConcurrencyService exposes batched active non-expired
+// main-session run-hold counts from PostgreSQL tool_gateway_run_holds for
+// ToolGateway Cell accounts without expanding unrelated AdminService stubs.
+type ToolGatewayRunHoldConcurrencyService interface {
+	GetToolGatewayActiveRunHoldCountMap(ctx context.Context, accountIDs []int64) (map[int64]int, error)
+}
+
+// ToolGatewayRunHoldConcurrencyRepository queries batched active non-expired
+// tool_gateway_run_holds counts for ToolGateway Cell accounts.
+type ToolGatewayRunHoldConcurrencyRepository interface {
+	GetToolGatewayActiveRunHoldCountMap(ctx context.Context, accountIDs []int64) (map[int64]int, error)
+}
+
+func (s *adminServiceImpl) GetToolGatewayActiveRunHoldCountMap(ctx context.Context, accountIDs []int64) (map[int64]int, error) {
+	if len(accountIDs) == 0 {
+		return map[int64]int{}, nil
+	}
+	if s == nil || s.accountRepo == nil {
+		return map[int64]int{}, nil
+	}
+	repo, ok := s.accountRepo.(ToolGatewayRunHoldConcurrencyRepository)
+	if !ok {
+		return map[int64]int{}, nil
+	}
+	return repo.GetToolGatewayActiveRunHoldCountMap(ctx, accountIDs)
+}
+
 func (s *adminServiceImpl) GetToolGatewayCellAdmissionMap(ctx context.Context, accountIDs []int64) (map[int64]bool, error) {
 	if len(accountIDs) == 0 {
 		return map[int64]bool{}, nil

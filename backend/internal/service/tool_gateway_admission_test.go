@@ -14,15 +14,22 @@ import (
 type stubToolGatewayAdmissionRepo struct {
 	AccountRepository
 	admissionMap map[int64]bool
+	holdCountMap map[int64]int
 	admitResult  *ToolGatewayAdmissionResult
 	admitErr     error
 	lastLookup   []int64
+	lastHoldIDs  []int64
 	lastAdmitID  int64
 }
 
 func (r *stubToolGatewayAdmissionRepo) GetToolGatewayCellAdmissionMap(_ context.Context, accountIDs []int64) (map[int64]bool, error) {
 	r.lastLookup = append([]int64(nil), accountIDs...)
 	return r.admissionMap, nil
+}
+
+func (r *stubToolGatewayAdmissionRepo) GetToolGatewayActiveRunHoldCountMap(_ context.Context, accountIDs []int64) (map[int64]int, error) {
+	r.lastHoldIDs = append([]int64(nil), accountIDs...)
+	return r.holdCountMap, nil
 }
 
 func (r *stubToolGatewayAdmissionRepo) AdmitToolGatewayCell(_ context.Context, accountID int64) (*ToolGatewayAdmissionResult, error) {
@@ -72,6 +79,28 @@ func TestToolGatewayAdmissionService(t *testing.T) {
 	_, err = plainSvc.AdmitToolGatewayCell(t.Context(), 11)
 	require.Error(t, err)
 	require.Equal(t, http.StatusServiceUnavailable, infraerrors.Code(err))
+}
+
+func TestToolGatewayActiveRunHoldCountService(t *testing.T) {
+	repo := &stubToolGatewayAdmissionRepo{
+		holdCountMap: map[int64]int{10: 2, 11: 0},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	got, err := svc.GetToolGatewayActiveRunHoldCountMap(t.Context(), []int64{10, 11})
+	require.NoError(t, err)
+	require.Equal(t, []int64{10, 11}, repo.lastHoldIDs)
+	require.Equal(t, 2, got[10])
+	require.Equal(t, 0, got[11])
+
+	empty, err := svc.GetToolGatewayActiveRunHoldCountMap(t.Context(), nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+
+	plainSvc := &adminServiceImpl{accountRepo: &captureSyncRepository{}}
+	fallback, err := plainSvc.GetToolGatewayActiveRunHoldCountMap(t.Context(), []int64{10})
+	require.NoError(t, err)
+	require.Empty(t, fallback)
 }
 
 func TestSyncToolGatewayCellsFreshEmptyVolumeClearedOnSnapshotOnly(t *testing.T) {

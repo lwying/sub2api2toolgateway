@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 func (s *cellPinStore) Admitted(ctx context.Context, account int64, target [32]byte) (bool, error) {
@@ -129,7 +130,10 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 		}
 	case errors.Is(holdErr, sql.ErrNoRows):
 		var activeHolds int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds WHERE account_id=$1`, p.Account).Scan(&activeHolds); err != nil {
+		provSec := int64(cellProvisionalHoldTTL / time.Second)
+		termSec := int64(cellTerminalHoldTTL / time.Second)
+		activeSec := int64(cellActiveHoldTTL / time.Second)
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds h WHERE h.account_id=$4 AND NOT h.terminal_seen AND NOT `+sqlStaleRunHoldPredicate, provSec, termSec, activeSec, p.Account).Scan(&activeHolds); err != nil {
 			return err
 		}
 		if activeHolds >= maxMainSessions {
@@ -291,4 +295,57 @@ func (s *cellPinStore) HasToolWait(ctx context.Context, k service.CellSessionKey
 		WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4
 			AND session_digest=$5 AND NOT provisional AND tool_wait)`, account, target[:], k.Group, k.User, d[:]).Scan(&waiting)
 	return waiting, err
+}
+
+// GetToolGatewayActiveRunHoldCountMap returns a batched map of active,
+// non-expired, non-terminal main-session run-hold counts from PostgreSQL
+// tool_gateway_run_holds for the requested ToolGateway Cell account IDs.
+func (r *accountRepository) GetToolGatewayActiveRunHoldCountMap(ctx context.Context, accountIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int)
+	if len(accountIDs) == 0 {
+		return counts, nil
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	ids := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return counts, nil
+	}
+	if r == nil || r.sql == nil {
+		return nil, errors.New("cell run hold lookup requires SQL connection")
+	}
+	provSec := int64(cellProvisionalHoldTTL / time.Second)
+	termSec := int64(cellTerminalHoldTTL / time.Second)
+	activeSec := int64(cellActiveHoldTTL / time.Second)
+	rows, err := r.sql.QueryContext(ctx, `SELECT h.account_id, COUNT(*)::int
+		FROM tool_gateway_run_holds h
+		WHERE h.account_id = ANY($4)
+		  AND NOT h.terminal_seen
+		  AND NOT `+sqlStaleRunHoldPredicate+`
+		GROUP BY h.account_id`, provSec, termSec, activeSec, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, err
+		}
+		counts[id] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
