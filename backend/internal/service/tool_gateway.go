@@ -22,6 +22,8 @@ import (
 const (
 	agwBillableUsageHeader           = "X-AGW-Billable-Usage"
 	agwBillableUsageSSEPrefix        = ": agw-billable-usage "
+	agwSegmentOutcomeHeader          = "X-AGW-Segment-Outcome"
+	agwTurnTerminalHeader            = "X-AGW-Turn-Terminal"
 	CellStreamErrorWrittenKey        = "tool_gateway_stream_error_written"
 	cellClientDisconnectDrainTimeout = 90 * time.Second
 )
@@ -364,8 +366,11 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	outcome := strings.TrimSpace(resp.Header.Get(agwSegmentOutcomeHeader))
+	turnTerminal := strings.TrimSpace(resp.Header.Get(agwTurnTerminalHeader)) == "true"
+	resp.Header.Del(agwSegmentOutcomeHeader)
+	resp.Header.Del(agwTurnTerminalHeader)
 	if resp.StatusCode >= 300 {
-		outcome := strings.TrimSpace(resp.Header.Get("X-AGW-Segment-Outcome"))
 		switch outcome {
 		case "refused_before_start":
 			if err := s.finishCellPost(cellCtx, p.CellRoute, true); err == nil &&
@@ -381,18 +386,51 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
 			}
 		case "accepted":
-			if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {
+			if turnTerminal {
+				if p.CellRoute != nil && p.CellRoute.post.New && !stateless {
+					// Fresh first-turn zero-tool terminal failure: release provisional
+					// run_posts and run_holds without writing a 30-day session binding,
+					// and fail over to a healthy sibling Cell on retryable statuses.
+					if err := s.finishCellPost(cellCtx, p.CellRoute, true); err != nil {
+						slog.Warn("cell_fresh_terminal_error_release_failed", "account_id", a.ID)
+					} else if !clientCanceled() && cellRetryStatus(resp.StatusCode) {
+						body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+						if err != nil {
+							return nil, err
+						}
+						// The replacement response owns the client-facing operation ID.
+						c.Writer.Header().Del("X-AGW-Operation-Id")
+						return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
+					}
+				} else if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {
+					slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
+				} else if stateless || !subScope {
+					// Stateless side request or bound existing main session with zero-tool
+					// terminal failure: keep sticky Cell (per ADR-0008) and immediately
+					// retire both run_posts and run_holds instead of locking for 35m.
+					if releaseErr := s.finishCellPost(cellCtx, p.CellRoute, false); releaseErr != nil {
+						slog.Warn("cell_terminal_error_hold_release_failed", "account_id", a.ID)
+					}
+				} else {
+					// Bound sub-scope terminal error finishes only its own POST fence
+					// while preserving the parent session's run hold.
+					if retainErr := s.retainCellPost(cellCtx, p.CellRoute); retainErr != nil {
+						slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
+					}
+				}
+			} else if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {
 				slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
 			} else if stateless {
 				// A stateless side request can never be resumed after an error reply.
 				if releaseErr := s.finishCellPost(cellCtx, p.CellRoute, false); releaseErr != nil {
 					slog.Warn("cell_side_request_hold_release_failed", "account_id", a.ID)
 				}
-			} else if subScope {
-				// A bound sub-scope error reply finishes only its own POST fence while
-				// preserving the parent session's run hold.
+			} else {
+				// Non-terminal accepted error (e.g. 409 session_busy, turn_interrupted,
+				// or older Cell without X-AGW-Turn-Terminal): retire this completed HTTP
+				// POST fence while strictly preserving tool_gateway_run_holds.
 				if retainErr := s.retainCellPost(cellCtx, p.CellRoute); retainErr != nil {
-					slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
+					slog.Warn("cell_nonterminal_error_hold_retain_failed", "account_id", a.ID)
 				}
 			}
 		}

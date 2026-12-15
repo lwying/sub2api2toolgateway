@@ -92,6 +92,7 @@ func TestCellSegmentReceiptSettlesOnlyRefusedPost(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			c.Request.Header.Set(claudeCodeSessionHeader, "s")
 			c.Request.Header.Set("X-AGW-Segment-Outcome", "refused_before_start")
+			c.Request.Header.Set("X-AGW-Turn-Terminal", "true")
 			post := CellPost{Account: a.ID, Target: cellTarget(a), Key: CellSessionKey{ID: "s"}, New: tc.fresh, SideRequest: tc.side}
 			_, err := s.forwardCellMessages(t.Context(), c, a, &ParsedRequest{CellRoute: &CellRoute{post: post}, Body: NewRequestBodyRef([]byte("{}"))}, time.Now())
 			if tc.failover {
@@ -114,6 +115,9 @@ func TestCellSegmentReceiptSettlesOnlyRefusedPost(t *testing.T) {
 			}
 			require.Equal(t, tc.accept, pins.accepted == 1)
 			require.Empty(t, upstream.lastReq.Header.Get("X-AGW-Segment-Outcome"))
+			require.Empty(t, upstream.lastReq.Header.Get("X-AGW-Turn-Terminal"))
+			require.Empty(t, w.Header().Get("X-AGW-Segment-Outcome"))
+			require.Empty(t, w.Header().Get("X-AGW-Turn-Terminal"))
 		})
 	}
 }

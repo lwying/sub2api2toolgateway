@@ -659,3 +659,116 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 		require.Empty(t, f.usage.created)
 	})
 }
+
+type failoverCellPinStore struct {
+	recordingCellPinStore
+	cellIDs        []int64
+	acceptedByAcct map[int64]int
+	finishedByAcct map[int64][]bool
+}
+
+func (s *failoverCellPinStore) Accept(ctx context.Context, p service.CellPost) error {
+	if s.acceptedByAcct == nil {
+		s.acceptedByAcct = map[int64]int{}
+	}
+	s.acceptedByAcct[p.Account]++
+	return s.recordingCellPinStore.Accept(ctx, p)
+}
+
+func (s *failoverCellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
+	if s.finishedByAcct == nil {
+		s.finishedByAcct = map[int64][]bool{}
+	}
+	s.finishedByAcct[p.Account] = append(s.finishedByAcct[p.Account], rejected)
+	return s.recordingCellPinStore.Finish(ctx, p, rejected)
+}
+
+func (s *failoverCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
+	return s.cellIDs, nil
+}
+
+func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testing.T) {
+	pins := &failoverCellPinStore{cellIDs: []int64{911, 912}}
+	f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+		return nil, nil
+	})
+	cellA := &service.Account{
+		ID: 911, Name: "cell-a", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 3, Priority: 1,
+		Credentials:   map[string]any{"api_key": "key-cell-a", "base_url": "https://node.example:8443"},
+		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-a", "max_scopes": 12},
+		AccountGroups: []service.AccountGroup{{AccountID: 911, GroupID: 910}},
+	}
+	cellB := &service.Account{
+		ID: 912, Name: "cell-b", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 3, Priority: 2,
+		Credentials:   map[string]any{"api_key": "key-cell-b", "base_url": "https://node.example:8443"},
+		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-b", "max_scopes": 12},
+		AccountGroups: []service.AccountGroup{{AccountID: 912, GroupID: 910}},
+	}
+	var seenKeys []string
+	f.handler.gatewayService = service.NewGatewayService(
+		nil,
+		&fakeGroupRepo{group: f.key.Group},
+		f.usage, f.charges, nil, nil, nil, &stickyWritebackCache{}, f.handler.cfg,
+		service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{cellA, cellB}}, nil, nil, nil, nil),
+		service.NewConcurrencyService(&fakeConcurrencyCache{}),
+		service.NewBillingService(f.handler.cfg, nil),
+		nil, nil, nil,
+		nodeIngressStub{reply: func(r *http.Request) (*http.Response, error) {
+			key := r.Header.Get("X-Api-Key")
+			seenKeys = append(seenKeys, key)
+			if key == "key-cell-a" {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/json")
+				hdr.Set("X-AGW-Operation-Id", "op-cell-a")
+				hdr.Set("X-AGW-Segment-Outcome", "accepted")
+				hdr.Set("X-AGW-Turn-Terminal", "true")
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"api_error","message":"upstream_server_error"}}`)),
+				}, nil
+			}
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/json")
+			hdr.Set("X-AGW-Operation-Id", "op-cell-b")
+			hdr.Set("X-AGW-Segment-Outcome", "accepted")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_b","type":"message","role":"assistant","model":"claude-sonnet-4.5","content":[{"type":"text","text":"ok from cell-b"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+			}, nil
+		}},
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	f.handler.gatewayService.SetCellPins(pins)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(cellRequest))
+	c.Request.Header = http.Header{
+		"Content-Type":             {"application/json"},
+		"X-Claude-Code-Session-Id": {"fresh-failover-session"},
+		"Anthropic-Version":        {"2023-06-01"},
+	}
+	c.Set(string(middleware.ContextKeyAPIKey), f.key)
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 4})
+
+	f.handler.Messages(c)
+
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Contains(t, w.Body.String(), "ok from cell-b")
+	require.Equal(t, []string{"key-cell-a", "key-cell-b"}, seenKeys)
+	// Cell A: provisional hold released with rejected=true, NEVER accepted/dead-pinned.
+	require.Zero(t, pins.acceptedByAcct[911])
+	require.Equal(t, []bool{true}, pins.finishedByAcct[911])
+	// Cell B: accepted, pinned, and cleanly finished after end_turn.
+	require.Equal(t, 1, pins.acceptedByAcct[912])
+	require.Equal(t, []bool{false}, pins.finishedByAcct[912])
+	require.Equal(t, int64(912), pins.boundAccount)
+	// Internal Cell headers must never leak to end clients.
+	require.Empty(t, w.Header().Get("X-AGW-Segment-Outcome"))
+	require.Empty(t, w.Header().Get("X-AGW-Turn-Terminal"))
+	require.Equal(t, "op-cell-b", w.Header().Get("X-AGW-Operation-Id"))
+}
