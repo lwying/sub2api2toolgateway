@@ -379,7 +379,9 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 
 	if account.IsToolGateway() {
 		if holdSvc, ok := h.adminService.(service.ToolGatewayRunHoldConcurrencyService); ok {
-			if counts, err := holdSvc.GetToolGatewayActiveRunHoldCountMap(ctx, []int64{account.ID}); err == nil && counts != nil {
+			if counts, err := holdSvc.GetToolGatewayActiveRunHoldCountMap(ctx, []int64{account.ID}); err != nil {
+				slog.Warn("tool_gateway_run_hold_concurrency_lookup_failed", "account_id", account.ID, "error", err)
+			} else if counts != nil {
 				item.CurrentConcurrency = counts[account.ID]
 			}
 		}
@@ -751,7 +753,9 @@ func (h *AccountHandler) List(c *gin.Context) {
 	// ToolGateway Cell 账号单次批量查询活跃主会话持锁数，避免 N+1 查询与 Redis 并发虚高
 	if len(toolGatewayAccountIDs) > 0 {
 		if holdSvc, ok := h.adminService.(service.ToolGatewayRunHoldConcurrencyService); ok {
-			if holdCounts, holdErr := holdSvc.GetToolGatewayActiveRunHoldCountMap(c.Request.Context(), toolGatewayAccountIDs); holdErr == nil && holdCounts != nil {
+			if holdCounts, holdErr := holdSvc.GetToolGatewayActiveRunHoldCountMap(c.Request.Context(), toolGatewayAccountIDs); holdErr != nil {
+				slog.Warn("tool_gateway_run_hold_concurrency_batch_failed", "account_count", len(toolGatewayAccountIDs), "error", holdErr)
+			} else if holdCounts != nil {
 				for id, cnt := range holdCounts {
 					concurrencyCounts[id] = cnt
 				}

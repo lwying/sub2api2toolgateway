@@ -60,7 +60,9 @@ func TestCellBeginRechecksCooldownEvidence(t *testing.T) {
 					hold.WillReturnRows(sqlmock.NewRows([]string{"provisional"}).AddRow(false))
 				} else {
 					hold.WillReturnError(sql.ErrNoRows)
-					mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+					mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM tool_gateway_run_holds WHERE account_id=\\$1").
+						WithArgs(p.Account).
+						WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 					mock.ExpectExec("INSERT INTO tool_gateway_run_holds").WillReturnResult(sqlmock.NewResult(0, 1))
 				}
 				mock.ExpectExec("INSERT INTO tool_gateway_run_posts").

@@ -130,10 +130,7 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 		}
 	case errors.Is(holdErr, sql.ErrNoRows):
 		var activeHolds int
-		provSec := int64(cellProvisionalHoldTTL / time.Second)
-		termSec := int64(cellTerminalHoldTTL / time.Second)
-		activeSec := int64(cellActiveHoldTTL / time.Second)
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds h WHERE h.account_id=$4 AND NOT h.terminal_seen AND NOT `+sqlStaleRunHoldPredicate, provSec, termSec, activeSec, p.Account).Scan(&activeHolds); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds WHERE account_id=$1`, p.Account).Scan(&activeHolds); err != nil {
 			return err
 		}
 		if activeHolds >= maxMainSessions {

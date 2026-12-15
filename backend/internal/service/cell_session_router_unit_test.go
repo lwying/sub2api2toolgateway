@@ -208,6 +208,19 @@ func (c *trackingCellConcurrencyCache) Current(accountID int64) int {
 	return len(c.active[accountID])
 }
 
+type clonedCellAccountRepo struct {
+	*mockAccountRepoForPlatform
+	acct Account
+}
+
+func (r clonedCellAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+	if r.acct.ID != id {
+		return nil, ErrAccountNotFound
+	}
+	cp := r.acct
+	return &cp, nil
+}
+
 func TestRouteCellBoundCountTokensBurstAcquiresZeroSlotsAndAllowsNewSession(t *testing.T) {
 	groupID := int64(910)
 	account := newAnthropicAPIKeyAccountForTest()
@@ -234,9 +247,12 @@ func TestRouteCellBoundCountTokensBurstAcquiresZeroSlotsAndAllowsNewSession(t *t
 	cache := newTrackingCellConcurrencyCache()
 	svc := &GatewayService{
 		cfg: testConfig(),
-		accountRepo: &mockAccountRepoForPlatform{
-			accounts:     []Account{*account},
-			accountsByID: map[int64]*Account{account.ID: account},
+		accountRepo: clonedCellAccountRepo{
+			mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+				accounts:     []Account{*account},
+				accountsByID: map[int64]*Account{account.ID: account},
+			},
+			acct: *account,
 		},
 		concurrencyService: NewConcurrencyService(cache),
 		cellPins:           pins,
