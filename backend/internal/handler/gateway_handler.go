@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -424,10 +425,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// 检查请求拦截（预热请求、SUGGESTION MODE等）
-			if !account.IsToolGateway() && account.IsInterceptWarmupEnabled() {
+			if account.IsInterceptWarmupEnabled() {
 				interceptType := detectInterceptType(body, reqModel, parsedReq.MaxTokens, isClaudeCodeClient)
 				if interceptType != InterceptTypeNone {
-					if selection.Acquired && selection.ReleaseFunc != nil {
+					if cellRoute != nil {
+						h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
+						cellRoute = nil
+					} else if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
 					if reqStream {
@@ -904,10 +908,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			// 检查请求拦截（预热请求、SUGGESTION MODE等）
-			if !account.IsToolGateway() && account.IsInterceptWarmupEnabled() {
+			if account.IsInterceptWarmupEnabled() {
 				interceptType := detectInterceptType(body, reqModel, parsedReq.MaxTokens, isClaudeCodeClient)
 				if interceptType != InterceptTypeNone {
-					if selection.Acquired && selection.ReleaseFunc != nil {
+					if cellRoute != nil {
+						h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
+						cellRoute = nil
+					} else if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
 					if reqStream {
@@ -2663,30 +2670,79 @@ func detectInterceptType(body []byte, model string, maxTokens int, isClaudeCodeC
 		return InterceptTypeNone
 	}
 
-	// 解析请求（只解析一次）
+	// 解析请求（只解析一次，兼容 string 与 content/system 块数组两种 Anthropic 合法形态）
 	var req struct {
 		Messages []struct {
-			Role    string `json:"role"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
-		System []struct {
-			Text string `json:"text"`
-		} `json:"system"`
+		System json.RawMessage `json:"system"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return InterceptTypeNone
 	}
 
+	type interceptContentBlock struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	parseContentBlocks := func(raw json.RawMessage) []interceptContentBlock {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return nil
+		}
+		if trimmed[0] == '"' {
+			var text string
+			if err := json.Unmarshal(trimmed, &text); err == nil {
+				return []interceptContentBlock{{Type: "text", Text: text}}
+			}
+			return nil
+		}
+		if trimmed[0] == '[' {
+			var blocks []interceptContentBlock
+			if err := json.Unmarshal(trimmed, &blocks); err == nil {
+				return blocks
+			}
+		}
+		return nil
+	}
+	parseSystemTexts := func(raw json.RawMessage) []string {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return nil
+		}
+		if trimmed[0] == '"' {
+			var text string
+			if err := json.Unmarshal(trimmed, &text); err == nil {
+				return []string{text}
+			}
+			return nil
+		}
+		if trimmed[0] == '[' {
+			var blocks []struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(trimmed, &blocks); err == nil {
+				out := make([]string, 0, len(blocks))
+				for _, b := range blocks {
+					out = append(out, b.Text)
+				}
+				return out
+			}
+		}
+		return nil
+	}
+
 	// 检查 SUGGESTION MODE（最后一条 user 消息）
 	if hasSuggestionMode && len(req.Messages) > 0 {
 		lastMsg := req.Messages[len(req.Messages)-1]
-		if lastMsg.Role == "user" && len(lastMsg.Content) > 0 &&
-			lastMsg.Content[0].Type == "text" &&
-			strings.HasPrefix(lastMsg.Content[0].Text, "[SUGGESTION MODE:") {
-			return InterceptTypeSuggestionMode
+		if lastMsg.Role == "user" {
+			blocks := parseContentBlocks(lastMsg.Content)
+			if len(blocks) > 0 &&
+				blocks[0].Type == "text" &&
+				strings.HasPrefix(blocks[0].Text, "[SUGGESTION MODE:") {
+				return InterceptTypeSuggestionMode
+			}
 		}
 	}
 
@@ -2694,7 +2750,7 @@ func detectInterceptType(body []byte, model string, maxTokens int, isClaudeCodeC
 	if hasWarmupKeyword {
 		// 检查 messages 中的标题提示模式
 		for _, msg := range req.Messages {
-			for _, content := range msg.Content {
+			for _, content := range parseContentBlocks(msg.Content) {
 				if content.Type == "text" {
 					if strings.Contains(content.Text, "Please write a 5-10 word title for the following conversation:") ||
 						content.Text == "Warmup" {
@@ -2704,8 +2760,8 @@ func detectInterceptType(body []byte, model string, maxTokens int, isClaudeCodeC
 			}
 		}
 		// 检查 system 中的标题提取模式
-		for _, sys := range req.System {
-			if strings.Contains(sys.Text, "nalyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title") {
+		for _, sysText := range parseSystemTexts(req.System) {
+			if strings.Contains(sysText, "nalyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title") {
 				return InterceptTypeWarmup
 			}
 		}
@@ -2725,12 +2781,18 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 	var msgID string
 	var outputTokens int
 	var textDeltas []string
+	stopReason := "end_turn"
 
 	switch interceptType {
 	case InterceptTypeSuggestionMode:
 		msgID = generateRealisticMsgID()
 		outputTokens = 1
 		textDeltas = []string{""} // 空内容
+	case InterceptTypeMaxTokensOneHaiku:
+		msgID = generateRealisticMsgID()
+		outputTokens = 1
+		textDeltas = []string{"#"}
+		stopReason = "max_tokens"
 	default: // InterceptTypeWarmup
 		msgID = generateRealisticMsgID()
 		outputTokens = 2
@@ -2753,7 +2815,7 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 	}
 
 	// Add final events
-	messageDeltaJSON := `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null},"usage":{"output_tokens":` + strconv.Itoa(outputTokens) + `}}`
+	messageDeltaJSON := `{"type":"message_delta","delta":{"stop_reason":` + strconv.Quote(stopReason) + `,"stop_sequence":null,"stop_details":null},"usage":{"output_tokens":` + strconv.Itoa(outputTokens) + `}}`
 
 	events = append(events,
 		`event: content_block_stop`+"\n"+`data: {"index":0,"type":"content_block_stop"}`,

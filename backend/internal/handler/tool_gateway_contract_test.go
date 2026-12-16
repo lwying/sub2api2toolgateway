@@ -147,6 +147,7 @@ func TestToolGatewayDoesNotInterceptWarmup(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"type":"message"}`))}, nil
 	})
+	f.account.Credentials["intercept_warmup_requests"] = false
 	w := f.post("/v1/messages", `{"model":"claude-sonnet-4.5","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"Warmup"}]}]}`)
 	require.Equal(t, 200, w.Code)
 	require.Equal(t, 1, calls)
@@ -165,6 +166,9 @@ func TestToolGatewayExpectedResponses(t *testing.T) {
 				require.Equal(t, tc.path, r.URL.Path)
 				return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/json"}, "X-Agw-Operation-Id": {"op-error"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
 			})
+			if tc.path == "/v1/messages/count_tokens" {
+				f.account.Extra["auth_mode"] = "env"
+			}
 			for i := 1; i <= 3; i++ {
 				w := f.post(tc.path+"?beta=true", cellRequest)
 				require.Equal(t, tc.status, w.Code, w.Body.String())

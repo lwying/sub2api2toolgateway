@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -14,6 +15,21 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// shouldFallbackCellCountTokensLocally reports whether a ToolGateway Cell's
+// count_tokens response indicates that the Cell is a subscription ("login" or
+// default non-"env") Cell without a count_tokens endpoint/key (404/503) and
+// should fall back to local Anthropic token estimation. Never swallows env-mode
+// 503s (real upstream outage with Retry-After), 401 cell_key refusals, or 400s.
+func shouldFallbackCellCountTokensLocally(account *Account, statusCode int) bool {
+	if account == nil || !account.IsToolGateway() {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(account.GetExtraString("auth_mode")), "env") {
+		return false
+	}
+	return statusCode == http.StatusServiceUnavailable || statusCode == http.StatusNotFound
+}
 
 // ForwardCountTokens 转发 count_tokens 请求到上游 API
 // 特点：不记录使用量、仅支持非流式响应
@@ -27,15 +43,26 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
 			return err
 		}
+		accepted := false
 		if parsed.CellRoute != nil && parsed.CellRoute.post.New {
 			// Counting cannot start a Run, so every exit settles this reservation.
-			defer func() { _ = s.finishCellPost(ctx, parsed.CellRoute, false) }()
+			defer func() { _ = s.finishCellPost(ctx, parsed.CellRoute, !accepted) }()
 		}
 		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens", parsed.CellRoute)
 		if err == nil {
 			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				err = s.acceptCellPost(ctx, parsed.CellRoute)
+				if err = s.acceptCellPost(ctx, parsed.CellRoute); err == nil {
+					accepted = true
+				}
+			}
+			if err == nil && shouldFallbackCellCountTokensLocally(account, resp.StatusCode) {
+				if estimated, estErr := estimateAnthropicCountTokensLocally(parsed.Body.Bytes()); estErr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+					c.Writer.Header().Del("X-AGW-Operation-Id")
+					c.JSON(http.StatusOK, gin.H{"input_tokens": estimated})
+					return nil
+				}
 			}
 			if err == nil {
 				err = s.writeCellJSON(ctx, c, account, resp)

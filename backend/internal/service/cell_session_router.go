@@ -40,18 +40,21 @@ type CellRoute struct {
 	post             CellPost
 	syntheticSession bool
 	sent             atomic.Bool
+	closed           atomic.Bool
 }
 
 // CloseCellRoute releases the HTTP slot and cancels an unsent reservation.
 // Once sent, a resumable run requires trusted response evidence to clear it.
 func (s *GatewayService) CloseCellRoute(ctx context.Context, r *CellRoute) {
-	if r == nil {
+	if r == nil || !r.closed.CompareAndSwap(false, true) {
 		return
 	}
 	if !r.sent.Load() && !(r.post.CountOnly && !r.post.New) {
 		_ = s.finishCellPost(ctx, r, true)
 	}
-	r.Selection.ReleaseFunc()
+	if r.Selection != nil && r.Selection.ReleaseFunc != nil {
+		r.Selection.ReleaseFunc()
+	}
 }
 
 func cellTarget(a *Account) [32]byte {

@@ -265,11 +265,21 @@ func (s *GatewayService) finishAnthropicPassthrough(ctx context.Context, c *gin.
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
 			if partial := partialStreamUsageResult(c, resp, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
+				if account.IsToolGateway() {
+					if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+						applyCacheTTLOverride(&partial.Usage, overrideTarget)
+					}
+				}
 				return partial, err
 			}
 			return nil, err
 		}
 		usage = streamResult.usage
+		if account.IsToolGateway() && usage != nil {
+			if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+				applyCacheTTLOverride(usage, overrideTarget)
+			}
+		}
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {
@@ -570,7 +580,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			line := ev.line
 			if account.IsToolGateway() {
 				if after, ok := strings.CutPrefix(line, agwBillableUsageSSEPrefix); ok {
-					if parsed := parseAGWBillableUsage(after); parsed != nil {
+					if parsed := s.normalizeAGWBillableUsage(ctx, account, parseAGWBillableUsage(after)); parsed != nil {
 						agwBillableUsage = parsed
 						*usage = *parsed
 					}
@@ -985,8 +995,10 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		}
 	}
 	if account.IsToolGateway() {
-		if billable := parseAGWBillableUsageHeader(ctx, resp.Header); billable != nil {
+		if billable := s.parseAGWBillableUsageHeader(ctx, account, resp.Header); billable != nil {
 			usage = billable
+		} else if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+			applyCacheTTLOverride(usage, overrideTarget)
 		}
 		if preDisconnected || isClientContextCanceled(c) {
 			return usage, nil

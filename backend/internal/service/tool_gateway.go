@@ -90,16 +90,25 @@ func parseAGWBillableUsage(raw string) *ClaudeUsage {
 	}
 }
 
-func parseAGWBillableUsageHeader(ctx context.Context, h http.Header) *ClaudeUsage {
-	if h == nil {
+func (s *GatewayService) normalizeAGWBillableUsage(ctx context.Context, account *Account, u *ClaudeUsage) *ClaudeUsage {
+	if u == nil {
 		return nil
 	}
-	u := parseAGWBillableUsage(h.Get(agwBillableUsageHeader))
-	if u != nil && IsForceCacheBilling(ctx) && u.InputTokens > 0 {
+	if IsForceCacheBilling(ctx) && u.InputTokens > 0 {
 		u.CacheReadInputTokens += u.InputTokens
 		u.InputTokens = 0
 	}
+	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+		applyCacheTTLOverride(u, overrideTarget)
+	}
 	return u
+}
+
+func (s *GatewayService) parseAGWBillableUsageHeader(ctx context.Context, account *Account, h http.Header) *ClaudeUsage {
+	if h == nil {
+		return nil
+	}
+	return s.normalizeAGWBillableUsage(ctx, account, parseAGWBillableUsage(h.Get(agwBillableUsageHeader)))
 }
 
 func isCellToollessSideRequest(body []byte) bool {
@@ -488,7 +497,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 			}
 		}
 		var partial *ForwardResult
-		if billable := parseAGWBillableUsageHeader(cellCtx, resp.Header); billable != nil && billable.hasObservedTokens() {
+		if billable := s.parseAGWBillableUsageHeader(cellCtx, a, resp.Header); billable != nil && billable.hasObservedTokens() {
 			partial = &ForwardResult{
 				RequestID:       resp.Header.Get("x-request-id"),
 				UpstreamHeaders: resp.Header,

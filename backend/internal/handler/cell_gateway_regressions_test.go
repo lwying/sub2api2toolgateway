@@ -53,6 +53,7 @@ func TestToolGatewayForwardsRetryControlHeadersOnCellJSONErrors(t *testing.T) {
 				Body: io.NopCloser(strings.NewReader(payload)),
 			}, nil
 		})
+		f.account.Extra["auth_mode"] = "env"
 		w := f.post("/v1/messages/count_tokens", cellRequest)
 		require.Equal(t, http.StatusServiceUnavailable, w.Code)
 		require.Equal(t, payload, w.Body.String())

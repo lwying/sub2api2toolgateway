@@ -226,3 +226,120 @@ func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
 		require.Nil(t, parseAGWBillableUsage(`{"input_tokens":4,"output_tokens":1,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":-1}}`))
 	})
 }
+
+func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *testing.T) {
+	const billableJSON = `{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":554,"ephemeral_1h_input_tokens":11000}}`
+
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		target  string
+		want5m  int
+		want1h  int
+	}{
+		{"disabled keeps raw split", false, "", 554, 11000},
+		{"override 5m merges 1h into 5m", true, "5m", 11554, 0},
+		{"override 1h merges 5m into 1h", true, "1h", 0, 11554},
+	} {
+		t.Run("stream_sse/"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			a := newAnthropicAPIKeyAccountForTest()
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+
+			sseBody := strings.Join([]string{
+				`: agw-billable-usage ` + billableJSON,
+				``,
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554}}}`,
+				``,
+				`event: message_delta`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":492}}`,
+				``,
+				`event: message_stop`,
+				`data: {"type":"message_stop"}`,
+				``,
+				``,
+			}, "\n")
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseBody)),
+			}}}
+			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: true, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`))})
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
+			require.Equal(t, tc.want1h, res.Usage.CacheCreation1hTokens)
+		})
+
+		t.Run("nonstream_header/"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			a := newAnthropicAPIKeyAccountForTest()
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Agw-Billable-Usage": []string{billableJSON}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ns","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554}}`)),
+			}}}
+			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: false, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":false}`))})
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
+			require.Equal(t, tc.want1h, res.Usage.CacheCreation1hTokens)
+		})
+
+		t.Run("non2xx_partial/"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			a := newAnthropicAPIKeyAccountForTest()
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusConflict,
+				Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Agw-Billable-Usage": []string{billableJSON}},
+				Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"turn_interrupted"}}`)),
+			}}}
+			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: false, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":false}`))})
+			require.ErrorIs(t, err, ErrCellResponseWritten)
+			require.NotNil(t, res)
+			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
+			require.Equal(t, tc.want1h, res.Usage.CacheCreation1hTokens)
+		})
+
+		t.Run("aborted_stream_partial/"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			a := newAnthropicAPIKeyAccountForTest()
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+
+			sseBody := strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_abort","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}`,
+				``,
+				`: agw-billable-usage ` + billableJSON,
+				``,
+				`event: error`,
+				`data: {"type":"error","error":{"type":"api_error","message":"turn_interrupted"}}`,
+				``,
+				``,
+			}, "\n")
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseBody)),
+			}}}
+			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: true, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`))})
+			require.Error(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
+			require.Equal(t, tc.want1h, res.Usage.CacheCreation1hTokens)
+		})
+	}
+}
