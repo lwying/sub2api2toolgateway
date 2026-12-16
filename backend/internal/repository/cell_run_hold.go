@@ -352,6 +352,92 @@ func (s *cellPinStore) TenantAffinityCells(ctx context.Context, groupID, userID 
 	return ids, nil
 }
 
+var (
+	_ service.CellTenantAffinityStore = (*cellPinStore)(nil)
+	_ service.CellActivityStore       = (*cellPinStore)(nil)
+)
+
+// CellActivitySnapshots returns a batched per-Cell map of active non-expired
+// run holds (tool_gateway_run_holds) and recent 2h distinct users
+// (tool_gateway_session_bindings union active holds) with zero PostgreSQL
+// schema migrations.
+func (s *cellPinStore) CellActivitySnapshots(ctx context.Context, groupID int64, accountIDs []int64) (map[int64]service.CellActivitySnapshot, error) {
+	out := make(map[int64]service.CellActivitySnapshot)
+	if len(accountIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	ids := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if s == nil || s.db == nil {
+		return out, nil
+	}
+	provSec := int64(cellProvisionalHoldTTL / time.Second)
+	termSec := int64(cellTerminalHoldTTL / time.Second)
+	activeSec := int64(cellActiveHoldTTL / time.Second)
+	rows, err := s.db.QueryContext(ctx, `WITH live_holds AS (
+		SELECT h.account_id, h.group_id, h.user_id
+		FROM tool_gateway_run_holds h
+		WHERE h.account_id = ANY($4)
+		  AND NOT h.terminal_seen
+		  AND NOT `+sqlStaleRunHoldPredicate+`
+	),
+	active_holds AS (
+		SELECT account_id, COUNT(*)::int AS active_holds
+		FROM live_holds
+		GROUP BY account_id
+	),
+	recent_users AS (
+		SELECT account_id, COUNT(DISTINCT user_id)::int AS recent_distinct_users
+		FROM (
+			SELECT b.account_id, b.user_id
+			FROM tool_gateway_session_bindings b
+			WHERE b.account_id = ANY($4)
+			  AND ($5::bigint = 0 OR b.group_id = $5)
+			  AND b.expires_at > clock_timestamp()
+			  AND b.updated_at >= clock_timestamp() - interval '2 hours'
+			UNION
+			SELECT lh.account_id, lh.user_id
+			FROM live_holds lh
+			WHERE ($5::bigint = 0 OR lh.group_id = $5)
+		) u
+		GROUP BY account_id
+	)
+	SELECT COALESCE(a.account_id, r.account_id) AS account_id,
+	       COALESCE(a.active_holds, 0)::int AS active_holds,
+	       COALESCE(r.recent_distinct_users, 0)::int AS recent_distinct_users
+	FROM active_holds a
+	FULL OUTER JOIN recent_users r ON r.account_id = a.account_id`, provSec, termSec, activeSec, pq.Array(ids), groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var snap service.CellActivitySnapshot
+		if err := rows.Scan(&id, &snap.ActiveHolds, &snap.Recent2hDistinctUsers); err != nil {
+			return nil, err
+		}
+		out[id] = snap
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GetToolGatewayActiveRunHoldCountMap returns a batched map of active,
 // non-expired, non-terminal main-session run-hold counts from PostgreSQL
 // tool_gateway_run_holds for the requested ToolGateway Cell account IDs.

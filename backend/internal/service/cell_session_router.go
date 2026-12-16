@@ -200,9 +200,10 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	}
 	post := CellPost{
 		Key: k, Model: model, CountOnly: count, SideRequest: !count && req.SideRequest,
-		SubScope:     !count && isCellSubScopePayload(header, body),
-		Continuation: req.Continuation, ToolResult: !count && req.ToolResult,
-		StickyPolicy: s.resolveCellStickyPolicy(ctx, groupID),
+		SubScope:        !count && isCellSubScopePayload(header, body),
+		Continuation:    req.Continuation, ToolResult: !count && req.ToolResult,
+		StickyPolicy:    s.resolveCellStickyPolicy(ctx, groupID),
+		ClientEcosystem: ExtractCellClientEcosystem(header, body),
 	}
 	var excluded map[int64]struct{}
 	if len(exclusions) > 0 {
@@ -383,6 +384,9 @@ func (s *GatewayService) reserveCell(ctx context.Context, a *Account, release fu
 		release()
 		return nil, err
 	}
+	if !post.CountOnly {
+		s.cellEcosystem.Record(a.ID, post.ClientEcosystem, time.Now())
+	}
 	return &CellRoute{Key: post.Key, post: post, Selection: attachSelectionProfitGate(ctx, &AccountSelectionResult{Account: a, Acquired: true, ReleaseFunc: sync.OnceFunc(func() {
 		release()
 		if post.CountOnly && !post.New {
@@ -463,13 +467,46 @@ func (s *GatewayService) newCell(parent context.Context, post CellPost, forced, 
 			if err != nil {
 				return nil, ErrCellUnavailable
 			}
+			var preferredIDs []int64
 			if affinityStore, ok := s.cellPins.(CellTenantAffinityStore); ok && k.Group > 0 && k.User > 0 {
-				preferredIDs, affErr := affinityStore.TenantAffinityCells(ctx, k.Group, k.User)
+				var affErr error
+				preferredIDs, affErr = affinityStore.TenantAffinityCells(ctx, k.Group, k.User)
 				if affErr != nil {
 					slog.Warn("cell_tenant_affinity_lookup_failed", "group_id", k.Group, "user_id", k.User, "error", affErr)
-				} else if len(preferredIDs) > 0 {
-					rows = orderCellCandidatesWithAffinity(rows, preferredIDs)
+					preferredIDs = nil
 				}
+			}
+			if hasLoginCellCandidate(rows) {
+				var activity map[int64]CellActivitySnapshot
+				if activityStore, ok := s.cellPins.(CellActivityStore); ok && len(rows) > 1 {
+					accountIDs := make([]int64, 0, len(rows))
+					for i := range rows {
+						if isCellLoginCandidate(&rows[i]) {
+							accountIDs = append(accountIDs, rows[i].ID)
+						}
+					}
+					if len(accountIDs) > 0 {
+						var actErr error
+						activity, actErr = activityStore.CellActivitySnapshots(ctx, k.Group, accountIDs)
+						if actErr != nil {
+							slog.Warn("cell_activity_snapshot_lookup_failed", "group_id", k.Group, "error", actErr)
+							activity = nil
+						}
+					}
+				}
+				now := time.Now()
+				rows = orderLoginCellCandidates(
+					rows,
+					preferredIDs,
+					activity,
+					func(id int64) (CellRecentEcosystem, bool) {
+						return s.cellEcosystem.Get(id, now)
+					},
+					post.ClientEcosystem,
+					now,
+				)
+			} else if len(preferredIDs) > 0 {
+				rows = orderCellCandidatesWithAffinity(rows, preferredIDs)
 			}
 			healthy := false
 			for i := range rows {

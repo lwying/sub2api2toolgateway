@@ -256,3 +256,40 @@ func TestGetToolGatewayActiveRunHoldCountMap(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestCellPinStoreCellActivitySnapshots(t *testing.T) {
+	provSec := int64(cellProvisionalHoldTTL.Seconds())
+	termSec := int64(cellTerminalHoldTTL.Seconds())
+	activeSec := int64(cellActiveHoldTTL.Seconds())
+
+	t.Run("aggregates active holds and 2h distinct users from existing tables with zero schema migration", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectQuery("WITH live_holds AS \\(.*tool_gateway_run_holds.*tool_gateway_session_bindings.*interval '2 hours'.*FULL OUTER JOIN recent_users").
+			WithArgs(provSec, termSec, activeSec, pq.Array([]int64{101, 102}), int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"account_id", "active_holds", "recent_distinct_users"}).
+				AddRow(int64(101), 1, 2).
+				AddRow(int64(102), 0, 1))
+
+		store := &cellPinStore{db: db}
+		got, err := store.CellActivitySnapshots(t.Context(), 42, []int64{101, 0, -3, 102, 101})
+		require.NoError(t, err)
+		require.Equal(t, service.CellActivitySnapshot{ActiveHolds: 1, Recent2hDistinctUsers: 2}, got[101])
+		require.Equal(t, service.CellActivitySnapshot{ActiveHolds: 0, Recent2hDistinctUsers: 1}, got[102])
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("empty or non-positive account IDs skip query", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		store := &cellPinStore{db: db}
+		got, err := store.CellActivitySnapshots(t.Context(), 42, []int64{0, -1})
+		require.NoError(t, err)
+		require.Empty(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}

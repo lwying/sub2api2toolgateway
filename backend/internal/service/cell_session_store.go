@@ -35,8 +35,9 @@ type CellPost struct {
 	New                    bool
 	SideRequest            bool              // A stateless request selected before a session binding exists.
 	SubScope               bool              // Bound sub-scope / toolless side request that must not clobber an active parent hold.
-	CreatedHold            bool              // Set by Begin when this POST created a brand-new tool_gateway_run_holds row.
-	StickyPolicy           *CellStickyPolicy // Optional group-level Sticky-only policy resolved by GatewayService.
+	CreatedHold            bool                // Set by Begin when this POST created a brand-new tool_gateway_run_holds row.
+	StickyPolicy           *CellStickyPolicy   // Optional group-level Sticky-only policy resolved by GatewayService.
+	ClientEcosystem        CellClientEcosystem // Read-only inbound OS/surface signature extracted without mutating body.
 }
 
 func (p CellPost) canCheckCooldownException() bool {
@@ -72,4 +73,18 @@ type CellPinStore interface {
 // (zero PostgreSQL schema migrations).
 type CellTenantAffinityStore interface {
 	TenantAffinityCells(ctx context.Context, groupID, userID int64) ([]int64, error)
+}
+
+// CellActivitySnapshot summarizes current active holds and recent (2h) distinct
+// users for a single Cell account (zero PostgreSQL schema migrations).
+type CellActivitySnapshot struct {
+	ActiveHolds           int
+	Recent2hDistinctUsers int
+}
+
+// CellActivityStore is an optional extension of CellPinStore that aggregates
+// active tool_gateway_run_holds and recent 2h distinct users from
+// tool_gateway_session_bindings for candidate Cell accounts.
+type CellActivityStore interface {
+	CellActivitySnapshots(ctx context.Context, groupID int64, accountIDs []int64) (map[int64]CellActivitySnapshot, error)
 }

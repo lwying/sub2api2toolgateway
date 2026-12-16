@@ -784,3 +784,253 @@ func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testin
 	require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
 	require.Equal(t, "req_op-cell-b", w.Header().Get("x-request-id"))
 }
+
+type schedulingContractPinStore struct {
+	statefulCellPinStore
+	recentUsersByAcct map[int64]map[int64]struct{} // accountID -> set of userIDs in 2h window
+	affinityByUser    map[int64][]int64            // userID -> preferred accountIDs
+	busyAccounts      map[int64]bool
+}
+
+func newSchedulingContractPinStore(cellIDs ...int64) *schedulingContractPinStore {
+	return &schedulingContractPinStore{
+		statefulCellPinStore: *newStatefulCellPinStore(cellIDs...),
+		recentUsersByAcct:    make(map[int64]map[int64]struct{}),
+		affinityByUser:       make(map[int64][]int64),
+		busyAccounts:         make(map[int64]bool),
+	}
+}
+
+func (s *schedulingContractPinStore) Begin(ctx context.Context, post *service.CellPost, bound bool) error {
+	s.mu.Lock()
+	busy := !bound && s.busyAccounts[post.Account]
+	s.mu.Unlock()
+	if busy {
+		return service.ErrCellBusy
+	}
+	return s.statefulCellPinStore.Begin(ctx, post, bound)
+}
+
+func (s *schedulingContractPinStore) Accept(ctx context.Context, p service.CellPost) error {
+	if err := s.statefulCellPinStore.Accept(ctx, p); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recentUsersByAcct[p.Account] == nil {
+		s.recentUsersByAcct[p.Account] = make(map[int64]struct{})
+	}
+	s.recentUsersByAcct[p.Account][p.Key.User] = struct{}{}
+	// Prepend/dedup tenant affinity so most recent binding leads.
+	prev := s.affinityByUser[p.Key.User]
+	next := []int64{p.Account}
+	for _, id := range prev {
+		if id != p.Account {
+			next = append(next, id)
+		}
+	}
+	s.affinityByUser[p.Key.User] = next
+	return nil
+}
+
+func (s *schedulingContractPinStore) TenantAffinityCells(_ context.Context, _, userID int64) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int64(nil), s.affinityByUser[userID]...), nil
+}
+
+func (s *schedulingContractPinStore) CellActivitySnapshots(_ context.Context, _ int64, accountIDs []int64) (map[int64]service.CellActivitySnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int64]service.CellActivitySnapshot, len(accountIDs))
+	for _, id := range accountIDs {
+		var holds int
+		for _, h := range s.holds {
+			if h.accountID == id && !h.terminalSeen {
+				holds++
+			}
+		}
+		out[id] = service.CellActivitySnapshot{
+			ActiveHolds:           holds,
+			Recent2hDistinctUsers: len(s.recentUsersByAcct[id]),
+		}
+	}
+	return out, nil
+}
+
+func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	makeLoginAccount := func(id int64, priority int, cellID string, extra map[string]any) *service.Account {
+		ex := map[string]any{
+			"tool_gateway_mode": true,
+			"cell_id":           cellID,
+			"auth_mode":         "login",
+			"subscription_type": "max",
+			"max_scopes":        4,
+			"max_main_sessions": 4,
+		}
+		for k, v := range extra {
+			ex[k] = v
+		}
+		return &service.Account{
+			ID:            id,
+			Name:          cellID,
+			Platform:      service.PlatformAnthropic,
+			Type:          service.AccountTypeAPIKey,
+			Status:        service.StatusActive,
+			Schedulable:   true,
+			Concurrency:   4,
+			Priority:      priority,
+			Credentials:   map[string]any{"api_key": "key-" + cellID, "base_url": "https://node.example:8443"},
+			Extra:         ex,
+			AccountGroups: []service.AccountGroup{{AccountID: id, GroupID: 950}},
+		}
+	}
+
+	okReply := func(hitKeys *[]string, wireHashes *[][32]byte) func(*http.Request) (*http.Response, error) {
+		return func(r *http.Request) (*http.Response, error) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			*hitKeys = append(*hitKeys, r.Header.Get("X-Api-Key"))
+			*wireHashes = append(*wireHashes, sha256.Sum256(raw))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+			}, nil
+		}
+	}
+
+	postAsUser := func(h *GatewayHandler, group *service.Group, userID int64, sessionID, userAgent, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		c.Request.Header = http.Header{
+			"Content-Type":             {"application/json"},
+			"X-Claude-Code-Session-Id": {sessionID},
+			"Anthropic-Version":        {"2023-06-01"},
+		}
+		if userAgent != "" {
+			c.Request.Header.Set("User-Agent", userAgent)
+		}
+		key := &service.APIKey{
+			ID:      9500 + userID,
+			UserID:  userID,
+			GroupID: &group.ID,
+			Group:   group,
+			User:    &service.User{ID: userID, Balance: 100},
+		}
+		c.Set(string(middleware.ContextKeyAPIKey), key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: userID, Concurrency: 4})
+		h.Messages(c)
+		return w
+	}
+
+	group := &service.Group{ID: 950, Name: "toolgateway-login-prod", Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
+
+	winDesktopBody := `{ "model":"claude-sonnet-5-5", "max_tokens":64, "system":[{"type":"text","text":"# Environment\n - Primary working directory: C:\\Users\\dev\\workspace\n - Platform: win32"}], "tools":[{"name":"mcp__ccd_turn__update_plan","input_schema":{"type":"object"}},{"name":"Read","input_schema":{"type":"object"}}], "messages":[{"role":"user","content":"windows desktop task"}] }` + "\n"
+	macCLIBody := `{ "model":"claude-sonnet-5-5", "max_tokens":64, "messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /Users/alice/app\n</system-reminder>\nmac cli task"}] }` + "\n"
+
+	t.Run("AC1+AC2+AC5: pure idle priority, tenant soft affinity, OS/surface affinity, graceful fallback, and exact wire SHA-256 passthrough", func(t *testing.T) {
+		cellA := makeLoginAccount(951, 1, "cell-a", nil)
+		cellB := makeLoginAccount(952, 1, "cell-b", nil)
+		pins := newSchedulingContractPinStore(cellA.ID, cellB.ID)
+		var hitKeys []string
+		var wireHashes [][32]byte
+		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellA, cellB}, pins, okReply(&hitKeys, &wireHashes))
+
+		// 1. User 1 (Windows Desktop) takes Cell A (lowest ID among two pure-idle Priority=1 Cells).
+		w := postAsUser(h, group, 1, "u1-sess-1", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1])
+		require.Equal(t, sha256.Sum256([]byte(winDesktopBody)), wireHashes[len(wireHashes)-1], "forwarded body SHA-256 must match inbound bytes")
+
+		// 2. Returning User 1 starts a 2nd new session -> MUST stay on Cell A (not steal pure-idle Cell B).
+		w = postAsUser(h, group, 1, "u1-sess-2", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "returning User 1 must stay on own Cell A")
+
+		// 3. Brand-new User 2 (macOS CLI) -> MUST route 100% to pure-idle Cell B.
+		w = postAsUser(h, group, 2, "u2-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-b", hitKeys[len(hitKeys)-1], "brand-new User 2 must route to pure-idle Cell B")
+		require.Equal(t, sha256.Sum256([]byte(macCLIBody)), wireHashes[len(wireHashes)-1], "forwarded macOS body SHA-256 must match inbound bytes")
+
+		// Now BOTH Cell A (windows+desktop, 1 user) and Cell B (macos+cli, 1 user) have recent activity (no pure-idle cells left).
+		// 4. Brand-new User 3 (macOS CLI) -> prefers macOS Cell B over Windows Cell A.
+		w = postAsUser(h, group, 3, "u3-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-b", hitKeys[len(hitKeys)-1], "macOS request must prefer macOS Cell B")
+
+		// 5. Brand-new User 4 (Windows Desktop) -> prefers Windows Desktop Cell A over macOS Cell B.
+		w = postAsUser(h, group, 4, "u4-sess-1", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "Windows Desktop request must prefer Windows Desktop Cell A")
+
+		// 6. When Cell B is at max_main_sessions (ErrCellBusy), brand-new User 5 (macOS) smoothly falls back to Cell A (200 OK, zero false rejection).
+		pins.mu.Lock()
+		pins.busyAccounts[cellB.ID] = true
+		pins.mu.Unlock()
+		w = postAsUser(h, group, 5, "u5-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "busy Cell B must gracefully fall back to Cell A with 200 OK")
+	})
+
+	t.Run("AC3+AC4: five_hour low-watermark balancing and strict cross-Priority primary/standby ordering", func(t *testing.T) {
+		futureReset := time.Now().Add(2 * time.Hour).Format(time.RFC3339Nano)
+		obs := time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+		cellHigh := makeLoginAccount(961, 1, "cell-high-62", map[string]any{
+			"quota_snapshot": map[string]any{
+				"windows": []any{
+					map[string]any{"kind": "five_hour", "utilization": 62.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+				},
+			},
+		})
+		cellLow := makeLoginAccount(962, 1, "cell-low-15", map[string]any{
+			"quota_snapshot": map[string]any{
+				"windows": []any{
+					map[string]any{"kind": "five_hour", "utilization": 15.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+				},
+			},
+		})
+		cellStandby := makeLoginAccount(963, 10, "cell-standby-0", map[string]any{
+			"quota_snapshot": map[string]any{
+				"windows": []any{
+					map[string]any{"kind": "five_hour", "utilization": 0.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+				},
+			},
+		})
+		pins := newSchedulingContractPinStore(cellHigh.ID, cellLow.ID, cellStandby.ID)
+		// Mark both Priority=1 cells as having 1 recent user while Standby (Priority=10) is pure idle (0 users).
+		pins.recentUsersByAcct[cellHigh.ID] = map[int64]struct{}{100: {}}
+		pins.recentUsersByAcct[cellLow.ID] = map[int64]struct{}{101: {}}
+
+		var hitKeys []string
+		var wireHashes [][32]byte
+		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellStandby, cellHigh, cellLow}, pins, okReply(&hitKeys, &wireHashes))
+
+		// New user must NOT jump to Priority=10 pure-idle standby; among Priority=1 peers, lower 5h utilization (15%) wins over 62%.
+		w := postAsUser(h, group, 200, "u200-sess-1", "", `{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"balance test"}]}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-low-15", hitKeys[len(hitKeys)-1], "Priority=1 low-utilization Cell (15%) must beat 62% and must never skip to Priority=10 standby")
+
+		// Even if Priority=1 cellLow becomes busy, Priority=1 cellHigh (62%) STILL beats Priority=10 pure-idle standby!
+		pins.mu.Lock()
+		pins.busyAccounts[cellLow.ID] = true
+		pins.mu.Unlock()
+		w = postAsUser(h, group, 201, "u201-sess-1", "", `{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"primary before standby"}]}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-high-62", hitKeys[len(hitKeys)-1], "healthy Priority=1 Cell (62%) must still beat Priority=10 standby")
+
+		// Only when ALL Priority=1 cells are busy/Sticky-only does Priority=10 standby activate.
+		pins.mu.Lock()
+		pins.busyAccounts[cellHigh.ID] = true
+		pins.mu.Unlock()
+		w = postAsUser(h, group, 202, "u202-sess-1", "", `{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"activate standby"}]}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "key-cell-standby-0", hitKeys[len(hitKeys)-1], "Priority=10 standby must activate once all Priority=1 cells are unavailable")
+	})
+}
