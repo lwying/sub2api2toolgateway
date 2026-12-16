@@ -336,6 +336,8 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 				})
 				if tc.authMode != "" {
 					f.account.Extra["auth_mode"] = tc.authMode
+				} else {
+					delete(f.account.Extra, "auth_mode")
 				}
 				pins := newStatefulCellPinStore(f.account.ID)
 				f.handler.gatewayService.SetCellPins(pins)
