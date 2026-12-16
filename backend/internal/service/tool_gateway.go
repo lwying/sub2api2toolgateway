@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -584,7 +585,11 @@ type cellModelCooldownKey struct {
 }
 
 func normalizeCellCooldownModel(model string) string {
-	return strings.ToLower(strings.TrimSpace(model))
+	base := normalizeClaudeCodeLongContextModel(strings.TrimSpace(model))
+	if base == "" {
+		return ""
+	}
+	return strings.ToLower(claude.NormalizeModelID(strings.ToLower(base)))
 }
 
 func isCellModelNotFoundBody(body []byte) bool {
@@ -608,6 +613,7 @@ func (s *GatewayService) markCellModelNotFound(accountID int64, model string, no
 		return
 	}
 	s.cellModelNotFound.Store(cellModelCooldownKey{accountID: accountID, model: norm}, now.Add(cellModelNotFoundCooldownTTL))
+	s.InvalidateAvailableModelsCache(nil, PlatformAnthropic)
 }
 
 func (s *GatewayService) isCellModelNotFoundCooledDown(accountID int64, model string, now time.Time) bool {

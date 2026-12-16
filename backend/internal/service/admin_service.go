@@ -731,12 +731,34 @@ type adminServiceImpl struct {
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
+	// 账号配置或 ToolGateway Cell 套餐状态变更后失效 /v1/models 与 composite 归属缓存
+	availableModelsCacheInvalidator AvailableModelsCacheInvalidator
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。
 // 窄接口，避免 admin 服务依赖整个 ChannelService——与 APIKeyAuthCacheInvalidator 同一思路。
 type ChannelCacheInvalidator interface {
 	InvalidateCache()
+}
+
+// AvailableModelsCacheInvalidator 失效模型列表与 composite 归属短缓存。
+// 窄接口，避免 admin 服务依赖整个 GatewayService——与 ChannelCacheInvalidator 同一思路。
+type AvailableModelsCacheInvalidator interface {
+	InvalidateAvailableModelsCache(groupID *int64, platform string)
+}
+
+func (s *adminServiceImpl) SetAvailableModelsCacheInvalidator(invalidator AvailableModelsCacheInvalidator) {
+	if s == nil {
+		return
+	}
+	s.availableModelsCacheInvalidator = invalidator
+}
+
+func (s *adminServiceImpl) invalidateAvailableModelsCache(groupID *int64, platform string) {
+	if s == nil || s.availableModelsCacheInvalidator == nil {
+		return
+	}
+	s.availableModelsCacheInvalidator.InvalidateAvailableModelsCache(groupID, platform)
 }
 
 type adminRechargeAffiliateAccruer interface {
