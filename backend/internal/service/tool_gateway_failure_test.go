@@ -153,3 +153,76 @@ func TestIsCellToollessSideRequest(t *testing.T) {
 	require.False(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read file"}]}`)))
 	require.False(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)))
 }
+
+func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
+	t.Run("SSE agw-billable-usage comment preserves 1h cache_creation split and bills at 1h rate", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		a := newAnthropicAPIKeyAccountForTest()
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01"}
+
+		sseBody := strings.Join([]string{
+			`: agw-billable-usage {"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11554}}`,
+			``,
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_1820","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11554}}}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11554}}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+			``,
+		}, "\n")
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
+		res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
+			Model:  "claude-sonnet-5-5",
+			Stream: true,
+			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 11554, res.Usage.CacheCreationInputTokens)
+		require.Equal(t, 0, res.Usage.CacheCreation5mTokens)
+		require.Equal(t, 11554, res.Usage.CacheCreation1hTokens)
+		require.NotContains(t, rec.Body.String(), "agw-billable-usage")
+
+		// Verify BillingService bills claude-sonnet-5-5 1h cache creation at $4.00/1M ($0.0562164 total, not 5m $0.0388854).
+		pricingSvc := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+			"claude-sonnet-5-5": {
+				InputCostPerToken:                    2e-6,
+				OutputCostPerToken:                   1e-5,
+				CacheCreationInputTokenCost:          2.5e-6,
+				CacheCreationInputTokenCostAbove1hr:  4e-6,
+				CacheReadInputTokenCost:              1e-7,
+			},
+		}}
+		billingSvc := NewBillingService(&config.Config{}, pricingSvc)
+		cost, costErr := billingSvc.CalculateCost("claude-sonnet-5-5", UsageTokens{
+			InputTokens:           res.Usage.InputTokens,
+			OutputTokens:          res.Usage.OutputTokens,
+			CacheCreationTokens:   res.Usage.CacheCreationInputTokens,
+			CacheReadTokens:       res.Usage.CacheReadInputTokens,
+			CacheCreation5mTokens: res.Usage.CacheCreation5mTokens,
+			CacheCreation1hTokens: res.Usage.CacheCreation1hTokens,
+		}, 1.0)
+		require.NoError(t, costErr)
+		require.InDelta(t, 0.0562164, cost.TotalCost, 1e-9)
+	})
+
+	t.Run("non-streaming header preserves 5m and 1h cache_creation split and rejects negative split", func(t *testing.T) {
+		parsed := parseAGWBillableUsage(`{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":554,"ephemeral_1h_input_tokens":11000}}`)
+		require.NotNil(t, parsed)
+		require.Equal(t, 554, parsed.CacheCreation5mTokens)
+		require.Equal(t, 11000, parsed.CacheCreation1hTokens)
+
+		require.Nil(t, parseAGWBillableUsage(`{"input_tokens":4,"output_tokens":1,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":-1}}`))
+	})
+}

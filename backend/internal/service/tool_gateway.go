@@ -42,6 +42,10 @@ func parseAGWBillableUsage(raw string) *ClaudeUsage {
 		OutputTokens             *int `json:"output_tokens"`
 		CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+		CacheCreation            *struct {
+			Ephemeral5mInputTokens *int `json:"ephemeral_5m_input_tokens"`
+			Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
 	}
 	if err := json.Unmarshal([]byte(trimmed), &wire); err != nil {
 		return nil
@@ -49,7 +53,7 @@ func parseAGWBillableUsage(raw string) *ClaudeUsage {
 	if wire.InputTokens == nil || wire.OutputTokens == nil || *wire.InputTokens < 0 || *wire.OutputTokens < 0 {
 		return nil
 	}
-	cr, cw := 0, 0
+	cr, cw, cw5m, cw1h := 0, 0, 0, 0
 	if wire.CacheReadInputTokens != nil {
 		if *wire.CacheReadInputTokens < 0 {
 			return nil
@@ -62,11 +66,27 @@ func parseAGWBillableUsage(raw string) *ClaudeUsage {
 		}
 		cw = *wire.CacheCreationInputTokens
 	}
+	if wire.CacheCreation != nil {
+		if wire.CacheCreation.Ephemeral5mInputTokens != nil {
+			if *wire.CacheCreation.Ephemeral5mInputTokens < 0 {
+				return nil
+			}
+			cw5m = *wire.CacheCreation.Ephemeral5mInputTokens
+		}
+		if wire.CacheCreation.Ephemeral1hInputTokens != nil {
+			if *wire.CacheCreation.Ephemeral1hInputTokens < 0 {
+				return nil
+			}
+			cw1h = *wire.CacheCreation.Ephemeral1hInputTokens
+		}
+	}
 	return &ClaudeUsage{
 		InputTokens:              *wire.InputTokens,
 		OutputTokens:             *wire.OutputTokens,
 		CacheReadInputTokens:     cr,
 		CacheCreationInputTokens: cw,
+		CacheCreation5mTokens:    cw5m,
+		CacheCreation1hTokens:    cw1h,
 	}
 }
 
