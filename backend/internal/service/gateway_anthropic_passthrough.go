@@ -415,7 +415,12 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	preDisconnected := account.IsToolGateway() && isClientContextCanceled(c)
 	if !preDisconnected {
 		writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		c.Writer.Header().Del(agwBillableUsageHeader)
+		if account.IsToolGateway() {
+			stripAGWHeaders(c.Writer.Header())
+			applyCellClientRequestID(c.Writer.Header(), resp.Header)
+		} else {
+			c.Writer.Header().Del(agwBillableUsageHeader)
+		}
 
 		contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 		if contentType == "" {
@@ -536,6 +541,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
 	inPartialEvent := false
+	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
+	noopDeltaKeepaliveBlockIndex := -1
+	noopDeltaKeepaliveDeltaType := ""
 	clientModel := compositeClientModel(ctx, "")
 
 	for {
@@ -613,6 +621,36 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 						}
 					}
 				}
+				if useNoopDeltaKeepalive {
+					switch gjson.Get(trimmed, "type").String() {
+					case "content_block_start":
+						if idxRes := gjson.Get(trimmed, "index"); idxRes.Exists() {
+							noopDeltaKeepaliveBlockIndex = -1
+							noopDeltaKeepaliveDeltaType = ""
+							blockType := gjson.Get(trimmed, "content_block.type").String()
+							if deltaType := claudeCodeKeepaliveDeltaTypeForContentBlock(blockType); deltaType != "" {
+								noopDeltaKeepaliveBlockIndex = int(idxRes.Int())
+								noopDeltaKeepaliveDeltaType = deltaType
+							}
+						}
+					case "content_block_delta":
+						if idxRes := gjson.Get(trimmed, "index"); idxRes.Exists() {
+							deltaType := gjson.Get(trimmed, "delta.type").String()
+							if claudeCodeKeepaliveFieldForDeltaType(deltaType) != "" {
+								noopDeltaKeepaliveBlockIndex = int(idxRes.Int())
+								noopDeltaKeepaliveDeltaType = deltaType
+							}
+						}
+					case "content_block_stop":
+						if idxRes := gjson.Get(trimmed, "index"); idxRes.Exists() && int(idxRes.Int()) == noopDeltaKeepaliveBlockIndex {
+							noopDeltaKeepaliveBlockIndex = -1
+							noopDeltaKeepaliveDeltaType = ""
+						}
+					case "message_stop", "error":
+						noopDeltaKeepaliveBlockIndex = -1
+						noopDeltaKeepaliveDeltaType = ""
+					}
+				}
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
@@ -687,7 +725,13 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				resetKeepaliveTimer()
 				continue
 			}
-			if _, err := fmt.Fprint(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); err != nil {
+			keepaliveBlock := "event: ping\ndata: {\"type\": \"ping\"}\n\n"
+			if useNoopDeltaKeepalive && noopDeltaKeepaliveBlockIndex >= 0 {
+				if block, ok := buildClaudeCodeNoopDeltaKeepalive(noopDeltaKeepaliveBlockIndex, noopDeltaKeepaliveDeltaType); ok {
+					keepaliveBlock = block
+				}
+			}
+			if _, err := fmt.Fprint(w, keepaliveBlock); err != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during keepalive ping, continue draining upstream for usage: account=%d", account.ID)
 				continue
@@ -1006,7 +1050,12 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	c.Writer.Header().Del(agwBillableUsageHeader)
+	if account.IsToolGateway() {
+		stripAGWHeaders(c.Writer.Header())
+		applyCellClientRequestID(c.Writer.Header(), resp.Header)
+	} else {
+		c.Writer.Header().Del(agwBillableUsageHeader)
+	}
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"

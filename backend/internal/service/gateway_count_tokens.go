@@ -59,7 +59,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			if err == nil && shouldFallbackCellCountTokensLocally(account, resp.StatusCode) {
 				if estimated, estErr := estimateAnthropicCountTokensLocally(parsed.Body.Bytes()); estErr == nil {
 					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-					c.Writer.Header().Del("X-AGW-Operation-Id")
+					stripAGWHeaders(c.Writer.Header())
 					c.JSON(http.StatusOK, gin.H{"input_tokens": estimated})
 					return nil
 				}

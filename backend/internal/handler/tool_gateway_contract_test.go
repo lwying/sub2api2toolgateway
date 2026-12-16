@@ -172,8 +172,13 @@ func TestToolGatewayExpectedResponses(t *testing.T) {
 			for i := 1; i <= 3; i++ {
 				w := f.post(tc.path+"?beta=true", cellRequest)
 				require.Equal(t, tc.status, w.Code, w.Body.String())
-				require.Equal(t, payload, w.Body.String())
-				require.Equal(t, "op-error", w.Header().Get("X-AGW-Operation-Id"))
+				if tc.status == http.StatusServiceUnavailable {
+					require.Contains(t, w.Body.String(), "Service temporarily unavailable")
+				} else {
+					require.Equal(t, payload, w.Body.String())
+				}
+				require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
+				require.Equal(t, "req_op-error", w.Header().Get("x-request-id"))
 				require.Equal(t, i, calls)
 			}
 			require.Empty(t, f.charges.commands)
@@ -235,7 +240,8 @@ func TestToolGatewayWaitPreservesHTTPStatus(t *testing.T) {
 	w := f.post("/v1/messages", strings.Replace(cellRequest, `"max_tokens":64`, `"max_tokens":64,"stream":true`, 1))
 	require.Equal(t, 409, w.Code)
 	require.Equal(t, payload, w.Body.String())
-	require.Equal(t, "op-busy", w.Result().Header.Get("X-AGW-Operation-Id"))
+	require.Empty(t, w.Result().Header.Get("X-AGW-Operation-Id"))
+	require.Equal(t, "req_op-busy", w.Result().Header.Get("x-request-id"))
 }
 
 func TestToolGatewayWireContract(t *testing.T) {
@@ -254,7 +260,8 @@ func TestToolGatewayWireContract(t *testing.T) {
 	for k, v := range map[string]string{"X-Claude-Code-Session-Id": "s3-session", "X-Claude-Code-Agent-Id": "agent", "X-Claude-Code-Parent-Agent-Id": "parent-agent", "X-Claude-Code-Request-Class": "auxiliary", "X-AGW-Branch": "branch", "Anthropic-Version": "2023-06-01", "Anthropic-Beta": "a,b", "X-Api-Key": "dummy-cell-key", "Authorization": "", "Cookie": ""} {
 		require.Equal(t, v, got.Header.Get(k), k)
 	}
-	require.Equal(t, "op-1", w.Header().Get("X-AGW-Operation-Id"))
+	require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
+	require.Equal(t, "req_op-1", w.Header().Get("x-request-id"))
 }
 
 type recordingCellPinStore struct {
@@ -774,5 +781,6 @@ func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testin
 	// Internal Cell headers must never leak to end clients.
 	require.Empty(t, w.Header().Get("X-AGW-Segment-Outcome"))
 	require.Empty(t, w.Header().Get("X-AGW-Turn-Terminal"))
-	require.Equal(t, "op-cell-b", w.Header().Get("X-AGW-Operation-Id"))
+	require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
+	require.Equal(t, "req_op-cell-b", w.Header().Get("x-request-id"))
 }

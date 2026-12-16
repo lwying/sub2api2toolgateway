@@ -136,15 +136,20 @@ func TestCell401IsolatedFromAccountError(t *testing.T) {
 			resp := &http.Response{StatusCode: 401, Header: h, Body: io.NopCloser(strings.NewReader("internal secret"))}
 			require.NoError(t, s.writeCellJSON(t.Context(), c, a, resp))
 			require.Equal(t, 503, w.Code)
+			require.Contains(t, w.Body.String(), "Service temporarily unavailable")
 			require.NotContains(t, w.Body.String(), "internal secret")
+			require.NotContains(t, w.Body.String(), "cell_route_unavailable")
+			require.NotContains(t, w.Body.String(), "upstream_auth_unavailable")
+			require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
+			require.Equal(t, 401, c.GetInt(OpsUpstreamStatusCodeKey))
 			require.Zero(t, repo.permanentErrors)
 			if marker == "cell_key" {
 				require.Equal(t, true, repo.patch["route_auth_failed"])
 				require.NotEmpty(t, repo.patch["route_auth_failed_at"])
-				require.Contains(t, w.Body.String(), "cell_route_unavailable")
+				require.Equal(t, "cell_route_unavailable", c.GetString(OpsUpstreamErrorMessageKey))
 			} else {
 				require.Nil(t, repo.patch)
-				require.Contains(t, w.Body.String(), "upstream_auth_unavailable")
+				require.Equal(t, "upstream_auth_unavailable", c.GetString(OpsUpstreamErrorMessageKey))
 			}
 		})
 	}

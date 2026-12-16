@@ -388,7 +388,8 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 
 		w := f.post("/v1/messages/count_tokens", countReqBody)
 		require.Equal(t, http.StatusServiceUnavailable, w.Code)
-		require.Equal(t, payload, w.Body.String())
+		require.Contains(t, w.Body.String(), "Service temporarily unavailable")
+		require.NotContains(t, w.Body.String(), "runtime_unavailable")
 		require.Equal(t, "7", w.Header().Get("Retry-After"))
 		require.Equal(t, "true", w.Header().Get("X-Should-Retry"))
 	})
@@ -406,9 +407,17 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 				}, nil
 			})
 			f.account.Extra["auth_mode"] = "login"
-			w := f.post("/v1/messages/count_tokens", countReqBody)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(countReqBody))
+			c.Request.Header = http.Header{"Content-Type": {"application/json"}, "X-Claude-Code-Session-Id": {"s3-session"}, "Anthropic-Version": {"2023-06-01"}}
+			c.Set(string(middleware.ContextKeyAPIKey), f.key)
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+			f.handler.CountTokens(c)
 			require.Equal(t, http.StatusServiceUnavailable, w.Code)
-			require.Contains(t, w.Body.String(), "cell_route_unavailable")
+			require.Contains(t, w.Body.String(), "Service temporarily unavailable")
+			require.NotContains(t, w.Body.String(), "cell_route_unavailable")
+			require.Equal(t, "cell_route_unavailable", c.GetString(service.OpsUpstreamErrorMessageKey))
 		})
 
 		t.Run("400 invalid_request_error", func(t *testing.T) {
