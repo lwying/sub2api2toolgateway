@@ -881,6 +881,7 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 // GatewayService handles API gateway operations
 type GatewayService struct {
 	cellPins              CellPinStore
+	cellModelNotFound     sync.Map // key: cellModelCooldownKey -> time.Time (per-(account_id, model) short cooldown after model_not_found)
 	accountRepo           AccountRepository
 	groupRepo             GroupRepository
 	usageLogRepo          UsageLogRepository

@@ -15,6 +15,8 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -453,4 +455,77 @@ func TestMergeCellProjectionPersistsStickyOnlyActiveWithConfigurableThreshold(t 
 	require.Equal(t, "available", tr3.ToState)
 	_, hasSticky := extra["sticky_only_active"]
 	require.False(t, hasSticky)
+}
+
+func TestCellPinStoreAcceptSubScopePreservesParentFenceWhenJoiningHold(t *testing.T) {
+	t.Run("joined sub-scope only touches updated_at and does not clobber parent fence or accepted_order", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		exp := time.Now().UTC().Add(720 * time.Hour)
+		post := service.CellPost{
+			Key:         service.CellSessionKey{Group: 7, User: 11, ID: "sess-parent-fence"},
+			Account:     8,
+			Target:      [32]byte{0x11},
+			Fence:       "fence-sub-1",
+			New:         false,
+			SubScope:    true,
+			CreatedHold: false,
+		}
+
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		// Critically: must execute the non-clobbering UPDATE (only updated_at=now(), no fence=/accepted_order=).
+		mock.ExpectQuery(`^UPDATE tool_gateway_run_holds h SET updated_at=now\(\)`).
+			WillReturnRows(sqlmock.NewRows([]string{"?column?"}).AddRow(1))
+		mock.ExpectExec(`UPDATE tool_gateway_run_posts SET accepted=true WHERE fence=\$1`).
+			WithArgs("fence-sub-1").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`UPDATE tool_gateway_session_bindings SET expires_at=`).
+			WillReturnRows(sqlmock.NewRows([]string{"expires_at"}).AddRow(exp))
+		mock.ExpectCommit()
+
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer rdb.Close()
+		store := &cellPinStore{db: db, redis: rdb}
+		require.NoError(t, store.Accept(t.Context(), post))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("self-created sub-scope hold updates fence and accepted_order so Finish can release it", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		exp := time.Now().UTC().Add(720 * time.Hour)
+		post := service.CellPost{
+			Key:         service.CellSessionKey{Group: 7, User: 11, ID: "sess-self-hold"},
+			Account:     8,
+			Target:      [32]byte{0x22},
+			Fence:       "fence-sub-own",
+			New:         false,
+			SubScope:    true,
+			CreatedHold: true,
+		}
+
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`UPDATE tool_gateway_run_holds h SET provisional=false,\s+fence=CASE`).
+			WillReturnRows(sqlmock.NewRows([]string{"?column?"}).AddRow(1))
+		mock.ExpectExec(`UPDATE tool_gateway_run_posts SET accepted=true WHERE fence=\$1`).
+			WithArgs("fence-sub-own").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`UPDATE tool_gateway_session_bindings SET expires_at=`).
+			WillReturnRows(sqlmock.NewRows([]string{"expires_at"}).AddRow(exp))
+		mock.ExpectCommit()
+
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer rdb.Close()
+		store := &cellPinStore{db: db, redis: rdb}
+		require.NoError(t, store.Accept(t.Context(), post))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

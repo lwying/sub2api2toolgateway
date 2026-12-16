@@ -128,6 +128,7 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 		if !bound || existingProvisional {
 			return service.ErrCellBusy
 		}
+		p.CreatedHold = false
 	case errors.Is(holdErr, sql.ErrNoRows):
 		var activeHolds int
 		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_holds WHERE account_id=$1`, p.Account).Scan(&activeHolds); err != nil {
@@ -147,6 +148,7 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 		if n == 0 {
 			return service.ErrCellBusy
 		}
+		p.CreatedHold = true
 	default:
 		return holdErr
 	}
@@ -177,13 +179,21 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 	var exp time.Time
 	if !p.CountOnly || p.New {
 		var confirmed int
-		err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET provisional=false,
-          fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
-          terminal_seen=CASE WHEN t.ordinal>h.accepted_order THEN false ELSE h.terminal_seen END,
-          tool_wait=CASE WHEN $7 AND t.ordinal>=h.accepted_order THEN false ELSE h.tool_wait END,
-          accepted_order=GREATEST(h.accepted_order,t.ordinal),
-          updated_at=now()
-          FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, p.ToolResult).Scan(&confirmed)
+		if p.SubScope && !p.CreatedHold {
+			// A bound sub-scope/side request that joined an active parent hold must
+			// NEVER overwrite the parent's fence or accepted_order; otherwise the
+			// parent's later Finish(fence, accepted_order) would match 0 rows and leak the hold.
+			err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET updated_at=now()
+              FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
+		} else {
+			err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET provisional=false,
+              fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
+              terminal_seen=CASE WHEN t.ordinal>h.accepted_order THEN false ELSE h.terminal_seen END,
+              tool_wait=CASE WHEN $7 AND t.ordinal>=h.accepted_order THEN false ELSE h.tool_wait END,
+              accepted_order=GREATEST(h.accepted_order,t.ordinal),
+              updated_at=now()
+              FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, p.ToolResult).Scan(&confirmed)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellUnavailable
 		}

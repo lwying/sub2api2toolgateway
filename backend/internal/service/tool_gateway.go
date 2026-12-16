@@ -309,14 +309,24 @@ func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *A
 	return nil
 }
 
-func isCellSubScopeRequest(header http.Header, body []byte, r *CellRoute) bool {
+func isCellExplicitSubScopeHeader(header http.Header) bool {
 	return headerHasAnyValue(header, "X-Claude-Code-Agent-Id") ||
-		headerHasAnyValue(header, "X-AGW-Branch") ||
-		(r != nil && !r.post.New &&
-			(strings.TrimSpace(header.Get("X-Claude-Code-Request-Class")) == "auxiliary" ||
-				isCellToollessSideRequest(body) ||
-				isCellNativeWebSearchRequest(body) ||
-				isCellAutoClassifierRequest(body)))
+		headerHasAnyValue(header, "X-AGW-Branch")
+}
+
+func isCellSubScopePayload(header http.Header, body []byte) bool {
+	return isCellExplicitSubScopeHeader(header) ||
+		strings.TrimSpace(header.Get("X-Claude-Code-Request-Class")) == "auxiliary" ||
+		isCellToollessSideRequest(body) ||
+		isCellNativeWebSearchRequest(body) ||
+		isCellAutoClassifierRequest(body)
+}
+
+func isCellSubScopeRequest(header http.Header, body []byte, r *CellRoute) bool {
+	if isCellExplicitSubScopeHeader(header) {
+		return true
+	}
+	return r != nil && !r.post.New && isCellSubScopePayload(header, body)
 }
 
 func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context, a *Account, p *ParsedRequest, start time.Time) (*ForwardResult, error) {
@@ -361,6 +371,7 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 
 	stateless := p.CellRoute != nil && p.CellRoute.post.New && p.CellRoute.post.SideRequest
 	subScope := isCellSubScopeRequest(c.Request.Header, p.Body.Bytes(), p.CellRoute)
+	preserveParentHold := subScope && (p.CellRoute == nil || !p.CellRoute.post.CreatedHold)
 	resp, err := s.requestCell(cellCtx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
 		return nil, err
@@ -371,13 +382,35 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	resp.Header.Del(agwSegmentOutcomeHeader)
 	resp.Header.Del(agwTurnTerminalHeader)
 	if resp.StatusCode >= 300 {
+		// Pre-read 404 body once so we can detect model_not_found cleanly for both
+		// per-(account, model) cooldown and fresh first-turn failover without double-reading resp.Body.
+		// Never return early on readErr before the outcome switch settles any Cell run hold.
+		var cached404Body []byte
+		var cached404ReadErr error
+		isModelNotFound404 := false
+		if resp.StatusCode == http.StatusNotFound {
+			cached404Body, cached404ReadErr = ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+			if cached404ReadErr == nil {
+				isModelNotFound404 = isCellModelNotFoundBody(cached404Body)
+				if isModelNotFound404 {
+					s.markCellModelNotFound(a.ID, p.Model, time.Now())
+				}
+			}
+		}
+		readErrorBody := func() ([]byte, error) {
+			if resp.StatusCode == http.StatusNotFound {
+				return cached404Body, cached404ReadErr
+			}
+			return ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+		}
+		retryableStatus := cellRetryStatus(resp.StatusCode) || isModelNotFound404
 		switch outcome {
 		case "refused_before_start":
 			if err := s.finishCellPost(cellCtx, p.CellRoute, true); err == nil &&
 				!clientCanceled() &&
 				p.CellRoute != nil && p.CellRoute.post.New && !stateless &&
-				cellRetryStatus(resp.StatusCode) {
-				body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+				retryableStatus {
+				body, err := readErrorBody()
 				if err != nil {
 					return nil, err
 				}
@@ -390,11 +423,11 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 				if p.CellRoute != nil && p.CellRoute.post.New && !stateless {
 					// Fresh first-turn zero-tool terminal failure: release provisional
 					// run_posts and run_holds without writing a 30-day session binding,
-					// and fail over to a healthy sibling Cell on retryable statuses.
+					// and fail over to a healthy sibling Cell on retryable statuses (incl. 404 model_not_found).
 					if err := s.finishCellPost(cellCtx, p.CellRoute, true); err != nil {
 						slog.Warn("cell_fresh_terminal_error_release_failed", "account_id", a.ID)
-					} else if !clientCanceled() && cellRetryStatus(resp.StatusCode) {
-						body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+					} else if !clientCanceled() && retryableStatus {
+						body, err := readErrorBody()
 						if err != nil {
 							return nil, err
 						}
@@ -404,16 +437,16 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 					}
 				} else if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {
 					slog.Warn("cell_error_acceptance_persist_failed", "account_id", a.ID)
-				} else if stateless || !subScope {
-					// Stateless side request or bound existing main session with zero-tool
-					// terminal failure: keep sticky Cell (per ADR-0008) and immediately
-					// retire both run_posts and run_holds instead of locking for 35m.
+				} else if stateless || !preserveParentHold {
+					// Stateless side request, bound main session, or bound side request
+					// that created its own fresh hold (no active parent run): keep sticky
+					// Cell (per ADR-0008) and immediately retire both run_posts and run_holds.
 					if releaseErr := s.finishCellPost(cellCtx, p.CellRoute, false); releaseErr != nil {
 						slog.Warn("cell_terminal_error_hold_release_failed", "account_id", a.ID)
 					}
 				} else {
-					// Bound sub-scope terminal error finishes only its own POST fence
-					// while preserving the parent session's run hold.
+					// Bound sub-scope terminal error that joined an active parent hold:
+					// finish only its own POST fence while preserving the parent's hold.
 					if retainErr := s.retainCellPost(cellCtx, p.CellRoute); retainErr != nil {
 						slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
 					}
@@ -447,11 +480,16 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 			}
 		}
 		if clientCanceled() {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			if cached404Body == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			}
 			if partial != nil {
 				partial.ClientDisconnect = true
 			}
 			return partial, context.Canceled
+		}
+		if cached404Body != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(cached404Body))
 		}
 		if err := s.writeCellJSON(cellCtx, c, a, resp); err != nil {
 			return nil, err
@@ -484,9 +522,12 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 			slog.Warn("cell_tool_wait_hold_failed", "account_id", a.ID)
 		}
 	}
+	if c.GetBool(cellStreamModelNotFoundKey) {
+		s.markCellModelNotFound(a.ID, p.Model, time.Now())
+	}
 	streamEnded := (err == nil && c.GetBool(cellTerminalKey)) || c.GetBool(CellStreamErrorWrittenKey)
 	if streamEnded {
-		if subScope {
+		if preserveParentHold {
 			if e := s.retainCellPost(cellCtx, p.CellRoute); e != nil {
 				slog.Warn("cell_subscope_hold_retain_failed", "account_id", a.ID)
 			}
@@ -505,6 +546,61 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 
 const cellToolWaitKey = "tool_gateway_tool_wait_observed"
 const cellTerminalKey = "tool_gateway_terminal_observed"
+const cellStreamModelNotFoundKey = "tool_gateway_stream_model_not_found"
+const cellModelNotFoundCooldownTTL = 5 * time.Minute
+
+type cellModelCooldownKey struct {
+	accountID int64
+	model     string
+}
+
+func normalizeCellCooldownModel(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
+}
+
+func isCellModelNotFoundBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	errType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.type").String()))
+	errMsg := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.message").String()))
+	if errType == "not_found_error" {
+		return strings.Contains(errMsg, "model") || errMsg == "" || errMsg == "not_found"
+	}
+	return strings.Contains(errMsg, "model_not_found") || strings.Contains(errMsg, "model not found")
+}
+
+func (s *GatewayService) markCellModelNotFound(accountID int64, model string, now time.Time) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	norm := normalizeCellCooldownModel(model)
+	if norm == "" {
+		return
+	}
+	s.cellModelNotFound.Store(cellModelCooldownKey{accountID: accountID, model: norm}, now.Add(cellModelNotFoundCooldownTTL))
+}
+
+func (s *GatewayService) isCellModelNotFoundCooledDown(accountID int64, model string, now time.Time) bool {
+	if s == nil || accountID <= 0 {
+		return false
+	}
+	norm := normalizeCellCooldownModel(model)
+	if norm == "" {
+		return false
+	}
+	k := cellModelCooldownKey{accountID: accountID, model: norm}
+	v, ok := s.cellModelNotFound.Load(k)
+	if !ok {
+		return false
+	}
+	until, ok := v.(time.Time)
+	if !ok || !until.After(now) {
+		s.cellModelNotFound.Delete(k)
+		return false
+	}
+	return true
+}
 
 func cellRetryStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status == 529 || status == http.StatusServiceUnavailable

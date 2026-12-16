@@ -197,6 +197,7 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	}
 	post := CellPost{
 		Key: k, Model: model, CountOnly: count, SideRequest: !count && req.SideRequest,
+		SubScope:     !count && isCellSubScopePayload(header, body),
 		Continuation: req.Continuation, ToolResult: !count && req.ToolResult,
 		StickyPolicy: s.resolveCellStickyPolicy(ctx, groupID),
 	}
@@ -248,7 +249,7 @@ func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *
 	} else {
 		policy = s.resolveCellStickyPolicy(ctx, k.Group)
 	}
-	return a != nil && !a.CellHardCooldown(model, now) && s.eligibleCellPost(ctx, a, CellPost{Key: k, Model: model, New: true, StickyPolicy: policy}, now)
+	return a != nil && !a.CellHardCooldown(model, now) && !s.isCellModelNotFoundCooledDown(a.ID, model, now) && s.eligibleCellPost(ctx, a, CellPost{Key: k, Model: model, New: true, StickyPolicy: policy}, now)
 }
 
 func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p CellPost, now time.Time) bool {

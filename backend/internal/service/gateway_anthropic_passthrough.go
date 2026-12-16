@@ -598,6 +598,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 						c.Set(cellToolWaitKey, cellReason == "tool_use")
 					case "error":
 						c.Set(CellStreamErrorWrittenKey, true)
+						if isCellModelNotFoundBody([]byte(trimmed)) {
+							c.Set(cellStreamModelNotFoundKey, true)
+						}
 					}
 				}
 				if anthropicStreamEventIsTerminal("", trimmed) {

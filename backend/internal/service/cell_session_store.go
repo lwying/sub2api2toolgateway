@@ -34,6 +34,8 @@ type CellPost struct {
 	CountOnly              bool
 	New                    bool
 	SideRequest            bool              // A stateless request selected before a session binding exists.
+	SubScope               bool              // Bound sub-scope / toolless side request that must not clobber an active parent hold.
+	CreatedHold            bool              // Set by Begin when this POST created a brand-new tool_gateway_run_holds row.
 	StickyPolicy           *CellStickyPolicy // Optional group-level Sticky-only policy resolved by GatewayService.
 }
 
