@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
 
@@ -252,9 +256,6 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		}
 		return nil, errors.New(reason)
 	}
-	if id := resp.Header.Get("X-AGW-Operation-Id"); id != "" && !isClientContextCanceled(c) {
-		c.Header("X-AGW-Operation-Id", id)
-	}
 	return resp, nil
 }
 
@@ -305,6 +306,247 @@ func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *AP
 // ErrCellResponseWritten is a terminal protocol reply, not a failed account attempt.
 var ErrCellResponseWritten = errors.New("cell returned a protocol response")
 
+var (
+	cellAGWHeaderPrefixRe = regexp.MustCompile(`(?i)x-agw-`)
+	cellAGWTokenRe        = regexp.MustCompile(`(?i)agw[-_]?`)
+	cellAGWWordRe         = regexp.MustCompile(`(?i)agw`)
+)
+
+func stripAGWHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(k)), "x-agw-") {
+			delete(h, k)
+		}
+	}
+}
+
+func sanitizeCellRequestID(opID string) string {
+	cleaned := cellAGWTokenRe.ReplaceAllString(strings.TrimSpace(opID), "")
+	cleaned = strings.TrimLeft(cleaned, "-_")
+	if cleaned == "" {
+		cleaned = strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	if strings.HasPrefix(strings.ToLower(cleaned), "req_") {
+		return cleaned
+	}
+	return "req_" + cleaned
+}
+
+func applyCellClientRequestID(dst, src http.Header) {
+	if dst == nil || src == nil {
+		return
+	}
+	if v := strings.TrimSpace(src.Get("x-request-id")); v != "" {
+		dst.Set("x-request-id", v)
+		return
+	}
+	if strings.TrimSpace(dst.Get("x-request-id")) != "" {
+		return
+	}
+	if opID := strings.TrimSpace(src.Get("X-AGW-Operation-Id")); opID != "" {
+		dst.Set("x-request-id", sanitizeCellRequestID(opID))
+	}
+}
+
+func neutralizeAGWText(msg string) string {
+	out := cellAGWHeaderPrefixRe.ReplaceAllString(msg, "x-gateway-")
+	out = cellAGWWordRe.ReplaceAllString(out, "gateway")
+	return out
+}
+
+func marshalCellErrorJSON(errType, message string) []byte {
+	payload := struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		Type: "error",
+	}
+	payload.Error.Type = errType
+	payload.Error.Message = message
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+func cellOpsRequestID(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	if opID := strings.TrimSpace(headers.Get("X-AGW-Operation-Id")); opID != "" {
+		return opID
+	}
+	return strings.TrimSpace(headers.Get("x-request-id"))
+}
+
+func (s *GatewayService) recordCellOpsUpstreamError(c *gin.Context, a *Account, statusCode int, headers http.Header, body []byte, kind, overrideMsg string) {
+	if c == nil || statusCode < 400 {
+		return
+	}
+	msg := strings.TrimSpace(overrideMsg)
+	if msg == "" {
+		msg = strings.TrimSpace(extractUpstreamErrorMessage(body))
+	}
+	if msg == "" {
+		msg = http.StatusText(statusCode)
+	}
+	detail := ""
+	if s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody && len(body) > 0 {
+		detail = truncateString(string(body), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+	}
+	reqID := cellOpsRequestID(headers)
+	setOpsUpstreamError(c, statusCode, msg, detail)
+	ev := OpsUpstreamErrorEvent{
+		Passthrough:        true,
+		UpstreamStatusCode: statusCode,
+		UpstreamRequestID:  reqID,
+		Kind:               kind,
+		Message:            msg,
+		Detail:             detail,
+	}
+	if a != nil {
+		ev.Platform = a.Platform
+		ev.AccountID = a.ID
+		ev.AccountName = a.Name
+		ev.ProxyID = opsUpstreamProxyID(a)
+		ev.ProxyName = opsUpstreamProxyName(a)
+	}
+	appendOpsUpstreamError(c, ev)
+}
+
+func sanitizeCellClientError(statusCode int, rawBody []byte) (clientStatus int, errType, clientMsg string, clientBody []byte, defaultShouldRetry string) {
+	const genericUnavailable = "Service temporarily unavailable"
+	rawErrType := strings.TrimSpace(gjson.GetBytes(rawBody, "error.type").String())
+	rawErrMsg := strings.TrimSpace(gjson.GetBytes(rawBody, "error.message").String())
+	rawLower := strings.ToLower(string(rawBody))
+	trimmedBody := bytes.TrimSpace(rawBody)
+
+	switch statusCode {
+	case http.StatusBadRequest:
+		if strings.EqualFold(rawErrMsg, "upstream_invalid_request") {
+			const msg = "Invalid request rejected by upstream"
+			return http.StatusBadRequest, "invalid_request_error", msg, marshalCellErrorJSON("invalid_request_error", msg), "false"
+		}
+		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") {
+			et := rawErrType
+			if et == "" {
+				et = "invalid_request_error"
+			}
+			cm := rawErrMsg
+			if cm == "" {
+				cm = "Invalid request"
+			}
+			return http.StatusBadRequest, et, cm, rawBody, "false"
+		}
+		msg := neutralizeAGWText(rawErrMsg)
+		if msg == "" {
+			msg = "Invalid request"
+		}
+		return http.StatusBadRequest, "invalid_request_error", msg, marshalCellErrorJSON("invalid_request_error", msg), "false"
+
+	case http.StatusUnauthorized:
+		return http.StatusServiceUnavailable, "api_error", genericUnavailable, marshalCellErrorJSON("api_error", genericUnavailable), ""
+
+	case http.StatusForbidden:
+		const msg = "Request not permitted for current plan or model"
+		return http.StatusForbidden, "permission_error", msg, marshalCellErrorJSON("permission_error", msg), "false"
+
+	case http.StatusNotFound:
+		if isCellModelNotFoundBody(rawBody) {
+			return http.StatusNotFound, "not_found_error", "model_not_found", marshalCellErrorJSON("not_found_error", "model_not_found"), ""
+		}
+		return http.StatusNotFound, "not_found_error", "Route unavailable", marshalCellErrorJSON("not_found_error", "Route unavailable"), ""
+
+	case http.StatusConflict:
+		if strings.Contains(rawLower, "env_unsafe") {
+			return http.StatusServiceUnavailable, "api_error", genericUnavailable, marshalCellErrorJSON("api_error", genericUnavailable), "false"
+		}
+		lowerMsg := strings.ToLower(rawErrMsg)
+		lowerErrField := strings.ToLower(strings.TrimSpace(gjson.GetBytes(rawBody, "error").String()))
+		retryDefault := "false"
+		if strings.Contains(lowerMsg, "session_busy") || lowerMsg == "busy" || lowerErrField == "busy" {
+			retryDefault = ""
+		}
+		et := rawErrType
+		if et == "" {
+			et = "invalid_request_error"
+		}
+		cm := rawErrMsg
+		if cm == "" {
+			cm = "Conflict"
+		}
+		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") {
+			return http.StatusConflict, et, cm, rawBody, retryDefault
+		}
+		msg := neutralizeAGWText(cm)
+		return http.StatusConflict, et, msg, marshalCellErrorJSON(et, msg), retryDefault
+
+	case http.StatusTooManyRequests:
+		const msg = "Rate limit exceeded, please retry later"
+		return http.StatusTooManyRequests, "rate_limit_error", msg, marshalCellErrorJSON("rate_limit_error", msg), ""
+
+	case 529:
+		const msg = "Upstream service overloaded, please retry later"
+		return 529, "overloaded_error", msg, marshalCellErrorJSON("overloaded_error", msg), ""
+
+	default:
+		return http.StatusServiceUnavailable, "api_error", genericUnavailable, marshalCellErrorJSON("api_error", genericUnavailable), ""
+	}
+}
+
+// WriteCellClientError writes a sanitized external-customer error response for
+// both direct Cell JSON replies and first-turn CellFirstPostRefused failover
+// exhaustion, guaranteeing zero X-AGW-* headers and consistent Retry-After /
+// X-Should-Retry control headers.
+func WriteCellClientError(c *gin.Context, statusCode int, respHeaders http.Header, rawBody []byte, streamStarted bool) {
+	if c == nil {
+		return
+	}
+	stripAGWHeaders(c.Writer.Header())
+	clientStatus, errType, clientMsg, clientBody, defaultShouldRetry := sanitizeCellClientError(statusCode, rawBody)
+
+	if streamStarted {
+		MarkOpsStreamError(c, errType, clientMsg, clientStatus)
+		if flusher, ok := c.Writer.(http.Flusher); ok {
+			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + `,"message":` + strconv.Quote(clientMsg) + `}}` + "\n\n"
+			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
+				_ = c.Error(err)
+			}
+			flusher.Flush()
+		}
+		return
+	}
+
+	applyCellClientRequestID(c.Writer.Header(), respHeaders)
+	if respHeaders != nil {
+		for _, name := range []string{"X-Should-Retry", "Retry-After"} {
+			if value := strings.TrimSpace(respHeaders.Get(name)); value != "" {
+				c.Header(name, value)
+			}
+		}
+	}
+	if defaultShouldRetry != "" && strings.TrimSpace(c.Writer.Header().Get("X-Should-Retry")) == "" {
+		c.Header("X-Should-Retry", defaultShouldRetry)
+	}
+	c.Data(clientStatus, "application/json", clientBody)
+}
+
+// WriteCellFailoverExhaustedError writes the final client response when a fresh
+// first-turn Cell failover attempt exhausts all candidate Cells.
+func WriteCellFailoverExhaustedError(c *gin.Context, failoverErr *UpstreamFailoverError, streamStarted bool) {
+	if c == nil || failoverErr == nil {
+		return
+	}
+	if c.GetInt(OpsUpstreamStatusCodeKey) == 0 && failoverErr.StatusCode > 0 {
+		setOpsUpstreamError(c, failoverErr.StatusCode, extractUpstreamErrorMessage(failoverErr.ResponseBody), "")
+	}
+	WriteCellClientError(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody, streamStarted)
+}
+
 func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *Account, resp *http.Response) error {
 	if resp.StatusCode == http.StatusUnauthorized {
 		code := "upstream_auth_unavailable"
@@ -322,14 +564,21 @@ func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *A
 				}
 			}
 		}
-		setOpsUpstreamError(c, http.StatusUnauthorized, code, "")
-		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": code}})
+		s.recordCellOpsUpstreamError(c, a, http.StatusUnauthorized, resp.Header, nil, "http_error", code)
+		WriteCellClientError(c, http.StatusUnauthorized, resp.Header, nil, false)
 		return nil
 	}
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode >= 400 {
+		s.recordCellOpsUpstreamError(c, a, resp.StatusCode, resp.Header, body, "http_error", "")
+		WriteCellClientError(c, resp.StatusCode, resp.Header, body, false)
+		return nil
+	}
+	stripAGWHeaders(c.Writer.Header())
+	applyCellClientRequestID(c.Writer.Header(), resp.Header)
 	for _, name := range []string{"X-Should-Retry", "Retry-After"} {
 		if value := resp.Header.Get(name); value != "" {
 			c.Header(name, value)
@@ -444,8 +693,8 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 				if err != nil {
 					return nil, err
 				}
-				// The replacement response owns the client-facing operation ID.
-				c.Writer.Header().Del("X-AGW-Operation-Id")
+				s.recordCellOpsUpstreamError(c, a, resp.StatusCode, resp.Header, body, "failover", "")
+				stripAGWHeaders(c.Writer.Header())
 				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
 			}
 		case "accepted":
@@ -461,8 +710,8 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 						if err != nil {
 							return nil, err
 						}
-						// The replacement response owns the client-facing operation ID.
-						c.Writer.Header().Del("X-AGW-Operation-Id")
+						s.recordCellOpsUpstreamError(c, a, resp.StatusCode, resp.Header, body, "failover", "")
+						stripAGWHeaders(c.Writer.Header())
 						return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header, CellFirstPostRefused: true}
 					}
 				} else if err := s.acceptCellPost(cellCtx, p.CellRoute); err != nil {

@@ -36,7 +36,8 @@ func TestToolGatewayForwardsRetryControlHeadersOnCellJSONErrors(t *testing.T) {
 		require.Equal(t, http.StatusConflict, w.Code)
 		require.Equal(t, payload, w.Body.String())
 		require.Equal(t, "false", w.Header().Get("X-Should-Retry"))
-		require.Equal(t, "op-409", w.Header().Get("X-AGW-Operation-Id"))
+		require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
+		require.Equal(t, "req_op-409", w.Header().Get("x-request-id"))
 		require.Empty(t, w.Header().Get("X-Agw-Billable-Usage"))
 	})
 
@@ -56,7 +57,8 @@ func TestToolGatewayForwardsRetryControlHeadersOnCellJSONErrors(t *testing.T) {
 		f.account.Extra["auth_mode"] = "env"
 		w := f.post("/v1/messages/count_tokens", cellRequest)
 		require.Equal(t, http.StatusServiceUnavailable, w.Code)
-		require.Equal(t, payload, w.Body.String())
+		require.Contains(t, w.Body.String(), "Service temporarily unavailable")
+		require.NotContains(t, w.Body.String(), "runtime_unavailable")
 		require.Equal(t, "7", w.Header().Get("Retry-After"))
 		require.Equal(t, "true", w.Header().Get("X-Should-Retry"))
 	})
