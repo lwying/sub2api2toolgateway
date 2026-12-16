@@ -43,7 +43,7 @@ func cellGateway(t *testing.T, reply func(*http.Request) (*http.Response, error)
 	t.Helper()
 	cfg := &config.Config{}
 	group := &service.Group{ID: 910, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 2}
-	account := &service.Account{ID: 911, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Credentials: map[string]any{"api_key": "dummy-cell-key", "base_url": "https://node.example:8443", "intercept_warmup_requests": true}, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01"}, AccountGroups: []service.AccountGroup{{AccountID: 911, GroupID: group.ID}}}
+	account := &service.Account{ID: 911, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Credentials: map[string]any{"api_key": "dummy-cell-key", "base_url": "https://node.example:8443", "intercept_warmup_requests": true}, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env"}, AccountGroups: []service.AccountGroup{{AccountID: 911, GroupID: group.ID}}}
 	snap := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{account}}, nil, nil, nil, nil)
 	usage := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 10)}
 	charges := &compatStreamUsageBillingRepo{}
@@ -315,7 +315,7 @@ func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
 		ID: 911, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, Schedulable: true, Concurrency: 4,
 		Credentials:   map[string]any{"api_key": "dummy-cell-key", "base_url": "https://node.example:8443"},
-		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "max_scopes": 12},
+		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env", "max_scopes": 12},
 		AccountGroups: []service.AccountGroup{{AccountID: 911, GroupID: 910}},
 	}
 	f.handler.gatewayService = service.NewGatewayService(
@@ -696,14 +696,14 @@ func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testin
 		ID: 911, Name: "cell-a", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, Schedulable: true, Concurrency: 3, Priority: 1,
 		Credentials:   map[string]any{"api_key": "key-cell-a", "base_url": "https://node.example:8443"},
-		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-a", "max_scopes": 12},
+		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-a", "auth_mode": "env", "max_scopes": 12},
 		AccountGroups: []service.AccountGroup{{AccountID: 911, GroupID: 910}},
 	}
 	cellB := &service.Account{
 		ID: 912, Name: "cell-b", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, Schedulable: true, Concurrency: 3, Priority: 2,
 		Credentials:   map[string]any{"api_key": "key-cell-b", "base_url": "https://node.example:8443"},
-		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-b", "max_scopes": 12},
+		Extra:         map[string]any{"tool_gateway_mode": true, "cell_id": "cell-b", "auth_mode": "env", "max_scopes": 12},
 		AccountGroups: []service.AccountGroup{{AccountID: 912, GroupID: 910}},
 	}
 	var seenKeys []string

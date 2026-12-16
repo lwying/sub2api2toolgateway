@@ -22,6 +22,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -1540,13 +1541,44 @@ func (s *GatewayService) listModelCatalogAccounts(ctx context.Context, groupID *
 	return s.accountRepo.ListSchedulable(ctx)
 }
 
+type cachedAvailableModels struct {
+	models        []string
+	authoritative bool
+}
+
+func cloneAvailableModelsSlice(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []string{}
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
+}
+
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	models, _ := s.GetAvailableModelsCatalog(ctx, groupID, platform)
+	return models
+}
+
+// GetAvailableModelsCatalog returns the aggregated model list for a group and
+// reports whether the returned slice is authoritative (i.e. already accounts
+// for every schedulable account in the group, such as ToolGateway subscription
+// catalogs, so callers with Group.ModelAllowlist must not merge static platform
+// defaults back in).
+func (s *GatewayService) GetAvailableModelsCatalog(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
-			if models, ok := cached.([]string); ok {
+			switch entry := cached.(type) {
+			case cachedAvailableModels:
 				modelsListCacheHitTotal.Add(1)
-				return cloneStringSlice(models)
+				return cloneAvailableModelsSlice(entry.models), entry.authoritative
+			case []string:
+				modelsListCacheHitTotal.Add(1)
+				return cloneAvailableModelsSlice(entry), false
 			}
 		}
 	}
@@ -1555,7 +1587,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	accounts, err := s.listModelCatalogAccounts(ctx, groupID)
 
 	if err != nil || len(accounts) == 0 {
-		return nil
+		return nil, false
 	}
 
 	// Filter by platform if specified. Mixed scheduling (a gemini group routing
@@ -1574,6 +1606,10 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// Collect unique models from all accounts
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
+	hasToolGatewayCatalog := false
+	hasUnmappedAnthropicDefaults := false
+	catalogNow := toolGatewayCatalogNow()
+	cooldownNow := time.Now()
 
 	for _, acc := range accounts {
 		// Default passthrough accepts models independently of model_mapping, so a
@@ -1594,6 +1630,9 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 				if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
 					continue
 				}
+				if acc.IsToolGateway() && s.isCellModelNotFoundCooledDown(acc.ID, model, cooldownNow) {
+					continue
+				}
 				modelSet[model] = struct{}{}
 				hasAnyMapping = true
 			}
@@ -1607,6 +1646,25 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 					modelSet[model] = struct{}{}
 				}
 			}
+		} else if acc.IsToolGateway() {
+			hasToolGatewayCatalog = true
+			hasAnyMapping = true
+			for _, model := range acc.toolGatewayListingModelIDs(catalogNow) {
+				if s.isCellModelNotFoundCooledDown(acc.ID, model, cooldownNow) {
+					continue
+				}
+				modelSet[model] = struct{}{}
+			}
+		} else if acc.Platform == PlatformAnthropic {
+			hasUnmappedAnthropicDefaults = true
+		}
+	}
+
+	// Preserve default Anthropic models of co-grouped unmapped ordinary accounts
+	// (OAuth / API Key) whenever a ToolGateway subscription catalog is present.
+	if hasToolGatewayCatalog && hasUnmappedAnthropicDefaults {
+		for _, model := range claude.DefaultModelIDs() {
+			modelSet[model] = struct{}{}
 		}
 	}
 
@@ -1614,23 +1672,29 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	if !hasAnyMapping && platform == PlatformOpenAI {
 		models := filterRetiredOpenAIModelIDs(accounts, openai.DefaultModelIDs())
 		if len(models) != len(openai.DefaultModels) {
-			return models
+			return models, false
 		}
 	}
 	if !hasAnyMapping {
 		if s.modelsListCache != nil {
-			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
+			s.modelsListCache.Set(cacheKey, cachedAvailableModels{models: nil, authoritative: false}, s.modelsListCacheTTL)
 			modelsListCacheStoreTotal.Add(1)
 		}
-		return nil
+		return nil, false
 	}
 
-	// Convert to slice
-	models := make([]string, 0, len(modelSet))
-	for model := range modelSet {
-		models = append(models, model)
+	// Convert to slice, preserving authoritative claude.DefaultModels ordering
+	// whenever ToolGateway subscription catalogs participate.
+	var models []string
+	if hasToolGatewayCatalog {
+		models = orderAnthropicCatalogModels(modelSet)
+	} else {
+		models = make([]string, 0, len(modelSet))
+		for model := range modelSet {
+			models = append(models, model)
+		}
+		sort.Strings(models)
 	}
-	sort.Strings(models)
 
 	if platform == PlatformOpenAI {
 		models = supplementUnmappedOpenAIModels(accounts, models)
@@ -1638,15 +1702,18 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		// nil means "use defaults" to listing callers; an empty filtered catalog
 		// must remain authoritative instead of resurrecting retired defaults.
 		if len(models) == 0 {
-			return models
+			return models, false
 		}
 	}
 
 	if s.modelsListCache != nil {
-		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
+		s.modelsListCache.Set(cacheKey, cachedAvailableModels{
+			models:        cloneAvailableModelsSlice(models),
+			authoritative: hasToolGatewayCatalog,
+		}, s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}
-	return cloneStringSlice(models)
+	return cloneAvailableModelsSlice(models), hasToolGatewayCatalog
 }
 
 // compositeOwnershipQueryPlatforms 返回 ownership 候选扫描的平台全集。

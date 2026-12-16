@@ -1481,7 +1481,7 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	}
 
 	// Get available models from account configurations for the selected group platform.
-	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
+	availableModels, authoritative := h.gatewayService.GetAvailableModelsCatalog(c.Request.Context(), groupID, platform)
 	if platform == service.PlatformAnthropic {
 		var group *service.Group
 		if apiKey != nil {
@@ -1489,22 +1489,22 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		}
 		source := availableModels
 		if group != nil && group.ModelAllowlistEnabled() {
-			source = modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
-		} else if len(source) == 0 {
+			source = modelListingSourceWithAuthority(platform, availableModels, defaultModelIDsForPlatform(platform), authoritative)
+		} else if len(source) == 0 && !authoritative {
 			source = defaultModelIDsForPlatform(platform)
 		}
 		expanded := h.gatewayService.ExpandAnthropicLongContextModels(c.Request.Context(), group, source)
-		if len(availableModels) > 0 || len(expanded) > len(source) || (group != nil && group.ModelAllowlistEnabled()) {
+		if len(availableModels) > 0 || authoritative || len(expanded) > len(source) || (group != nil && group.ModelAllowlistEnabled()) {
 			availableModels = expanded
 		}
 	}
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-		source := modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
+		source := modelListingSourceWithAuthority(platform, availableModels, defaultModelIDsForPlatform(platform), authoritative)
 		writeAllowlistedModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(source))
 		return
 	}
 
-	if len(availableModels) > 0 || (platform == service.PlatformOpenAI && availableModels != nil) {
+	if len(availableModels) > 0 || (authoritative && availableModels != nil) || (platform == service.PlatformOpenAI && availableModels != nil) {
 		writeModelsList(c, platform, availableModels)
 		return
 	}
@@ -1600,12 +1600,12 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		return models
 	}
 
-	availableModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+	availableModels, authoritative := h.gatewayService.GetAvailableModelsCatalog(ctx, groupID, platform)
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
 	if group.ModelAllowlistEnabled() {
-		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
+		return group.ModelAllowlist.FilterForListing(modelListingSourceWithAuthority(platform, availableModels, fallbackModels, authoritative))
 	}
-	if len(availableModels) > 0 {
+	if len(availableModels) > 0 || (authoritative && availableModels != nil) {
 		return availableModels
 	}
 	return fallbackModels
@@ -1625,8 +1625,8 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 		if platform == service.PlatformTypeSafe && !includeSystemOne {
 			continue
 		}
-		platformModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
-		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
+		platformModels, authoritative := h.gatewayService.GetAvailableModelsCatalog(ctx, groupID, platform)
+		if len(platformModels) == 0 && !authoritative && (platform != service.PlatformOpenAI || platformModels == nil) {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
 			if _, ok := schedulablePlatforms[platform]; ok && !service.IsMultiProtocolAPIKeyProvider(platform) {
@@ -1667,8 +1667,16 @@ func writeModelsList(c *gin.Context, platform string, modelIDs []string) {
 		writeGrokModelsList(c, modelIDs)
 		return
 	}
+	claudeDefaultsByID := make(map[string]claude.Model, len(claude.DefaultModels))
+	for _, model := range claude.DefaultModels {
+		claudeDefaultsByID[model.ID] = model
+	}
 	models := make([]claude.Model, 0, len(modelIDs))
 	for _, modelID := range modelIDs {
+		if model, ok := claudeDefaultsByID[modelID]; ok {
+			models = append(models, model)
+			continue
+		}
 		models = append(models, claude.Model{
 			ID:          modelID,
 			Type:        "model",
@@ -1775,6 +1783,13 @@ func writeOpenAIModelsList(c *gin.Context, modelIDs []string) {
 // 与平台默认列表（fallbackModels）。账号映射为空时回落默认列表；Anthropic
 // 平台两者取并集，其余平台以账号映射键为准。
 func modelListingSource(platform string, availableModels, fallbackModels []string) []string {
+	return modelListingSourceWithAuthority(platform, availableModels, fallbackModels, false)
+}
+
+func modelListingSourceWithAuthority(platform string, availableModels, fallbackModels []string, authoritative bool) []string {
+	if authoritative && availableModels != nil {
+		return availableModels
+	}
 	if platform == service.PlatformOpenAI && availableModels != nil {
 		return availableModels
 	}

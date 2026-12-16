@@ -1,0 +1,553 @@
+//go:build unit
+
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+type claudeCatalogModelItem struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   string `json:"created_at"`
+}
+
+type claudeCatalogListResponse struct {
+	Object string                   `json:"object"`
+	Data   []claudeCatalogModelItem `json:"data"`
+}
+
+func newToolGatewayAccountForCatalogTest(id int64, priority int, extra map[string]any, mapping map[string]any, groupID int64) service.Account {
+	mergedExtra := map[string]any{
+		"tool_gateway_mode": true,
+		"cell_id":           "cell-" + string(rune('a'+id%26)),
+		"node_schedulable":  true,
+	}
+	for k, v := range extra {
+		mergedExtra[k] = v
+	}
+	creds := map[string]any{
+		"api_key":  "cell-key-" + mergedExtra["cell_id"].(string),
+		"base_url": "https://node.example:8443",
+	}
+	if mapping != nil {
+		creds["model_mapping"] = mapping
+	}
+	return service.Account{
+		ID:            id,
+		Name:          "tg-" + mergedExtra["cell_id"].(string),
+		Platform:      service.PlatformAnthropic,
+		Type:          service.AccountTypeAPIKey,
+		Status:        service.StatusActive,
+		Schedulable:   true,
+		Concurrency:   4,
+		Priority:      priority,
+		Credentials:   creds,
+		Extra:         mergedExtra,
+		AccountGroups: []service.AccountGroup{{AccountID: id, GroupID: groupID}},
+	}
+}
+
+func callModelsEndpointForCatalogTest(t *testing.T, h *GatewayHandler, group *service.Group) claudeCatalogListResponse {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+	h.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp claudeCatalogListResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp
+}
+
+func catalogItemIDs(items []claudeCatalogModelItem) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.ID)
+	}
+	return out
+}
+
+func TestToolGatewayModels_ProCatalogPrunesAndPreservesDisplayMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID int64 = 9501
+
+	proCell := newToolGatewayAccountForCatalogTest(1, 1, map[string]any{
+		"auth_mode":         "login",
+		"subscription_type": "pro",
+	}, nil, groupID)
+
+	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+		byGroup: map[int64][]service.Account{groupID: {proCell}},
+	})
+	group := &service.Group{ID: groupID, Platform: service.PlatformAnthropic}
+
+	resp := callModelsEndpointForCatalogTest(t, h, group)
+	ids := catalogItemIDs(resp.Data)
+
+	want := []string{
+		"claude-opus-4-6",
+		"claude-opus-4-7",
+		"claude-opus-4-8",
+		"claude-opus-5-5",
+		"claude-opus-5",
+		"claude-sonnet-5-5",
+		"claude-sonnet-5",
+		"claude-sonnet-4-6",
+		"claude-haiku-5-5",
+	}
+	require.Equal(t, want, ids)
+
+	for _, forbidden := range []string{
+		"claude-fable-5-2",
+		"claude-fable-5-1",
+		"claude-fable-5",
+		"claude-mythos-5-2",
+		"claude-opus-4-5-20251101",
+		"claude-sonnet-4-5-20250929",
+		"claude-haiku-4-5-20251001",
+	} {
+		require.NotContains(t, ids, forbidden)
+	}
+
+	defaultsByID := make(map[string]claude.Model, len(claude.DefaultModels))
+	for _, m := range claude.DefaultModels {
+		defaultsByID[m.ID] = m
+	}
+	for _, item := range resp.Data {
+		expected := defaultsByID[item.ID]
+		require.Equal(t, expected.DisplayName, item.DisplayName, "model=%s must keep DefaultModels display_name", item.ID)
+		require.Equal(t, expected.CreatedAt, item.CreatedAt, "model=%s must keep DefaultModels created_at", item.ID)
+	}
+}
+
+func TestToolGatewayModels_MaxExtraUsageAndMixedEnvCatalog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("max tier exposes Fable 5/5.1/5.2 in DefaultModels order and still hides Mythos and 4.5", func(t *testing.T) {
+		const groupID int64 = 9502
+		maxCell := newToolGatewayAccountForCatalogTest(2, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "max",
+		}, nil, groupID)
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {maxCell}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		want := []string{
+			"claude-fable-5-2",
+			"claude-fable-5-1",
+			"claude-fable-5",
+			"claude-opus-4-6",
+			"claude-opus-4-7",
+			"claude-opus-4-8",
+			"claude-opus-5-5",
+			"claude-opus-5",
+			"claude-sonnet-5-5",
+			"claude-sonnet-5",
+			"claude-sonnet-4-6",
+			"claude-haiku-5-5",
+		}
+		require.Equal(t, want, catalogItemIDs(resp.Data))
+	})
+
+	t.Run("pro with extra_usage_enabled exposes Fable models", func(t *testing.T) {
+		const groupID int64 = 9503
+		proExtra := newToolGatewayAccountForCatalogTest(3, 1, map[string]any{
+			"auth_mode":           "login",
+			"subscription_type":   "pro",
+			"extra_usage_enabled": true,
+		}, nil, groupID)
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proExtra}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		ids := catalogItemIDs(resp.Data)
+		require.Contains(t, ids, "claude-fable-5-2")
+		require.Contains(t, ids, "claude-fable-5-1")
+		require.Contains(t, ids, "claude-fable-5")
+		require.NotContains(t, ids, "claude-mythos-5-2")
+	})
+
+	t.Run("pro cell plus unmapped env cell does not swallow default 16 models", func(t *testing.T) {
+		const groupID int64 = 9504
+		proCell := newToolGatewayAccountForCatalogTest(4, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		envCell := newToolGatewayAccountForCatalogTest(5, 2, map[string]any{
+			"auth_mode": "env",
+		}, nil, groupID)
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell, envCell}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		require.Equal(t, claude.DefaultModelIDs(), catalogItemIDs(resp.Data))
+	})
+
+	t.Run("pro cell plus unmapped normal anthropic oauth does not swallow default 16 models", func(t *testing.T) {
+		const groupID int64 = 9505
+		proCell := newToolGatewayAccountForCatalogTest(6, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		normalOAuth := service.Account{
+			ID:            7,
+			Platform:      service.PlatformAnthropic,
+			Type:          service.AccountTypeOAuth,
+			Status:        service.StatusActive,
+			Schedulable:   true,
+			AccountGroups: []service.AccountGroup{{AccountID: 7, GroupID: groupID}},
+		}
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell, normalOAuth}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		require.Equal(t, claude.DefaultModelIDs(), catalogItemIDs(resp.Data))
+	})
+
+	t.Run("pro cell with group ModelAllowlist does not resurrect Fable from fallback defaults", func(t *testing.T) {
+		const groupID int64 = 9506
+		proCell := newToolGatewayAccountForCatalogTest(8, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell}},
+		})
+		group := &service.Group{
+			ID:       groupID,
+			Platform: service.PlatformAnthropic,
+			ModelAllowlist: service.GroupModelAllowlist{
+				Enabled: true,
+				Models:  []string{"claude-fable-5-2", "claude-sonnet-5-5"},
+			},
+		}
+		resp := callModelsEndpointForCatalogTest(t, h, group)
+		require.Equal(t, []string{"claude-sonnet-5-5"}, catalogItemIDs(resp.Data))
+		require.Equal(t, "Claude Sonnet 5.5", resp.Data[0].DisplayName)
+	})
+
+	t.Run("composite group prunes Pro ToolGateway models and keeps display_name", func(t *testing.T) {
+		const groupID int64 = 9507
+		proCell := newToolGatewayAccountForCatalogTest(9, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		openAI := service.Account{
+			ID:          10,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Credentials: map[string]any{"model_mapping": map[string]any{"gpt-5.4": "gpt-5.4"}},
+		}
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell, openAI}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformComposite})
+		ids := catalogItemIDs(resp.Data)
+		require.Contains(t, ids, "claude-sonnet-5-5")
+		require.Contains(t, ids, "gpt-5.4")
+		require.NotContains(t, ids, "claude-fable-5-2")
+		require.NotContains(t, ids, "claude-mythos-5-2")
+		require.NotContains(t, ids, "claude-haiku-4-5-20251001")
+		for _, item := range resp.Data {
+			if item.ID == "claude-sonnet-5-5" {
+				require.Equal(t, "Claude Sonnet 5.5", item.DisplayName)
+			}
+		}
+	})
+}
+
+type affinityCellPinStore struct {
+	recordingCellPinStore
+	mu          sync.Mutex
+	cellIDs     []int64
+	affinityIDs []int64
+	boundByKey  map[string]int64
+}
+
+func (s *affinityCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
+	return s.cellIDs, nil
+}
+
+func (s *affinityCellPinStore) TenantAffinityCells(context.Context, int64, int64) ([]int64, error) {
+	return s.affinityIDs, nil
+}
+
+func (s *affinityCellPinStore) Lookup(_ context.Context, k service.CellSessionKey) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.boundByKey != nil {
+		if id, ok := s.boundByKey[k.ID]; ok {
+			return id, nil
+		}
+	}
+	return 0, nil
+}
+
+func (s *affinityCellPinStore) Accept(_ context.Context, p service.CellPost) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.boundByKey == nil {
+		s.boundByKey = map[string]int64{}
+	}
+	s.boundByKey[p.Key.ID] = p.Account
+	return s.recordingCellPinStore.Accept(context.Background(), p)
+}
+
+func newCellRoutingTestHandler(t *testing.T, group *service.Group, accounts []*service.Account, pins service.CellPinStore, reply func(*http.Request) (*http.Response, error)) (*GatewayHandler, *service.APIKey) {
+	t.Helper()
+	cfg := &config.Config{}
+	snap := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
+	usage := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 10)}
+	charges := &compatStreamUsageBillingRepo{}
+	slots := service.NewConcurrencyService(&fakeConcurrencyCache{})
+	gw := service.NewGatewayService(
+		nil, &fakeGroupRepo{group: group}, usage, charges, nil, nil, nil, &stickyWritebackCache{},
+		cfg, snap, slots, service.NewBillingService(cfg, nil), nil, nil, nil,
+		nodeIngressStub{reply}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	if pins != nil {
+		gw.SetCellPins(pins)
+	}
+	cache := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(cache.Stop)
+	h := &GatewayHandler{
+		gatewayService:      gw,
+		billingCacheService: cache,
+		cfg:                 cfg,
+		maxAccountSwitches:  1,
+		concurrencyHelper:   NewConcurrencyHelper(slots, SSEPingFormatClaude, 0),
+	}
+	key := &service.APIKey{
+		ID:      9600,
+		UserID:  9601,
+		GroupID: &group.ID,
+		Group:   group,
+		User:    &service.User{ID: 9601, Balance: 100},
+	}
+	return h, key
+}
+
+func postCellMessagesForCatalogTest(h *GatewayHandler, key *service.APIKey, sessionID, body string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	c.Request.Header = http.Header{
+		"Content-Type":             {"application/json"},
+		"X-Claude-Code-Session-Id": {sessionID},
+		"Anthropic-Version":        {"2023-06-01"},
+	}
+	c.Set(string(middleware2.ContextKeyAPIKey), key)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: key.UserID, Concurrency: 4})
+	h.Messages(c)
+	return w
+}
+
+func TestToolGatewayMessages_MixedGroupSkipsProForFableEvenWithPriorityAndAffinity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 9610, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
+	proCell := newToolGatewayAccountForCatalogTest(9101, 1, map[string]any{
+		"cell_id":           "cell-pro",
+		"auth_mode":         "login",
+		"subscription_type": "pro",
+	}, nil, group.ID)
+	maxCell := newToolGatewayAccountForCatalogTest(9102, 10, map[string]any{
+		"cell_id":           "cell-max",
+		"auth_mode":         "login",
+		"subscription_type": "max",
+	}, nil, group.ID)
+
+	for _, model := range []string{"claude-fable-5-2", "claude-fable-5-2[1m]"} {
+		t.Run(model, func(t *testing.T) {
+			var hitKeys []string
+			pins := &affinityCellPinStore{
+				cellIDs:     []int64{proCell.ID, maxCell.ID},
+				affinityIDs: []int64{proCell.ID}, // Strong tenant affinity toward Pro must still be skipped!
+			}
+			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell, &maxCell}, pins, func(r *http.Request) (*http.Response, error) {
+				hitKeys = append(hitKeys, r.Header.Get("X-Api-Key"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_max","type":"message","role":"assistant","model":"claude-fable-5-2","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+				}, nil
+			})
+			body := `{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`
+			w := postCellMessagesForCatalogTest(h, key, "sess-fable-"+model, body)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, []string{"cell-key-cell-max"}, hitKeys, "Fable must 100%% skip Pro and route to Max")
+		})
+	}
+}
+
+func TestToolGatewayMessages_PureProRejectsFableMythosAndAdmitsBackgroundHaiku45(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 9611, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
+	proCell := newToolGatewayAccountForCatalogTest(9111, 1, map[string]any{
+		"cell_id":           "cell-pro-only",
+		"auth_mode":         "login",
+		"subscription_type": "pro",
+	}, nil, group.ID)
+
+	for _, rejected := range []string{"claude-fable-5-2", "claude-fable-5-2[1m]", "claude-mythos-5-2"} {
+		t.Run("reject "+rejected, func(t *testing.T) {
+			upstreamCalls := 0
+			pins := &affinityCellPinStore{cellIDs: []int64{proCell.ID}}
+			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, pins, func(*http.Request) (*http.Response, error) {
+				upstreamCalls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_unexpected","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)),
+				}, nil
+			})
+			body := `{"model":"` + rejected + `","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`
+			w := postCellMessagesForCatalogTest(h, key, "sess-reject-"+rejected, body)
+			require.NotEqual(t, http.StatusOK, w.Code, "Pro-only group must reject %s", rejected)
+			require.Zero(t, upstreamCalls, "Pro Cell must receive 0 upstream requests for %s", rejected)
+		})
+	}
+
+	for _, haiku := range []string{"claude-haiku-4-5-20251001", "claude-haiku-4-5"} {
+		t.Run("admit implicit background "+haiku, func(t *testing.T) {
+			upstreamCalls := 0
+			pins := &affinityCellPinStore{cellIDs: []int64{proCell.ID}}
+			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, pins, func(*http.Request) (*http.Response, error) {
+				upstreamCalls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_haiku","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"title"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+				}, nil
+			})
+			body := `{"model":"` + haiku + `","max_tokens":64,"messages":[{"role":"user","content":"Generate a short title"}]}`
+			w := postCellMessagesForCatalogTest(h, key, "sess-haiku-"+haiku, body)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, 1, upstreamCalls)
+		})
+	}
+}
+
+func TestToolGatewayMessages_BoundCellContinuationNotCutOffBySubscriptionCatalog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 9612, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
+	proCell := newToolGatewayAccountForCatalogTest(9121, 1, map[string]any{
+		"cell_id":           "cell-bound-pro",
+		"auth_mode":         "login",
+		"subscription_type": "pro",
+	}, nil, group.ID)
+
+	upstreamCalls := 0
+	pins := &affinityCellPinStore{
+		cellIDs:    []int64{proCell.ID},
+		boundByKey: map[string]int64{"sess-existing-fable": proCell.ID},
+	}
+	h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, pins, func(*http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"msg_cont","type":"message","role":"assistant","model":"claude-fable-5-2","content":[{"type":"text","text":"continued"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+		}, nil
+	})
+	body := `{"model":"claude-fable-5-2","max_tokens":64,"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","content":"reply 1"},{"role":"user","content":"turn 2"}]}`
+	w := postCellMessagesForCatalogTest(h, key, "sess-existing-fable", body)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, 1, upstreamCalls)
+}
+
+func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("GET /v1/models omits claude-sonnet-4-6 at and after 2026-12-18T00:00:00Z", func(t *testing.T) {
+		restore := service.SetToolGatewayCatalogNowForTest(func() time.Time {
+			return time.Date(2026, time.December, 18, 0, 0, 0, 0, time.UTC)
+		})
+		defer restore()
+
+		const groupID int64 = 9508
+		proCell := newToolGatewayAccountForCatalogTest(11, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		ids := catalogItemIDs(resp.Data)
+		require.NotContains(t, ids, "claude-sonnet-4-6")
+		require.Contains(t, ids, "claude-sonnet-5-5")
+		require.Len(t, ids, 8)
+	})
+
+	t.Run("CodexModels prunes Pro ToolGateway catalog and respects ModelAllowlist", func(t *testing.T) {
+		const groupID int64 = 9509
+		proCell := newToolGatewayAccountForCatalogTest(12, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell}},
+		})
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/models?client_version=0.147.0", nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+			Group: &service.Group{
+				ID:       groupID,
+				Platform: service.PlatformAnthropic,
+				ModelAllowlist: service.GroupModelAllowlist{
+					Enabled: true,
+					Models:  []string{"claude-fable-5-2", "claude-sonnet-5-5"},
+				},
+			},
+		})
+		h.CodexModels(c)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got codexModelsResponseForTest
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		require.Equal(t, []string{"claude-sonnet-5-5"}, codexModelSlugsForTest(got.Models))
+	})
+
+	t.Run("ExpandAnthropicLongContextModels expands supported Pro models without leaking Fable", func(t *testing.T) {
+		const groupID int64 = 9510
+		proCell := newToolGatewayAccountForCatalogTest(13, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, groupID)
+		proCell.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{
+			Models: map[string]service.UpstreamModelMetadata{
+				"claude-sonnet-5-5": {ContextWindow: 1_000_000},
+				"claude-fable-5-2":  {ContextWindow: 1_000_000},
+			},
+		})
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {proCell}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		ids := catalogItemIDs(resp.Data)
+		require.Contains(t, ids, "claude-sonnet-5-5[1m]")
+		require.NotContains(t, ids, "claude-fable-5-2")
+		require.NotContains(t, ids, "claude-fable-5-2[1m]")
+	})
+}

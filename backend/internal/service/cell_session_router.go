@@ -252,9 +252,16 @@ func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *
 	return a != nil && !a.CellHardCooldown(model, now) && !s.isCellModelNotFoundCooledDown(a.ID, model, now) && s.eligibleCellPost(ctx, a, CellPost{Key: k, Model: model, New: true, StickyPolicy: policy}, now)
 }
 
+func (s *GatewayService) isModelSupportedForCellPost(ctx context.Context, a *Account, p CellPost) bool {
+	if !p.New && a != nil && a.usesToolGatewaySubscriptionCatalog() {
+		return true
+	}
+	return s.isModelSupportedByAccountWithContext(ctx, a, p.Model)
+}
+
 func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p CellPost, now time.Time) bool {
 	model, k := p.Model, p.Key
-	if !a.cellAdmitsPost(p, now) || !s.isAccountInGroup(a, &k.Group) || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isModelSupportedByAccountWithContext(ctx, a, model) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
+	if !a.cellAdmitsPost(p, now) || !s.isAccountInGroup(a, &k.Group) || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isModelSupportedForCellPost(ctx, a, p) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
 		return false
 	}
 	if g, ok := ctx.Value(ctxkey.Group).(*Group); ok && g != nil {

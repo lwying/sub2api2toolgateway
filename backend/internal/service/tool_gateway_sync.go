@@ -285,5 +285,12 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 			}
 		}
 	}
-	return repo.ApplyToolGatewaySync(ctx, &batch, cipher)
+	res, err := repo.ApplyToolGatewaySync(ctx, &batch, cipher)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || res.Created > 0 || res.Updated > 0 || res.Skipped == 0 {
+		s.invalidateAvailableModelsCache(nil, PlatformAnthropic)
+	}
+	return res, nil
 }

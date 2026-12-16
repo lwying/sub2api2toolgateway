@@ -1074,6 +1074,9 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 	}
 	mapping := a.GetModelMapping()
 	if len(mapping) == 0 {
+		if a.IsToolGateway() {
+			return a.isToolGatewaySubscriptionModelSupported(requestedModel, toolGatewayCatalogNow())
+		}
 		if a.IsOpenAIOAuth() {
 			return isOpenAIOAuthServableModel(requestedModel)
 		}
