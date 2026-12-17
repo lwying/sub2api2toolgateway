@@ -220,6 +220,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	// 客户端操作系统白名单检查（在并发占槽、余额预留、Cell hold 与选号之前）
+	if !enforceGroupClientOS(c, apiKey.Group, body, h.errorResponse) {
+		return
+	}
+
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))
 
@@ -379,6 +384,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
+					return
+				}
+				if handleClientOSSelectionError(c, err, func(cc *gin.Context, status int, errType, message string) {
+					h.handleStreamingAwareError(cc, status, errType, message, streamStarted)
+				}) {
 					return
 				}
 				if len(fs.FailedAccountIDs) == 0 {
@@ -758,6 +768,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
+					return
+				}
+				if handleClientOSSelectionError(c, err, func(cc *gin.Context, status int, errType, message string) {
+					h.handleStreamingAwareError(cc, status, errType, message, streamStarted)
+				}) {
 					return
 				}
 				if len(fs.FailedAccountIDs) == 0 {
@@ -1301,6 +1316,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 								zap.String("fallback_subscription_type", fallbackGroup.SubscriptionType),
 							)
 							_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
+							return
+						}
+						if !enforceGroupClientOS(c, fallbackGroup, body, func(cc *gin.Context, status int, errType, message string) {
+							h.handleStreamingAwareError(cc, status, errType, message, streamStarted)
+						}) {
 							return
 						}
 						fallbackAPIKey := cloneAPIKeyWithGroup(apiKey, fallbackGroup)
@@ -2535,6 +2555,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	body = parsedReq.Body.Bytes()
 	// count_tokens 走 messages 严格校验时，复用已解析请求，避免二次反序列化。
 	SetClaudeCodeClientContext(c, body, parsedReq)
+	if !enforceGroupClientOS(c, apiKey.Group, body, h.errorResponse) {
+		return
+	}
 	ensureCompositeTargetPlatform(c, apiKey, parsedReq.Model)
 	reqLog = reqLog.With(zap.String("model", parsedReq.Model), zap.Bool("stream", parsedReq.Stream))
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
@@ -2595,6 +2618,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		for {
 			account, err = h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model, excludedAccountIDs)
 			if err != nil {
+				if handleClientOSSelectionError(c, err, h.errorResponse) {
+					return
+				}
 				reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
 				if !cls.ModelNotFound {

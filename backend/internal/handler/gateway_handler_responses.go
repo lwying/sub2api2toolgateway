@@ -126,6 +126,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			"This group is restricted to Claude Code clients (/v1/messages only)")
 		return
 	}
+	if !enforceGroupClientOS(c, apiKey.Group, body, h.responsesErrorResponse) {
+		return
+	}
+	requestCtx = c.Request.Context()
 	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ImageGenerationPermissionMessage())
 		return
@@ -254,6 +258,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
+				return
+			}
+			if handleClientOSSelectionError(c, err, h.responsesErrorResponse) {
 				return
 			}
 			if len(fs.FailedAccountIDs) == 0 {

@@ -44,6 +44,9 @@ func (h *GatewayHandler) selectCellRoute(c *gin.Context, key *service.APIKey, bo
 		} else {
 			h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", err.Error())
 		}
+	case errors.Is(err, service.ErrClientOSNotAllowed):
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ErrClientOSNotAllowed.Error())
 	case errors.Is(err, service.ErrInvalidCellSession):
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "An explicit valid conversation identifier is required")
 	case errors.Is(err, service.ErrCellSessionOwner):

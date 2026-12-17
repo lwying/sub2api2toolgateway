@@ -578,6 +578,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		return nil, err
 	}
 
+	allowedClientOS, err := NormalizeAllowedClientOS(input.AllowedClientOS)
+	if err != nil {
+		return nil, infraerrors.Newf(http.StatusBadRequest, "INVALID_ALLOWED_CLIENT_OS", "%v", err)
+	}
+
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
@@ -621,6 +626,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		AudioTTSPricePerMillionChars:    audioTTSPricePerMillionChars,
 		AudioSTTPricePerHour:            audioSTTPricePerHour,
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
+		AllowedClientOS:                 allowedClientOS,
 		FallbackGroupID:                 input.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: fallbackOnInvalidRequest,
 		ModelRouting:                    input.ModelRouting,
@@ -969,6 +975,13 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// Claude Code 客户端限制
 	if input.ClaudeCodeOnly != nil {
 		group.ClaudeCodeOnly = *input.ClaudeCodeOnly
+	}
+	if input.AllowedClientOS != nil {
+		allowedClientOS, err := NormalizeAllowedClientOS(*input.AllowedClientOS)
+		if err != nil {
+			return nil, infraerrors.Newf(http.StatusBadRequest, "INVALID_ALLOWED_CLIENT_OS", "%v", err)
+		}
+		group.AllowedClientOS = allowedClientOS
 	}
 	if input.FallbackGroupID != nil {
 		// 校验降级分组

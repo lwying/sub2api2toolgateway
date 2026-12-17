@@ -1245,6 +1245,18 @@ export default {
         fallbackHint: 'Non-Claude Code requests will use this group. Leave empty to reject directly.',
         noFallback: 'No Fallback (Reject)'
       },
+      clientOS: {
+        title: 'Client OS Restriction',
+        tooltip: 'Restrict requests in this group to specific client operating systems detected from SDK headers, User-Agent, or request environment hints. Clients on other or unknown operating systems are rejected with 403.',
+        hint: 'Leave all unchecked to allow all operating systems (unrestricted).',
+        unrestricted: 'Unrestricted',
+        badgeTooltip: 'Allowed client OS: {os}',
+        options: {
+          windows: 'Windows',
+          macos: 'macOS',
+          linux: 'Linux'
+        }
+      },
       openaiMessages: {
         title: 'OpenAI Messages Dispatch',
         allowDispatch: 'Allow /v1/messages dispatch',

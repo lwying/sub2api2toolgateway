@@ -90,4 +90,7 @@ const (
 
 	// ClaudeCodeVersion stores the extracted Claude Code version from User-Agent (e.g. "2.1.22")
 	ClaudeCodeVersion Key = "ctx_claude_code_version"
+
+	// ClientOS stores the detected canonical client operating system ("windows", "macos", "linux", or "")
+	ClientOS Key = "ctx_client_os"
 )

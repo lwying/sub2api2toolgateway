@@ -972,6 +972,13 @@ func (s *GatewayService) resolveGatewayGroup(ctx context.Context, groupID *int64
 			return nil, nil, err
 		}
 
+		if group.HasClientOSRestriction() {
+			clientOS, _ := ClientOSFromContext(ctx)
+			if !group.AllowsClientOS(clientOS) {
+				return nil, nil, ErrClientOSNotAllowed
+			}
+		}
+
 		if !group.ClaudeCodeOnly || IsClaudeCodeClient(ctx) {
 			return group, &currentID, nil
 		}
@@ -992,8 +999,18 @@ func (s *GatewayService) checkClaudeCodeRestriction(ctx context.Context, groupID
 		return nil, groupID, nil
 	}
 
-	// 强制平台模式不检查 Claude Code 限制
+	// 强制平台模式不检查 Claude Code 限制，但仍需执行分组级客户端操作系统白名单
 	if forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string); hasForcePlatform && forcePlatform != "" {
+		group := s.groupFromContext(ctx, *groupID)
+		if group == nil && s.groupRepo != nil {
+			group, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
+		}
+		if group != nil && group.HasClientOSRestriction() {
+			clientOS, _ := ClientOSFromContext(ctx)
+			if !group.AllowsClientOS(clientOS) {
+				return nil, nil, ErrClientOSNotAllowed
+			}
+		}
 		return nil, groupID, nil
 	}
 

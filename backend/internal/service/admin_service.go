@@ -280,8 +280,9 @@ type CreateGroupInput struct {
 	AudioRealtimePricePerMin     *float64
 	AudioTTSPricePerMillionChars *float64
 	AudioSTTPricePerHour         *float64
-	ClaudeCodeOnly               bool   // 仅允许 Claude Code 客户端
-	FallbackGroupID              *int64 // 降级分组 ID
+	ClaudeCodeOnly               bool     // 仅允许 Claude Code 客户端
+	AllowedClientOS              []string // 允许访问此分组的客户端操作系统白名单（空表示不限制）
+	FallbackGroupID              *int64   // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
 	// 模型路由配置（仅 anthropic 平台使用）
@@ -364,8 +365,9 @@ type UpdateGroupInput struct {
 	AudioRealtimePricePerMin     *float64
 	AudioTTSPricePerMillionChars *float64
 	AudioSTTPricePerHour         *float64
-	ClaudeCodeOnly               *bool  // 仅允许 Claude Code 客户端
-	FallbackGroupID              *int64 // 降级分组 ID
+	ClaudeCodeOnly               *bool     // 仅允许 Claude Code 客户端
+	AllowedClientOS              *[]string // 允许访问此分组的客户端操作系统白名单（nil 不修改，空切片清空）
+	FallbackGroupID              *int64    // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
 	// 模型路由配置（仅 anthropic 平台使用）
