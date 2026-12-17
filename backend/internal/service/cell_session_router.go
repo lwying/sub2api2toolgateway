@@ -210,7 +210,10 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 		excluded = exclusions[0]
 	}
 	if syntheticSession {
-		return s.newCell(ctx, post, forced, true)
+		// A synthetic stateless side request has no session to look up or bind,
+		// so the failover exclusion set must still apply: otherwise a retry after
+		// refused_before_start would re-select the very Cell that just refused.
+		return s.newCell(ctx, post, forced, true, excluded)
 	}
 	waitSameSession := post.SideRequest || count
 	winner, err := s.cellPins.Lookup(ctx, k)

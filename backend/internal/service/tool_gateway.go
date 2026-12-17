@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -254,9 +255,27 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		if classifyUpstreamTransportError(err) != upstreamTransportTransient {
 			s.tempUnscheduleTransportError(ctx, a, reason)
 		}
+		if isCellPreWriteDialError(err) {
+			return nil, errCellDialRefused
+		}
 		return nil, errors.New(reason)
 	}
 	return resp, nil
+}
+
+// errCellDialRefused is requestCell's proof that the TCP/DNS connect to Node
+// Ingress never completed, so not a single request byte left this process and
+// the Cell cannot have started anything. It carries the same safe message as
+// the ambiguous transport error; callers distinguish it with errors.Is.
+var errCellDialRefused = errors.New("node_ingress_transport_error")
+
+// isCellPreWriteDialError reports a connect-phase failure only. Every other
+// transport error (read/write after connect, TLS, proxyconnect, timeouts after
+// headers, EOF, opaque errors) remains ambiguous: the POST may have been
+// accepted, so the provisional hold must be kept and the request never replayed.
+func isCellPreWriteDialError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 func (a *Account) cellProxyURL() (string, error) {
@@ -653,6 +672,17 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	preserveParentHold := subScope && (p.CellRoute == nil || !p.CellRoute.post.CreatedHold)
 	resp, err := s.requestCell(cellCtx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
 	if err != nil {
+		if errors.Is(err, errCellDialRefused) {
+			// Connect to Node Ingress never completed: zero bytes were sent, so
+			// settle the reservation exactly like refused_before_start and let a
+			// fresh request fail over to a healthy sibling Cell. A bound session
+			// is hard-pinned and never hops.
+			if finishErr := s.finishCellPost(cellCtx, p.CellRoute, true); finishErr == nil &&
+				!clientCanceled() && p.CellRoute != nil && p.CellRoute.post.New {
+				body := marshalCellErrorJSON("api_error", "Service temporarily unavailable")
+				return nil, &UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, ResponseBody: body, CellFirstPostRefused: true}
+			}
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -687,8 +717,13 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		case "refused_before_start":
 			if err := s.finishCellPost(cellCtx, p.CellRoute, true); err == nil &&
 				!clientCanceled() &&
-				p.CellRoute != nil && p.CellRoute.post.New && !stateless &&
+				p.CellRoute != nil && p.CellRoute.post.New &&
 				retryableStatus {
+				// refused_before_start proves nothing ran on this Cell, so even a
+				// stateless/tool-less side request (never bound, synthetic or
+				// unbound session id) may fail over. Bound sessions are post.New=false
+				// and never reach here; accepted/unknown outcomes keep !stateless
+				// semantics below because they may already have executed.
 				body, err := readErrorBody()
 				if err != nil {
 					return nil, err

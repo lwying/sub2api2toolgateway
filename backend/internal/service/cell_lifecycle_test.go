@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -76,7 +79,8 @@ func TestCellSegmentReceiptSettlesOnlyRefusedPost(t *testing.T) {
 		{"unknown bad request", "unknown", 400, true, false, false, false, false},
 		{"accepted conflict", "accepted", 409, false, false, false, true, false},
 		{"unknown side request", "unknown", 503, true, true, false, false, false},
-		{"refused side request", "refused_before_start", 529, true, true, true, false, false},
+		{"refused side request", "refused_before_start", 529, true, true, true, false, true},
+		{"refused bound side request", "refused_before_start", 529, false, true, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := lifecycleTestAccount()
@@ -279,6 +283,52 @@ func TestCellStatelessTransportErrorRetainsHold(t *testing.T) {
 	s.CloseCellRoute(t.Context(), r)
 	require.Empty(t, pins.finished)
 	require.Zero(t, pins.accepted)
+}
+
+func TestCellTransportErrorReleasesReservationOnlyOnConnectPhaseDialFailure(t *testing.T) {
+	dial := &url.Error{Op: "Post", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	for _, tc := range []struct {
+		name            string
+		err             error
+		fresh, side     bool
+		release, failov bool
+	}{
+		{"dial fresh", dial, true, false, true, true},
+		{"dial fresh side", dial, true, true, true, true},
+		{"dial bound never hops", dial, false, false, true, false},
+		{"read reset fresh retains hold", &url.Error{Op: "Post", Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}, true, false, false, false},
+		{"write fresh retains hold", &url.Error{Op: "Post", Err: &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}}, true, false, false, false},
+		{"proxyconnect retains hold", &url.Error{Op: "Post", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNREFUSED}}, true, false, false, false},
+		{"opaque retains hold", errors.New("connection reset by peer"), true, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := lifecycleTestAccount()
+			pins := &cellLifecycleTestPins{}
+			s := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: &anthropicHTTPUpstreamRecorder{err: tc.err}}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "s")
+			post := CellPost{Account: a.ID, Target: cellTarget(a), Key: CellSessionKey{ID: "s"}, New: tc.fresh, SideRequest: tc.side}
+			_, err := s.forwardCellMessages(t.Context(), c, a, &ParsedRequest{CellRoute: &CellRoute{post: post}, Body: NewRequestBodyRef([]byte("{}"))}, time.Now())
+			var failover *UpstreamFailoverError
+			require.Error(t, err)
+			require.Equal(t, tc.failov, errors.As(err, &failover))
+			if !tc.failov {
+				require.ErrorContains(t, err, "node_ingress_transport_error")
+			}
+			if tc.failov {
+				require.True(t, failover.CellFirstPostRefused)
+				require.False(t, c.Writer.Written())
+			}
+			if tc.release {
+				require.Equal(t, []bool{true}, pins.finished)
+			} else {
+				require.Empty(t, pins.finished)
+			}
+			require.Zero(t, pins.accepted)
+		})
+	}
 }
 
 func TestCellFirstCountFailureAlwaysReleasesReservation(t *testing.T) {
