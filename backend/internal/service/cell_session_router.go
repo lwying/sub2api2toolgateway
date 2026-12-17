@@ -191,6 +191,9 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	}
 	k := CellSessionKey{Group: groupID, User: key.UserID, ID: req.ID}
 	group, gid, err := s.checkClaudeCodeRestriction(ctx, key.GroupID)
+	if errors.Is(err, ErrClientOSNotAllowed) {
+		return nil, err
+	}
 	if err != nil || gid == nil || *gid != groupID {
 		return nil, ErrCellUnavailable
 	}

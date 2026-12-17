@@ -207,6 +207,11 @@ func (Group) Fields() []ent.Field {
 		field.Bool("claude_code_only").
 			Default(false).
 			Comment("是否仅允许 Claude Code 客户端"),
+		// 客户端操作系统白名单 (added by migration 262)
+		field.JSON("allowed_client_os", []string{}).
+			Default([]string{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
+			Comment("允许访问此分组的客户端操作系统白名单（空数组表示不限制）：windows, macos, linux"),
 		field.Int64("fallback_group_id").
 			Optional().
 			Nillable().

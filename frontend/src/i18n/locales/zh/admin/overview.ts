@@ -1243,6 +1243,18 @@ export default {
         fallbackHint: '非 Claude Code 请求将使用此分组，留空则直接拒绝',
         noFallback: '不降级（直接拒绝）'
       },
+      clientOS: {
+        title: '客户端操作系统限制',
+        tooltip: '限制此分组仅允许指定操作系统的客户端访问（优先识别 SDK 请求头、其次 User-Agent 与请求体环境信息）。其他或无法识别系统的客户端将被直接返回 403 拒绝。',
+        hint: '全部不选表示不限制客户端操作系统。',
+        unrestricted: '不限制',
+        badgeTooltip: '仅允许客户端系统：{os}',
+        options: {
+          windows: 'Windows',
+          macos: 'macOS',
+          linux: 'Linux'
+        }
+      },
       openaiMessages: {
         title: 'OpenAI Messages 调度配置',
         allowDispatch: '允许 /v1/messages 调度',

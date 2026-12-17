@@ -179,6 +179,8 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 }
 
 func groupFromServiceBase(g *service.Group) Group {
+	allowedClientOS := make([]string, len(g.AllowedClientOS))
+	copy(allowedClientOS, g.AllowedClientOS)
 	return Group{
 		ID:                              g.ID,
 		Name:                            g.Name,
@@ -219,6 +221,7 @@ func groupFromServiceBase(g *service.Group) Group {
 		AudioTtsPricePerMillionChars:    g.AudioTTSPricePerMillionChars,
 		AudioSttPricePerHour:            g.AudioSTTPricePerHour,
 		ClaudeCodeOnly:                  g.ClaudeCodeOnly,
+		AllowedClientOS:                 allowedClientOS,
 		FallbackGroupID:                 g.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: g.FallbackGroupIDOnInvalidRequest,
 		AllowMessagesDispatch:           g.AllowMessagesDispatch,

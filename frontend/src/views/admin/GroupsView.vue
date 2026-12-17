@@ -124,10 +124,24 @@
           default-sort-order="asc"
           @sort="handleSort"
         >
-          <template #cell-name="{ value }">
-            <span class="font-medium text-gray-900 dark:text-white">{{
-              value
-            }}</span>
+          <template #cell-name="{ row, value }">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-medium text-gray-900 dark:text-white">{{
+                value
+              }}</span>
+              <span
+                v-if="row.allowed_client_os?.length"
+                data-testid="group-allowed-client-os-badge"
+                class="inline-flex items-center rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:bg-sky-900/30 dark:text-sky-300"
+                :title="
+                  t('admin.groups.clientOS.badgeTooltip', {
+                    os: formatAllowedClientOS(row.allowed_client_os),
+                  })
+                "
+              >
+                {{ formatAllowedClientOS(row.allowed_client_os) }}
+              </span>
+            </div>
           </template>
 
           <template #cell-id="{ value }">
@@ -1351,6 +1365,55 @@
               }}
             </span>
           </div>
+        </div>
+
+        <!-- 客户端操作系统限制（所有平台可用） -->
+        <div
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
+          data-testid="create-client-os-section"
+        >
+          <div class="mb-1.5 flex items-center gap-1">
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t("admin.groups.clientOS.title") }}
+            </label>
+            <HelpTooltip
+              :content="t('admin.groups.clientOS.tooltip')"
+              width-class="w-72"
+            >
+              <template #trigger>
+                <Icon
+                  name="questionCircle"
+                  size="sm"
+                  :stroke-width="2"
+                  class="cursor-help text-gray-400 transition-colors hover:text-primary-500 dark:text-gray-500 dark:hover:text-primary-400"
+                />
+              </template>
+            </HelpTooltip>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <label
+              v-for="osOption in CLIENT_OS_OPTIONS"
+              :key="osOption"
+              :class="[
+                'inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-sm transition-colors',
+                createForm.allowed_client_os.includes(osOption)
+                  ? 'border-primary-500 bg-primary-50 text-primary-700 dark:border-primary-400 dark:bg-primary-900/20 dark:text-primary-300'
+                  : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-300 dark:hover:bg-dark-600',
+              ]"
+            >
+              <input
+                type="checkbox"
+                :data-testid="`create-client-os-${osOption}`"
+                :checked="createForm.allowed_client_os.includes(osOption)"
+                @change="toggleCreateClientOS(osOption)"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-600 dark:bg-dark-700"
+              />
+              <span>{{ t(`admin.groups.clientOS.options.${osOption}`) }}</span>
+            </label>
+          </div>
+          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.clientOS.hint") }}
+          </p>
         </div>
 
         <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
@@ -2949,6 +3012,55 @@
           </div>
         </div>
 
+        <!-- 客户端操作系统限制（所有平台可用） -->
+        <div
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
+          data-testid="edit-client-os-section"
+        >
+          <div class="mb-1.5 flex items-center gap-1">
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t("admin.groups.clientOS.title") }}
+            </label>
+            <HelpTooltip
+              :content="t('admin.groups.clientOS.tooltip')"
+              width-class="w-72"
+            >
+              <template #trigger>
+                <Icon
+                  name="questionCircle"
+                  size="sm"
+                  :stroke-width="2"
+                  class="cursor-help text-gray-400 transition-colors hover:text-primary-500 dark:text-gray-500 dark:hover:text-primary-400"
+                />
+              </template>
+            </HelpTooltip>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <label
+              v-for="osOption in CLIENT_OS_OPTIONS"
+              :key="osOption"
+              :class="[
+                'inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-sm transition-colors',
+                editForm.allowed_client_os.includes(osOption)
+                  ? 'border-primary-500 bg-primary-50 text-primary-700 dark:border-primary-400 dark:bg-primary-900/20 dark:text-primary-300'
+                  : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-300 dark:hover:bg-dark-600',
+              ]"
+            >
+              <input
+                type="checkbox"
+                :data-testid="`edit-client-os-${osOption}`"
+                :checked="editForm.allowed_client_os.includes(osOption)"
+                @change="toggleEditClientOS(osOption)"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-600 dark:bg-dark-700"
+              />
+              <span>{{ t(`admin.groups.clientOS.options.${osOption}`) }}</span>
+            </label>
+          </div>
+          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.clientOS.hint") }}
+          </p>
+        </div>
+
         <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
         <div v-if="editForm.platform === 'anthropic'" class="border-t pt-4">
           <div class="mb-1.5 flex items-center gap-1">
@@ -4200,6 +4312,7 @@ import { useOnboardingStore } from "@/stores/onboarding";
 import { adminAPI } from "@/api/admin";
 import type {
   AdminGroup,
+  ClientOS,
   CodexModelsManifestConfig,
   CompositeModelRoute,
   CompositeModelRouteInput,
@@ -4924,6 +5037,7 @@ const createForm = reactive({
   profit_safety_buffer_percent: 0,
   // Claude Code 客户端限制（仅 anthropic 平台使用）
   claude_code_only: false,
+  allowed_client_os: [] as ClientOS[],
   fallback_group_id: null as number | null,
   fallback_group_id_on_invalid_request: null as number | null,
   // OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -5080,6 +5194,46 @@ const removeSelectedAccount = (
   if (!rule) return;
 
   rule.accounts = rule.accounts.filter((a) => a.id !== accountId);
+};
+
+// 客户端操作系统可选项（与后端规范枚举保持一致）
+const CLIENT_OS_OPTIONS: readonly ClientOS[] = ["windows", "macos", "linux"];
+
+const normalizeClientOSSelection = (values?: string[] | null): ClientOS[] => {
+  if (!Array.isArray(values) || values.length === 0) return [];
+  const allowed = new Set<ClientOS>();
+  for (const raw of values) {
+    const v = String(raw).trim().toLowerCase();
+    if (v === "windows" || v === "macos" || v === "linux") {
+      allowed.add(v);
+    }
+  }
+  return CLIENT_OS_OPTIONS.filter((opt) => allowed.has(opt));
+};
+
+const toggleCreateClientOS = (osName: ClientOS) => {
+  const idx = createForm.allowed_client_os.indexOf(osName);
+  if (idx === -1) {
+    createForm.allowed_client_os.push(osName);
+  } else {
+    createForm.allowed_client_os.splice(idx, 1);
+  }
+};
+
+const toggleEditClientOS = (osName: ClientOS) => {
+  const idx = editForm.allowed_client_os.indexOf(osName);
+  if (idx === -1) {
+    editForm.allowed_client_os.push(osName);
+  } else {
+    editForm.allowed_client_os.splice(idx, 1);
+  }
+};
+
+const formatAllowedClientOS = (values?: string[] | null): string => {
+  const normalized = normalizeClientOSSelection(values);
+  return normalized
+    .map((osName) => t(`admin.groups.clientOS.options.${osName}`))
+    .join(" / ");
 };
 
 // 切换创建表单的模型系列选择
@@ -5292,6 +5446,7 @@ const editForm = reactive({
   profit_safety_buffer_percent: 0,
   // Claude Code 客户端限制（仅 anthropic 平台使用）
   claude_code_only: false,
+  allowed_client_os: [] as ClientOS[],
   fallback_group_id: null as number | null,
   fallback_group_id_on_invalid_request: null as number | null,
   // OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -5763,6 +5918,7 @@ const closeCreateModal = () => {
   createForm.profit_min_margin_percent = 0;
   createForm.profit_safety_buffer_percent = 0;
   createForm.claude_code_only = false;
+  createForm.allowed_client_os = [];
   createForm.fallback_group_id = null;
   createForm.fallback_group_id_on_invalid_request = null;
   resetMessagesDispatchFormState(createForm);
@@ -5907,6 +6063,9 @@ const handleCreateGroup = async () => {
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         createForm.platform,
         createForm.supported_model_scopes,
+      ),
+      allowed_client_os: normalizeClientOSSelection(
+        createForm.allowed_client_os,
       ),
       messages_dispatch_model_config:
         createForm.platform === "openai"
@@ -6067,6 +6226,9 @@ const handleEdit = async (group: AdminGroup) => {
     group.profit_safety_buffer ?? 0,
   );
   editForm.claude_code_only = group.claude_code_only || false;
+  editForm.allowed_client_os = normalizeClientOSSelection(
+    group.allowed_client_os,
+  );
   editForm.fallback_group_id = group.fallback_group_id;
   editForm.fallback_group_id_on_invalid_request =
     group.fallback_group_id_on_invalid_request;
@@ -6272,6 +6434,9 @@ const handleUpdateGroup = async () => {
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         editForm.platform,
         editForm.supported_model_scopes,
+      ),
+      allowed_client_os: normalizeClientOSSelection(
+        editForm.allowed_client_os,
       ),
       messages_dispatch_model_config:
         editForm.platform === "openai"

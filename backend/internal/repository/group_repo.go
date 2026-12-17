@@ -168,6 +168,12 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 
 	// 设置支持的模型系列（始终设置，空数组表示不限制）
 	builder = builder.SetSupportedModelScopes(groupIn.SupportedModelScopes)
+	// 设置客户端操作系统白名单（始终设置，空数组表示不限制）
+	allowedClientOS := groupIn.AllowedClientOS
+	if allowedClientOS == nil {
+		allowedClientOS = []string{}
+	}
+	builder = builder.SetAllowedClientOs(allowedClientOS)
 
 	if groupIn.I18n != nil {
 		builder = builder.SetI18n(groupIn.I18n)
@@ -438,6 +444,12 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 
 	// 处理 SupportedModelScopes（始终设置，空数组表示不限制）
 	builder = builder.SetSupportedModelScopes(groupIn.SupportedModelScopes)
+	// 处理 AllowedClientOS（始终设置，空数组表示不限制）
+	allowedClientOS := groupIn.AllowedClientOS
+	if allowedClientOS == nil {
+		allowedClientOS = []string{}
+	}
+	builder = builder.SetAllowedClientOs(allowedClientOS)
 
 	i18n := groupIn.I18n
 	if i18n == nil {

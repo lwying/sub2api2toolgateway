@@ -79,6 +79,9 @@ type Group struct {
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool
+	// AllowedClientOS 允许访问此分组的客户端操作系统白名单（空切片表示不限制）。
+	// 规范值：windows、macos、linux。
+	AllowedClientOS []string
 	FallbackGroupID *int64
 	// 无效请求兜底分组（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
