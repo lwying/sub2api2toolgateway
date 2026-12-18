@@ -46,7 +46,6 @@ var toolGatewayProBaseModelSet = map[string]struct{}{
 	"claude-opus-5":     {},
 	"claude-sonnet-5-5": {},
 	"claude-sonnet-5":   {},
-	"claude-sonnet-4-6": {},
 	"claude-haiku-5-5":  {},
 }
 
@@ -59,6 +58,51 @@ var toolGatewayFableModelSet = map[string]struct{}{
 var toolGatewayImplicitBackgroundModelSet = map[string]struct{}{
 	"claude-haiku-4-5-20251001": {},
 	"claude-haiku-4-5":          {},
+}
+
+// IsRetiredToolGatewayModel reports whether requestedModel targets the
+// retired Sonnet 4.6 family on ToolGateway accounts across all auth modes
+// (claude-sonnet-4-6, claude-sonnet-4.6, [1m] variants, and *-4-6-* / *-4.6-*).
+func IsRetiredToolGatewayModel(requestedModel string) bool {
+	base := normalizeClaudeCodeLongContextModel(strings.TrimSpace(requestedModel))
+	id := strings.ToLower(strings.TrimSpace(base))
+	if id == "" {
+		return false
+	}
+	id = strings.TrimPrefix(id, "models/")
+	if slash := strings.IndexByte(id, '/'); slash >= 0 {
+		id = strings.TrimPrefix(strings.TrimSpace(id[slash+1:]), "models/")
+	}
+	for _, prefix := range []string{"us.", "eu.", "apac.", "jp.", "au.", "us-gov.", "global."} {
+		id = strings.TrimPrefix(id, prefix)
+	}
+	id = strings.TrimPrefix(id, "anthropic.")
+	return id == "claude-sonnet-4-6" ||
+		id == "claude-sonnet-4.6" ||
+		strings.HasPrefix(id, "claude-sonnet-4-6-") ||
+		strings.HasPrefix(id, "claude-sonnet-4.6-")
+}
+
+// normalizeToolGatewayDottedModelAlias maps Claude CLI 2.1.352 known dotted
+// model aliases to canonical hyphenated IDs for read-only catalog/capability
+// checks without mutating forwarded request bytes.
+func normalizeToolGatewayDottedModelAlias(id string) string {
+	switch id {
+	case "claude-opus-4.8":
+		return "claude-opus-4-8"
+	case "claude-opus-5.5":
+		return "claude-opus-5-5"
+	case "claude-sonnet-5.5":
+		return "claude-sonnet-5-5"
+	case "claude-haiku-5.5":
+		return "claude-haiku-5-5"
+	case "claude-fable-5.2":
+		return "claude-fable-5-2"
+	case "claude-fable-5.1":
+		return "claude-fable-5-1"
+	default:
+		return id
+	}
 }
 
 func (a *Account) usesToolGatewaySubscriptionCatalog() bool {
@@ -112,19 +156,26 @@ func (a *Account) toolGatewaySupportsFable() bool {
 
 // toolGatewayListingModelIDs returns the authoritative public /v1/models
 // catalog for an unmapped ToolGateway account in claude.DefaultModels order.
-func (a *Account) toolGatewayListingModelIDs(now time.Time) []string {
+// Retired claude-sonnet-4-6 is omitted across all auth modes (login and env).
+func (a *Account) toolGatewayListingModelIDs(_ time.Time) []string {
 	if a == nil {
 		return nil
 	}
 	if a.toolGatewayAuthMode() == "env" {
-		return claude.DefaultModelIDs()
+		models := make([]string, 0, len(claude.DefaultModels))
+		for _, m := range claude.DefaultModels {
+			if IsRetiredToolGatewayModel(m.ID) {
+				continue
+			}
+			models = append(models, m.ID)
+		}
+		return models
 	}
-	includeSonnet46 := now.Before(toolGatewaySonnet46Cutoff)
 	includeFable := a.toolGatewaySupportsFable()
 
 	models := make([]string, 0, len(claude.DefaultModels))
 	for _, m := range claude.DefaultModels {
-		if m.ID == "claude-sonnet-4-6" && !includeSonnet46 {
+		if IsRetiredToolGatewayModel(m.ID) {
 			continue
 		}
 		if _, ok := toolGatewayProBaseModelSet[m.ID]; ok {
@@ -141,16 +192,19 @@ func (a *Account) toolGatewayListingModelIDs(now time.Time) []string {
 }
 
 // isToolGatewaySubscriptionModelSupported reports whether an unmapped
-// ToolGateway account can schedule requestedModel on POST /v1/messages or
-// /v1/messages/count_tokens. In login mode, the schedulable set equals the
-// public listing catalog plus implicit background Haiku 4.5.
-func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string, now time.Time) bool {
+// ToolGateway account can schedule requestedModel on POST /v1/messages,
+// /v1/messages/*, or /v1/messages/count_tokens. Retired claude-sonnet-4-6
+// variants are rejected across all auth modes (login and env).
+func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string, _ time.Time) bool {
 	if a == nil {
 		return false
 	}
 	trimmed := strings.TrimSpace(requestedModel)
 	if trimmed == "" {
 		return true
+	}
+	if IsRetiredToolGatewayModel(trimmed) {
+		return false
 	}
 	if a.toolGatewayAuthMode() == "env" {
 		return true
@@ -161,24 +215,22 @@ func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string,
 	if lowerBase == "" {
 		return false
 	}
-	candidates := [3]string{
+	dottedNormalized := normalizeToolGatewayDottedModelAlias(lowerBase)
+	candidates := [4]string{
 		lowerBase,
-		strings.ToLower(claude.NormalizeModelID(lowerBase)),
-		strings.ToLower(claude.DenormalizeModelID(lowerBase)),
+		dottedNormalized,
+		strings.ToLower(claude.NormalizeModelID(dottedNormalized)),
+		strings.ToLower(claude.DenormalizeModelID(dottedNormalized)),
 	}
 
-	includeSonnet46 := now.Before(toolGatewaySonnet46Cutoff)
 	includeFable := a.toolGatewaySupportsFable()
 
 	for _, candidate := range candidates {
-		if candidate == "" {
+		if candidate == "" || IsRetiredToolGatewayModel(candidate) {
 			continue
 		}
 		if _, ok := toolGatewayImplicitBackgroundModelSet[candidate]; ok {
 			return true
-		}
-		if candidate == "claude-sonnet-4-6" && !includeSonnet46 {
-			continue
 		}
 		if _, ok := toolGatewayProBaseModelSet[candidate]; ok {
 			return true

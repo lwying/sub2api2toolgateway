@@ -58,6 +58,9 @@ func CompositeAccountClaimStrength(account *Account, model string) CompositeClai
 	if model == "" {
 		return CompositeClaimNone
 	}
+	if account.IsToolGateway() && IsRetiredToolGatewayModel(model) {
+		return CompositeClaimNone
+	}
 
 	mapping := account.GetModelMapping()
 	if account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled() {
@@ -121,19 +124,25 @@ func compositeMappingClaimStrength(account *Account, mapping map[string]string, 
 	if explicitModelMappingClaims(*account, model) {
 		return CompositeClaimExplicit
 	}
+	checkTarget := func(mapped string, exact bool) CompositeClaimStrength {
+		if account.IsToolGateway() && IsRetiredToolGatewayModel(mapped) {
+			return CompositeClaimNone
+		}
+		return compositeClaimStrengthForTarget(mapped, exact)
+	}
 	if mapped, exists := mapping[model]; exists {
-		return compositeClaimStrengthForTarget(mapped, true)
+		return checkTarget(mapped, true)
 	}
 	if mapped, matched := matchWildcardMappingResult(mapping, model); matched {
-		return compositeClaimStrengthForTarget(mapped, false)
+		return checkTarget(mapped, false)
 	}
 	normalized := normalizeRequestedModelForLookup(account.Platform, model)
 	if normalized != model {
 		if mapped, exists := mapping[normalized]; exists {
-			return compositeClaimStrengthForTarget(mapped, true)
+			return checkTarget(mapped, true)
 		}
 		if mapped, matched := matchWildcardMappingResult(mapping, normalized); matched {
-			return compositeClaimStrengthForTarget(mapped, false)
+			return checkTarget(mapped, false)
 		}
 	}
 	return CompositeClaimNone

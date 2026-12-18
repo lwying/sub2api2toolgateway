@@ -398,7 +398,7 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 
 	// 根据客户端版本选择输出格式
 	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, newSessionHash, version)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, newSessionHash, version, parsed.CCEntrypoint)
 	if newUserID == userID {
 		return body, nil
 	}
@@ -471,7 +471,7 @@ func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []b
 
 	// 用 FormatMetadataUserID 重建（保持与 RewriteUserID 相同的格式）
 	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(uidParsed.DeviceID, uidParsed.AccountUUID, maskedSessionID, version)
+	newUserID := FormatMetadataUserID(uidParsed.DeviceID, uidParsed.AccountUUID, maskedSessionID, version, uidParsed.CCEntrypoint)
 
 	slog.Debug("session_id_masking_applied",
 		"account_id", account.ID,

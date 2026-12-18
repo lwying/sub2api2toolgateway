@@ -1624,14 +1624,18 @@ func (s *GatewayService) GetAvailableModelsCatalog(ctx context.Context, groupID 
 
 		mapping := acc.GetModelMapping()
 		if len(mapping) > 0 {
-			for model := range mapping {
+			if acc.IsToolGateway() {
+				hasToolGatewayCatalog = true
+				hasAnyMapping = true
+			}
+			for model, target := range mapping {
 				// Accounts pulled in through mixed scheduling only contribute the
 				// models that belong to the listing platform (e.g. an antigravity
 				// account's claude-* mappings must not surface on a gemini group).
 				if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
 					continue
 				}
-				if acc.IsToolGateway() && s.isCellModelNotFoundCooledDown(acc.ID, model, cooldownNow) {
+				if acc.IsToolGateway() && (IsRetiredToolGatewayModel(model) || IsRetiredToolGatewayModel(target) || s.isCellModelNotFoundCooledDown(acc.ID, model, cooldownNow)) {
 					continue
 				}
 				modelSet[model] = struct{}{}
@@ -1823,8 +1827,17 @@ func explicitModelMappingClaims(account Account, model string) bool {
 	if account.Credentials == nil || model == "" {
 		return false
 	}
+	if account.IsToolGateway() && IsRetiredToolGatewayModel(model) {
+		return false
+	}
 	mapped, ok := stringMappingFromRaw(account.Credentials["model_mapping"])[model]
-	return ok && strings.TrimSpace(mapped) != ""
+	if !ok || strings.TrimSpace(mapped) == "" {
+		return false
+	}
+	if account.IsToolGateway() && IsRetiredToolGatewayModel(mapped) {
+		return false
+	}
+	return true
 }
 
 // GetCompositeRouteModels returns public IDs from enabled exact composite routes.

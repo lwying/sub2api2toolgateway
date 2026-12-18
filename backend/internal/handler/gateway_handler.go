@@ -127,6 +127,9 @@ func NewGatewayHandler(
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	if c != nil && c.Request != nil {
+		service.StripInboundSpoofedAGWHeaders(c.Request.Header)
+	}
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -168,7 +171,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// Keep the admitted JSON bytes for Cell attempts. Group effort policy and
 	// channel model aliases may rewrite the ordinary account's request below.
-	cellBody := body
+	// Cap-clamp cellBody so no downstream append can mutate its backing array.
+	cellBody := body[:len(body):len(body)]
 	bodyRef := service.NewRequestBodyRef(body)
 	parsedReq, err := service.ParseGatewayRequest(bodyRef, domain.PlatformAnthropic)
 	if err != nil {
@@ -233,12 +237,25 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	pricingCtx, pricingAt := service.WithGatewayTokenRequestPricing(c.Request.Context())
 	c.Request = c.Request.WithContext(pricingCtx)
 
-	// 验证 model 必填
-	if reqModel == "" {
+	subpathSuffix, isMessagesSubpath := service.IsAnthropicMessagesNonCountSubpath(c)
+	if isMessagesSubpath {
+		c.Request = c.Request.WithContext(service.WithAnthropicMessagesSubpath(c.Request.Context(), subpathSuffix))
+		if !h.gatewayService.IsToolGatewayTargetGroup(c.Request.Context(), apiKey, c.GetHeader("X-Claude-Code-Session-Id"), reqModel) {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Unsupported messages subpath")
+			return
+		}
+		if reqModel == "" && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+			c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), service.PlatformAnthropic))
+		}
+	}
+
+	// 验证 model 必填（/v1/messages/* 子路径如 threads/... 允许无顶层 model，交由 Cell 校验）
+	if reqModel == "" && !isMessagesSubpath {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
+	if (!isMessagesSubpath || reqModel != "") && !compositeTargetPlatformResolved(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by composite groups")
 		return
 	}
@@ -252,6 +269,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.anthropicSecurityAuditError(c, decision)
+		return
+	}
+
+	if err := h.gatewayService.ValidateToolGatewayPreSelection(c.Request.Context(), apiKey, c.GetHeader("X-Claude-Code-Session-Id"), cellBody, reqModel); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 
@@ -1098,6 +1120,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid Cell request body")
 					return
 				}
+			} else if isMessagesSubpath {
+				if queueRelease != nil {
+					queueRelease()
+				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+				h.handleStreamingAwareError(c, http.StatusNotFound, "not_found_error", "Unsupported messages subpath", streamStarted)
+				return
 			} else {
 				if attemptChannelMapping.Mapped {
 					attemptParsedReq.Model = attemptChannelMapping.MappedModel
@@ -2506,6 +2538,9 @@ func (h *GatewayHandler) errorResponseWithCode(c *gin.Context, status int, errTy
 // POST /v1/messages/count_tokens
 // 特点：校验订阅/余额，但不计算并发、不记录使用量
 func (h *GatewayHandler) CountTokens(c *gin.Context) {
+	if c != nil && c.Request != nil {
+		service.StripInboundSpoofedAGWHeaders(c.Request.Header)
+	}
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -2544,7 +2579,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 
-	cellBody := body
+	cellBody := body[:len(body):len(body)]
 	bodyRef := service.NewRequestBodyRef(body)
 	parsedReq, err := service.ParseGatewayRequest(bodyRef, domain.PlatformAnthropic)
 	if err != nil {
@@ -2578,6 +2613,11 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	setOpsRequestContext(c, parsedReq.Model, parsedReq.Stream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(parsedReq.Stream, false)))
+
+	if err := h.gatewayService.ValidateToolGatewayPreSelection(c.Request.Context(), apiKey, c.GetHeader("X-Claude-Code-Session-Id"), cellBody, parsedReq.Model); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 
 	// 获取订阅信息（可能为nil）
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)

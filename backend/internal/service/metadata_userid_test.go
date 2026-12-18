@@ -181,3 +181,25 @@ func TestParseFormat_RoundTrip_EmptyAccountUUID(t *testing.T) {
 	require.Equal(t, "", parsed.AccountUUID)
 	require.Equal(t, sessionID, parsed.SessionID)
 }
+
+func TestParseAndFormatMetadataUserID_CCEntrypoint(t *testing.T) {
+	deviceID := "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+	accountUUID := "550e8400-e29b-41d4-a716-446655440000"
+	sessionID := "123e4567-e89b-12d3-a456-426614174000"
+
+	raw := `{"device_id":"` + deviceID + `","account_uuid":"` + accountUUID + `","session_id":"` + sessionID + `","cc_entrypoint":"claude-desktop"}`
+	parsed := ParseMetadataUserID(raw)
+	require.NotNil(t, parsed)
+	require.Equal(t, "claude-desktop", parsed.CCEntrypoint)
+
+	formatted := FormatMetadataUserID(deviceID, accountUUID, sessionID, "2.1.352", parsed.CCEntrypoint)
+	require.Equal(t, raw, formatted)
+
+	// Invalid cc_entrypoint is dropped cleanly without failing core 3-key parse/format.
+	rawInvalid := `{"device_id":"` + deviceID + `","account_uuid":"` + accountUUID + `","session_id":"` + sessionID + `","cc_entrypoint":{"nested":true}}`
+	parsedInvalid := ParseMetadataUserID(rawInvalid)
+	require.NotNil(t, parsedInvalid)
+	require.Empty(t, parsedInvalid.CCEntrypoint)
+	formatted3Key := FormatMetadataUserID(deviceID, accountUUID, sessionID, "2.1.352", "bad/entrypoint")
+	require.NotContains(t, formatted3Key, "cc_entrypoint")
+}

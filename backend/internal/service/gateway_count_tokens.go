@@ -39,6 +39,12 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return fmt.Errorf("parse request: empty request")
 	}
 	if account.IsToolGateway() {
+		if err := ValidateToolGatewayAccountRequest(account, parsed.Body.Bytes(), parsed.Model); err != nil {
+			_ = s.finishCellPost(ctx, parsed.CellRoute, true)
+			stripAGWHeaders(c.Writer.Header())
+			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return err
+		}
 		if err := s.validateCellDispatch(parsed, account, c.Request.Header, true); err != nil {
 			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
 			return err

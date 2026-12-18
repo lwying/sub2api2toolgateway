@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -179,7 +180,8 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	if key.UserID <= 0 {
 		return nil, ErrInvalidCellSession
 	}
-	syntheticSession := !count && len(header.Values(claudeCodeSessionHeader)) == 0 && isCellStatelessSideRequest(body)
+	isSubpath := !count && AnthropicMessagesSubpathFromContext(ctx) != ""
+	syntheticSession := !count && len(header.Values(claudeCodeSessionHeader)) == 0 && (isSubpath || isCellStatelessSideRequest(body))
 	var req CellSessionRequest
 	if syntheticSession {
 		req = CellSessionRequest{ID: "agw-side-" + uuid.NewString(), SideRequest: true}
@@ -202,8 +204,8 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 		return nil, ErrCellUnavailable
 	}
 	post := CellPost{
-		Key: k, Model: model, CountOnly: count, SideRequest: !count && req.SideRequest,
-		SubScope:        !count && isCellSubScopePayload(header, body),
+		Key: k, Model: model, CountOnly: count, SideRequest: !count && (isSubpath || req.SideRequest),
+		SubScope:        !count && (isSubpath || isCellSubScopePayload(header, body)),
 		Continuation:    req.Continuation, ToolResult: !count && req.ToolResult,
 		StickyPolicy:    s.resolveCellStickyPolicy(ctx, groupID),
 		ClientEcosystem: ExtractCellClientEcosystem(header, body),
@@ -263,6 +265,12 @@ func (s *GatewayService) eligibleCell(ctx context.Context, k CellSessionKey, a *
 }
 
 func (s *GatewayService) isModelSupportedForCellPost(ctx context.Context, a *Account, p CellPost) bool {
+	if strings.TrimSpace(p.Model) == "" {
+		return true
+	}
+	if a != nil && a.IsToolGateway() && (IsRetiredToolGatewayModel(p.Model) || IsRetiredToolGatewayModel(a.GetMappedModel(p.Model))) {
+		return false
+	}
 	if !p.New && a != nil && a.usesToolGatewaySubscriptionCatalog() {
 		return true
 	}

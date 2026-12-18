@@ -221,8 +221,39 @@ func RegisterGatewayRoutes(
 		}
 	}
 
+	// /messages/*subpath: /v1/messages/count_tokens 保持既有计数链路；其余合规子路径
+	// （如 /evaluate_safeguards、/threads/...、/batches）经上游路径护栏校验后，在已鉴权
+	// 的 ToolGateway 分组上透传至选中 Cell，路径穿越或非法片段在网关边界以 404 拒绝。
+	guardMessagesSubpath := func(next gin.HandlerFunc) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			if !service.IsForwardableAnthropicMessagesSubpath(c) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+					"type": "error",
+					"error": gin.H{
+						"type":    "not_found_error",
+						"message": "Unsupported messages subpath",
+					},
+				})
+				return
+			}
+			if service.IsAnthropicMessagesCountTokensRequestPath(c) {
+				countTokensHandler(c)
+				return
+			}
+			next(c)
+		}
+	}
+
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
+	gateway.Use(func(c *gin.Context) {
+		if c.Request != nil {
+			service.StripInboundSpoofedAGWHeaders(c.Request.Header)
+		}
+		c.Next()
+		service.StripOutboundAGWHeaders(c.Writer.Header())
+	})
 	gateway.Use(groupBodyLimit)
 	gateway.Use(clientRequestID)
 	gateway.Use(opsErrorLogger)
@@ -250,9 +281,28 @@ func RegisterGatewayRoutes(
 		})
 		// System One carries only JSON text; groupBodyLimit applies the text body limit.
 		gateway.POST("/systemone", h.Gateway.SystemOne)
-		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
-		// locally, and Anthropic-compatible platforms retain their existing path.
-		gateway.POST("/messages/count_tokens", countTokensHandler)
+		// /v1/messages/*subpath: dispatches /v1/messages/count_tokens to countTokensHandler
+		// and forwards validated ToolGateway subpaths (e.g. /evaluate_safeguards,
+		// /threads/*, /batches) under the same authenticated /v1 middleware chain.
+		gateway.POST("/messages/*subpath", guardMessagesSubpath(func(c *gin.Context) {
+			dispatchOpenAICompatibleGateway(
+				c,
+				func(c *gin.Context) {
+					if !h.Gateway.AllowOtherMessagesPlatform(c) {
+						return
+					}
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+					c.JSON(http.StatusNotFound, gin.H{
+						"type": "error",
+						"error": gin.H{
+							"type":    "not_found_error",
+							"message": "Unsupported messages subpath",
+						},
+					})
+				},
+				h.Gateway.Messages,
+			)
+		}))
 		// Codex CLI / Codex app refresh their model picker from the provider's
 		// /models endpoint with client_version (client negotiation) or
 		// format=codex (automatic download catalog). Other clients keep the

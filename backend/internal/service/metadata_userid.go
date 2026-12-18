@@ -12,10 +12,29 @@ const NewMetadataFormatMinVersion = "2.1.78"
 
 // ParsedUserID represents the components extracted from a metadata.user_id value.
 type ParsedUserID struct {
-	DeviceID    string // 64-char hex (or arbitrary client id)
-	AccountUUID string // may be empty
-	SessionID   string // UUID
-	IsNewFormat bool   // true if the original was JSON format
+	DeviceID     string // 64-char hex (or arbitrary client id)
+	AccountUUID  string // may be empty
+	SessionID    string // UUID
+	CCEntrypoint string // optional safe ASCII 4th key preserved in JSON format (<= 64 chars, [a-zA-Z0-9._-])
+	IsNewFormat  bool   // true if the original was JSON format
+}
+
+// maxMetadataCCEntrypointLen bounds the optional 4th metadata.user_id JSON key
+// emitted by Claude Code >= 2.1.352 (e.g. "cli", "sdk-cli", "claude-desktop").
+const maxMetadataCCEntrypointLen = 64
+
+func isValidMetadataCCEntrypoint(s string) bool {
+	if len(s) == 0 || len(s) > maxMetadataCCEntrypointLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // legacyUserIDRegex matches the legacy user_id format:
@@ -25,9 +44,17 @@ var legacyUserIDRegex = regexp.MustCompile(`^user_([a-fA-F0-9]{64})_account_([a-
 
 // jsonUserID is the JSON structure for the new metadata.user_id format.
 type jsonUserID struct {
-	DeviceID    string `json:"device_id"`
-	AccountUUID string `json:"account_uuid"`
-	SessionID   string `json:"session_id"`
+	DeviceID     string `json:"device_id"`
+	AccountUUID  string `json:"account_uuid"`
+	SessionID    string `json:"session_id"`
+	CCEntrypoint string `json:"cc_entrypoint,omitempty"`
+}
+
+type jsonUserIDRaw struct {
+	DeviceID     string          `json:"device_id"`
+	AccountUUID  string          `json:"account_uuid"`
+	SessionID    string          `json:"session_id"`
+	CCEntrypoint json.RawMessage `json:"cc_entrypoint"`
 }
 
 // ParseMetadataUserID parses a metadata.user_id string in either format.
@@ -40,18 +67,26 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 
 	// Try JSON format first (starts with '{')
 	if raw[0] == '{' {
-		var j jsonUserID
+		var j jsonUserIDRaw
 		if err := json.Unmarshal([]byte(raw), &j); err != nil {
 			return nil
 		}
 		if j.DeviceID == "" || j.SessionID == "" {
 			return nil
 		}
+		var ccEntrypoint string
+		if len(j.CCEntrypoint) > 0 {
+			var candidate string
+			if err := json.Unmarshal(j.CCEntrypoint, &candidate); err == nil && isValidMetadataCCEntrypoint(candidate) {
+				ccEntrypoint = candidate
+			}
+		}
 		return &ParsedUserID{
-			DeviceID:    j.DeviceID,
-			AccountUUID: j.AccountUUID,
-			SessionID:   j.SessionID,
-			IsNewFormat: true,
+			DeviceID:     j.DeviceID,
+			AccountUUID:  j.AccountUUID,
+			SessionID:    j.SessionID,
+			CCEntrypoint: ccEntrypoint,
+			IsNewFormat:  true,
 		}
 	}
 
@@ -70,13 +105,19 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 
 // FormatMetadataUserID builds a metadata.user_id string in the format
 // appropriate for the given CLI version. Components are the rewritten values
-// (not necessarily the originals).
-func FormatMetadataUserID(deviceID, accountUUID, sessionID, uaVersion string) string {
+// (not necessarily the originals). An optional safe ASCII cc_entrypoint 4th
+// field is preserved in JSON format when valid.
+func FormatMetadataUserID(deviceID, accountUUID, sessionID, uaVersion string, ccEntrypoint ...string) string {
 	if IsNewMetadataFormatVersion(uaVersion) {
+		var entry string
+		if len(ccEntrypoint) > 0 && isValidMetadataCCEntrypoint(ccEntrypoint[0]) {
+			entry = ccEntrypoint[0]
+		}
 		b, _ := json.Marshal(jsonUserID{
-			DeviceID:    deviceID,
-			AccountUUID: accountUUID,
-			SessionID:   sessionID,
+			DeviceID:     deviceID,
+			AccountUUID:  accountUUID,
+			SessionID:    sessionID,
+			CCEntrypoint: entry,
 		})
 		return string(b)
 	}

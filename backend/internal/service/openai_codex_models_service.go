@@ -1339,8 +1339,17 @@ func codexExplicitModelMappingClaims(account Account, modelID string) bool {
 	if account.Credentials == nil || strings.TrimSpace(modelID) == "" {
 		return false
 	}
+	if account.IsToolGateway() && IsRetiredToolGatewayModel(modelID) {
+		return false
+	}
 	mapped := strings.TrimSpace(account.GetModelMapping()[modelID])
-	return mapped != ""
+	if mapped == "" {
+		return false
+	}
+	if account.IsToolGateway() && IsRetiredToolGatewayModel(mapped) {
+		return false
+	}
+	return true
 }
 
 // ImageInputModelsExtraKey is an optional account extra key, set through the

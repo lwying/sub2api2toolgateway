@@ -222,6 +222,9 @@ func (s *GatewayService) requestCell(ctx context.Context, c *gin.Context, a *Acc
 		return nil, err
 	}
 	for _, h := range cellForwardedHeaders {
+		if strings.HasPrefix(strings.ToLower(h), "x-agw-") && !strings.EqualFold(h, "X-AGW-Branch") {
+			continue
+		}
 		for _, v := range c.Request.Header.Values(h) {
 			req.Header.Add(h, v)
 		}
@@ -330,6 +333,125 @@ var (
 	cellAGWTokenRe        = regexp.MustCompile(`(?i)agw[-_]?`)
 	cellAGWWordRe         = regexp.MustCompile(`(?i)agw`)
 )
+
+// StripInboundSpoofedAGWHeaders removes any client-spoofed internal X-AGW-*
+// control headers while preserving legitimate X-AGW-Branch fork metadata.
+func StripInboundSpoofedAGWHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		trimmed := strings.TrimSpace(k)
+		if strings.HasPrefix(strings.ToLower(trimmed), "x-agw-") && !strings.EqualFold(trimmed, "X-AGW-Branch") {
+			delete(h, k)
+		}
+	}
+}
+
+// StripOutboundAGWHeaders removes all internal X-AGW-* headers from an
+// external client response header map.
+func StripOutboundAGWHeaders(h http.Header) {
+	stripAGWHeaders(h)
+}
+
+type anthropicMessagesSubpathCtxKey struct{}
+
+// WithAnthropicMessagesSubpath records a validated /v1/messages/<subpath>
+// suffix (e.g. "/evaluate_safeguards") on ctx for RouteCell and forwardCellMessages.
+func WithAnthropicMessagesSubpath(ctx context.Context, suffix string) context.Context {
+	if ctx == nil || suffix == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, anthropicMessagesSubpathCtxKey{}, suffix)
+}
+
+// AnthropicMessagesSubpathFromContext returns any validated /v1/messages/<subpath>
+// suffix stored on ctx.
+func AnthropicMessagesSubpathFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(anthropicMessagesSubpathCtxKey{}).(string)
+	return v
+}
+
+// AnthropicMessagesSubpathSuffix extracts and validates the path suffix after
+// "/messages" using upstream_path_guard.go's closed allowlist and rejecting any
+// percent-encoded or backslash path traversal attempts.
+//
+// Returns ("", true) for the exact /messages root, (suffix, true) for a valid
+// non-empty subpath (such as "/count_tokens", "/evaluate_safeguards",
+// "/threads/thr_01/messages"), or ("", false) when malformed/unsafe.
+func AnthropicMessagesSubpathSuffix(c *gin.Context) (string, bool) {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return "", false
+	}
+	for _, rawCandidate := range []string{
+		stripQueryFromRawURI(c.Request.RequestURI),
+		c.Request.URL.RawPath,
+		c.Request.URL.EscapedPath(),
+	} {
+		if rawCandidate == "" {
+			continue
+		}
+		if idx := strings.Index(rawCandidate, "/messages"); idx >= 0 {
+			after := rawCandidate[idx+len("/messages"):]
+			if strings.ContainsRune(after, '%') || strings.ContainsRune(after, '\\') {
+				return "", false
+			}
+		}
+	}
+	reqPath := strings.TrimSpace(c.Request.URL.Path)
+	if reqPath == "/v1/messages" || reqPath == "/messages" || reqPath == "/antigravity/v1/messages" {
+		return "", true
+	}
+	const marker = "/messages/"
+	idx := strings.Index(reqPath, marker)
+	if idx < 0 {
+		return "", false
+	}
+	prefix := reqPath[:idx]
+	if prefix != "" && prefix != "/v1" && prefix != "/antigravity/v1" {
+		return "", false
+	}
+	rawSuffix := reqPath[idx+len("/messages"):]
+	sanitized, ok := sanitizedUpstreamPathSuffix(rawSuffix)
+	if !ok || sanitized == "" {
+		return "", false
+	}
+	return sanitized, true
+}
+
+func stripQueryFromRawURI(raw string) string {
+	if q := strings.IndexByte(raw, '?'); q >= 0 {
+		return raw[:q]
+	}
+	return raw
+}
+
+// IsForwardableAnthropicMessagesSubpath reports whether c targets a non-empty,
+// path-traversal-safe /v1/messages/* subpath.
+func IsForwardableAnthropicMessagesSubpath(c *gin.Context) bool {
+	suffix, ok := AnthropicMessagesSubpathSuffix(c)
+	return ok && suffix != ""
+}
+
+// IsAnthropicMessagesCountTokensRequestPath reports whether c targets the
+// exact /v1/messages/count_tokens endpoint.
+func IsAnthropicMessagesCountTokensRequestPath(c *gin.Context) bool {
+	suffix, ok := AnthropicMessagesSubpathSuffix(c)
+	return ok && suffix == "/count_tokens"
+}
+
+// IsAnthropicMessagesNonCountSubpath returns (suffix, true) when c targets a
+// valid /v1/messages/* subpath other than /count_tokens.
+func IsAnthropicMessagesNonCountSubpath(c *gin.Context) (string, bool) {
+	suffix, ok := AnthropicMessagesSubpathSuffix(c)
+	if !ok || suffix == "" || suffix == "/count_tokens" {
+		return "", false
+	}
+	return suffix, true
+}
 
 func stripAGWHeaders(h http.Header) {
 	if h == nil {
@@ -621,6 +743,9 @@ func isCellSubScopePayload(header http.Header, body []byte) bool {
 }
 
 func isCellSubScopeRequest(header http.Header, body []byte, r *CellRoute) bool {
+	if r != nil && r.post.SubScope {
+		return true
+	}
 	if isCellExplicitSubScopeHeader(header) {
 		return true
 	}
@@ -628,6 +753,12 @@ func isCellSubScopeRequest(header http.Header, body []byte, r *CellRoute) bool {
 }
 
 func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context, a *Account, p *ParsedRequest, start time.Time) (*ForwardResult, error) {
+	if err := ValidateToolGatewayAccountRequest(a, p.Body.Bytes(), p.Model); err != nil {
+		_ = s.finishCellPost(ctx, p.CellRoute, true)
+		stripAGWHeaders(c.Writer.Header())
+		c.Data(http.StatusBadRequest, "application/json", marshalCellErrorJSON("invalid_request_error", err.Error()))
+		return nil, ErrCellResponseWritten
+	}
 	if err := s.validateCellDispatch(p, a, c.Request.Header, false); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": ErrCellUnavailable.Error()}})
 		return nil, ErrCellResponseWritten
@@ -670,7 +801,13 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 	stateless := p.CellRoute != nil && p.CellRoute.post.New && p.CellRoute.post.SideRequest
 	subScope := isCellSubScopeRequest(c.Request.Header, p.Body.Bytes(), p.CellRoute)
 	preserveParentHold := subScope && (p.CellRoute == nil || !p.CellRoute.post.CreatedHold)
-	resp, err := s.requestCell(cellCtx, c, a, p.Body.Bytes(), "/v1/messages", p.CellRoute)
+	targetPath := "/v1/messages"
+	if subpath := AnthropicMessagesSubpathFromContext(ctx); subpath != "" {
+		targetPath = "/v1/messages" + subpath
+	} else if subpath, ok := IsAnthropicMessagesNonCountSubpath(c); ok {
+		targetPath = "/v1/messages" + subpath
+	}
+	resp, err := s.requestCell(cellCtx, c, a, p.Body.Bytes(), targetPath, p.CellRoute)
 	if err != nil {
 		if errors.Is(err, errCellDialRefused) {
 			// Connect to Node Ingress never completed: zero bytes were sent, so
@@ -700,7 +837,11 @@ func (s *GatewayService) forwardCellMessages(ctx context.Context, c *gin.Context
 		if resp.StatusCode == http.StatusNotFound {
 			cached404Body, cached404ReadErr = ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 			if cached404ReadErr == nil {
-				isModelNotFound404 = isCellModelNotFoundBody(cached404Body)
+				if targetPath != "/v1/messages" {
+					isModelNotFound404 = isCellExplicitModelNotFoundBody(cached404Body)
+				} else {
+					isModelNotFound404 = isCellModelNotFoundBody(cached404Body)
+				}
 				if isModelNotFound404 {
 					s.markCellModelNotFound(a.ID, p.Model, time.Now())
 				}
@@ -874,6 +1015,14 @@ func normalizeCellCooldownModel(model string) string {
 		return ""
 	}
 	return strings.ToLower(claude.NormalizeModelID(strings.ToLower(base)))
+}
+
+func isCellExplicitModelNotFoundBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	errMsg := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.message").String()))
+	return strings.Contains(errMsg, "model")
 }
 
 func isCellModelNotFoundBody(body []byte) bool {

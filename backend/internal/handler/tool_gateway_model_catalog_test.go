@@ -110,7 +110,6 @@ func TestToolGatewayModels_ProCatalogPrunesAndPreservesDisplayMetadata(t *testin
 		"claude-opus-5",
 		"claude-sonnet-5-5",
 		"claude-sonnet-5",
-		"claude-sonnet-4-6",
 		"claude-haiku-5-5",
 	}
 	require.Equal(t, want, ids)
@@ -162,7 +161,6 @@ func TestToolGatewayModels_MaxExtraUsageAndMixedEnvCatalog(t *testing.T) {
 			"claude-opus-5",
 			"claude-sonnet-5-5",
 			"claude-sonnet-5",
-			"claude-sonnet-4-6",
 			"claude-haiku-5-5",
 		}
 		require.Equal(t, want, catalogItemIDs(resp.Data))
@@ -186,7 +184,7 @@ func TestToolGatewayModels_MaxExtraUsageAndMixedEnvCatalog(t *testing.T) {
 		require.NotContains(t, ids, "claude-mythos-5-2")
 	})
 
-	t.Run("pro cell plus unmapped env cell does not swallow default 16 models", func(t *testing.T) {
+	t.Run("pro cell plus unmapped env cell exposes non-retired default models", func(t *testing.T) {
 		const groupID int64 = 9504
 		proCell := newToolGatewayAccountForCatalogTest(4, 1, map[string]any{
 			"auth_mode":         "login",
@@ -199,7 +197,13 @@ func TestToolGatewayModels_MaxExtraUsageAndMixedEnvCatalog(t *testing.T) {
 			byGroup: map[int64][]service.Account{groupID: {proCell, envCell}},
 		})
 		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
-		require.Equal(t, claude.DefaultModelIDs(), catalogItemIDs(resp.Data))
+		want := make([]string, 0, len(claude.DefaultModels))
+		for _, id := range claude.DefaultModelIDs() {
+			if !service.IsRetiredToolGatewayModel(id) {
+				want = append(want, id)
+			}
+		}
+		require.Equal(t, want, catalogItemIDs(resp.Data))
 	})
 
 	t.Run("pro cell plus unmapped normal anthropic oauth does not swallow default 16 models", func(t *testing.T) {

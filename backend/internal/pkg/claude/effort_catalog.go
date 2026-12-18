@@ -78,16 +78,21 @@ func normalizeEffortModelID(model string) string {
 	}
 	id = strings.TrimPrefix(id, "anthropic.")
 	id = strings.TrimSuffix(id, "-thinking")
-	// OpenRouter uses dotted minor versions for some models. Normalize them
-	// before effort, thinking, and billing family lookups.
-	if id == "claude-opus-5.5" {
+	// OpenRouter and Claude CLI 2.1.352 accept dotted minor aliases for known
+	// families. Normalize them before effort, thinking, and billing lookups.
+	switch id {
+	case "claude-opus-4.8":
+		id = "claude-opus-4-8"
+	case "claude-opus-5.5":
 		id = "claude-opus-5-5"
-	}
-	if id == "claude-sonnet-5.5" {
+	case "claude-sonnet-5.5":
 		id = "claude-sonnet-5-5"
-	}
-	if id == "claude-haiku-5.5" {
+	case "claude-haiku-5.5":
 		id = "claude-haiku-5-5"
+	case "claude-fable-5.2":
+		id = "claude-fable-5-2"
+	case "claude-fable-5.1":
+		id = "claude-fable-5-1"
 	}
 	if mapped, ok := ModelIDReverseOverrides[id]; ok {
 		id = mapped
