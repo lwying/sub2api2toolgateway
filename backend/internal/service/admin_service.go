@@ -6,6 +6,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -735,6 +736,14 @@ type adminServiceImpl struct {
 	channelCacheInvalidator ChannelCacheInvalidator
 	// 账号配置或 ToolGateway Cell 套餐状态变更后失效 /v1/models 与 composite 归属缓存
 	availableModelsCacheInvalidator AvailableModelsCacheInvalidator
+	cellGateway                     cellgateway.Turnstile
+}
+
+func (s *adminServiceImpl) SetCellGateway(cg cellgateway.Turnstile) {
+	if s == nil {
+		return
+	}
+	s.cellGateway = cg
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。

@@ -186,9 +186,12 @@ func TestCellAccepted429ReplayReleasesRunHold(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrCellResponseWritten)
 	var account int64
 	var accepted bool
-	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT account_id, accepted
-		FROM tool_gateway_run_posts WHERE session_digest=$1`, digest[:]).Scan(&account, &accepted))
+	var interimPosts int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT account_id, accepted_order > 0,
+		(SELECT count(*) FROM tool_gateway_run_posts WHERE session_digest=$1)
+		FROM tool_gateway_run_holds WHERE session_digest=$1`, digest[:]).Scan(&account, &accepted, &interimPosts))
 	require.True(t, accepted)
+	require.Zero(t, interimPosts)
 	l.up.mode.Store(0)
 	route, err := l.route(ctx, id, false)
 	require.NoError(t, err)

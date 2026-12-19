@@ -30,8 +30,8 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	other := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
 	cleanup.groupIDs = append(cleanup.groupIDs, other.ID)
-	r := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
-	r2 := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	r := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
+	r2 := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
 	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
 	require.NoError(t, err)
 	node := uuid.NewString()
@@ -43,7 +43,7 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	errs := make(chan error, 2)
-	for _, repo := range []service.ToolGatewaySyncRepository{r, r2} {
+	for _, repo := range []*accountRepository{r, r2} {
 		wg.Add(1)
 		go func() { defer wg.Done(); <-start; _, e := repo.ApplyToolGatewaySync(ctx, &batch, enc); errs <- e }()
 	}
@@ -227,7 +227,7 @@ func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
 	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
-	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	repo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
 	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
 	require.NoError(t, err)
 	node := uuid.NewString()
@@ -271,7 +271,7 @@ func TestToolGatewaySyncKeylessSnapshotAndDecommissionPostgres(t *testing.T) {
 	registerToolGatewayCleanup(t, cleanup)
 	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
 	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
-	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(service.ToolGatewaySyncRepository)
+	repo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
 	enc, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("42", 32)}})
 	require.NoError(t, err)
 	node := uuid.NewString()
@@ -349,7 +349,8 @@ func TestToolGatewaySyncHTTPImportPostgres(t *testing.T) {
 	cfg := &config.Config{Totp: config.TotpConfig{EncryptionKeyConfigured: true, EncryptionKey: strings.Repeat("34", 32)}}
 	repo := NewAdminAccountRepository(integrationEntClient, integrationDB, nil)
 	groups := NewAdminGroupRepository(integrationEntClient, integrationDB)
-	svc := service.NewAdminService(cfg, nil, groups, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	cellGw := service.ProvideCellGateway(cfg, NewCellLedgerAdapter(integrationEntClient, integrationDB, integrationRedis, nil), nil)
+	svc := service.ProvideAdminService(cfg, nil, groups, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cellGw)
 	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	var body = map[string]any{"schema_version": 1, "node_id": uuid.NewString(), "ingress_base_url": "https://interop.example", "cells": []map[string]any{{"cell_id": "fixture", "api_key": "fixture-import", "schedulable": false}}}
 	if p := os.Getenv("S307_TEST_EXPORT"); p != "" {

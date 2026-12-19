@@ -13,13 +13,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/google/uuid"
 )
 
-var ErrCellUnavailable = errors.New("当前会话绑定的专属运行容器正在维护或网络保护中，请稍后重试或新建对话")
-var ErrCellBusy = errors.New("all dedicated cells are busy")
-var ErrInvalidCellSession = errors.New("invalid conversation identifier")
+var ErrCellUnavailable = cellgateway.ErrCellUnavailable
+var ErrCellBusy = cellgateway.ErrCellBusy
+var ErrInvalidCellSession = cellgateway.ErrInvalidCellSession
 
 type CellCooldownError struct {
 	State string
@@ -33,7 +34,8 @@ func (e *CellCooldownError) RetryAfterSeconds(maxSeconds int) int {
 	return ceilRetryAfterSeconds(time.Until(e.Until), maxSeconds)
 }
 
-func (s *GatewayService) SetCellPins(store CellPinStore) { s.cellPins = store }
+func (s *GatewayService) SetCellPins(store CellPinStore)                  { s.cellPins = store }
+func (s *GatewayService) SetCellLedger(ledger cellgateway.CellLedgerPort) { s.cellLedger = ledger }
 
 type CellRoute struct {
 	Key              CellSessionKey
@@ -205,8 +207,8 @@ func (s *GatewayService) RouteCell(ctx context.Context, key *APIKey, header http
 	}
 	post := CellPost{
 		Key: k, Model: model, CountOnly: count, SideRequest: !count && (isSubpath || req.SideRequest),
-		SubScope:        !count && (isSubpath || isCellSubScopePayload(header, body)),
-		Continuation:    req.Continuation, ToolResult: !count && req.ToolResult,
+		SubScope:     !count && (isSubpath || isCellSubScopePayload(header, body)),
+		Continuation: req.Continuation, ToolResult: !count && req.ToolResult,
 		StickyPolicy:    s.resolveCellStickyPolicy(ctx, groupID),
 		ClientEcosystem: ExtractCellClientEcosystem(header, body),
 	}
@@ -277,9 +279,27 @@ func (s *GatewayService) isModelSupportedForCellPost(ctx context.Context, a *Acc
 	return s.isModelSupportedByAccountWithContext(ctx, a, p.Model)
 }
 
+func (s *GatewayService) isCellGroupStickyLatched(ctx context.Context, accountID, groupID int64) bool {
+	if s == nil || accountID <= 0 || groupID <= 0 {
+		return false
+	}
+	if s.cellLedger != nil {
+		latched, err := s.cellLedger.IsGroupStickyLatched(ctx, accountID, groupID)
+		return err == nil && latched
+	}
+	if latchStore, ok := s.cellPins.(interface {
+		IsGroupStickyLatched(ctx context.Context, accountID, groupID int64) (bool, error)
+	}); ok {
+		latched, err := latchStore.IsGroupStickyLatched(ctx, accountID, groupID)
+		return err == nil && latched
+	}
+	return false
+}
+
 func (s *GatewayService) eligibleCellPost(ctx context.Context, a *Account, p CellPost, now time.Time) bool {
 	model, k := p.Model, p.Key
-	if !a.cellAdmitsPost(p, now) || !s.isAccountInGroup(a, &k.Group) || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isModelSupportedForCellPost(ctx, a, p) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
+	wasGroupSticky := p.New && s.isCellGroupStickyLatched(ctx, a.ID, k.Group)
+	if !a.cellAdmitsPostWithLatch(p, now, wasGroupSticky) || !s.isAccountInGroup(a, &k.Group) || s.isAccountBlockedBySchedulingThreshold(ctx, a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isModelSupportedForCellPost(ctx, a, p) || s.isStickyAccountUpstreamRestricted(ctx, &k.Group, a, model) {
 		return false
 	}
 	if g, ok := ctx.Value(ctxkey.Group).(*Group); ok && g != nil {

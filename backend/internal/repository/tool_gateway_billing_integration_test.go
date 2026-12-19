@@ -60,7 +60,7 @@ func TestToolGatewayPostgresSettlement(t *testing.T) {
 	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: uuid.NewString(), Name: "cell-test"})
 	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
 	key.Group = group
-	account := mustCreateAccount(t, client, &service.Account{Name: session, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"base_url": node.URL, "api_key": "dummy"}, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-1"}})
+	account := mustCreateAccount(t, client, &service.Account{Name: session, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"base_url": node.URL, "api_key": "dummy"}, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-1", "auth_mode": "env"}})
 	cleanup.accountIDs = append(cleanup.accountIDs, account.ID)
 	accounts := NewAccountRepository(client, integrationDB, nil)
 	usageLogs := NewUsageLogRepository(client, integrationDB)

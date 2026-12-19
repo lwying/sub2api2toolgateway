@@ -10,9 +10,25 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 )
+
+func (s *cellPinStore) IsGroupStickyLatched(ctx context.Context, accountID, groupID int64) (bool, error) {
+	if s == nil || s.redis == nil || accountID <= 0 || groupID <= 0 {
+		return false, nil
+	}
+	v, err := s.redis.Get(ctx, cellgateway.StickyLatchKey(accountID, groupID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v == "1", nil
+}
 
 func (s *cellPinStore) Admitted(ctx context.Context, account int64, target [32]byte) (bool, error) {
 	var ok bool
@@ -87,7 +103,11 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	p.New = !bound
 	now := time.Now()
 	p.PenetratesHardCooldown = bound && !p.CountOnly && p.ToolResult && (confirmedRun || p.ToolWait)
-	if !a.CellAdmits(p, now) {
+	var wasGroupSticky bool
+	if p.New {
+		wasGroupSticky, _ = s.IsGroupStickyLatched(ctx, p.Account, p.Key.Group)
+	}
+	if !a.CellAdmitsWithGroupLatch(p, now, wasGroupSticky) {
 		return service.ErrCellUnavailable
 	}
 	var owner int64
@@ -262,6 +282,9 @@ func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, ter
 	}
 	if err != nil {
 		return err
+	}
+	if waiting && p.SubScope && !p.CreatedHold {
+		return tx.Commit()
 	}
 	if waiting {
 		_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds SET terminal_seen=false,tool_wait=true,updated_at=now() WHERE account_id=$1 AND session_digest=$2 AND accepted_order=$3`, p.Account, d[:], ordinal)

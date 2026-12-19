@@ -1,0 +1,348 @@
+//go:build integration
+
+package repository
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPostgresRedisCellLedgerAdapterContractSuite(t *testing.T) {
+	enc, err := NewAESEncryptor(&config.Config{
+		Totp: config.TotpConfig{
+			EncryptionKey:           strings.Repeat("42", 32),
+			EncryptionKeyConfigured: true,
+		},
+	})
+	require.NoError(t, err)
+
+	cellgateway.RunCellLedgerContractSuite(t, func(subT *testing.T) cellgateway.CellLedgerContractHarness {
+		subT.Helper()
+		cleanup := &toolGatewayFixtureCleanup{}
+		registerToolGatewayCleanup(subT, cleanup)
+
+		var createdRedisKeys []string
+		var settingsTouched bool
+		subT.Cleanup(func() {
+			cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if len(createdRedisKeys) > 0 {
+				_ = integrationRedis.Del(cCtx, createdRedisKeys...).Err()
+			}
+			if settingsTouched {
+				_, _ = integrationDB.ExecContext(cCtx, `DELETE FROM settings WHERE key = $1`, cellgateway.SettingKeyGroupStickyPolicies)
+			}
+		})
+
+		ledger := NewPostgresRedisCellLedgerAdapter(integrationEntClient, integrationDB, integrationRedis, nil)
+
+		return cellgateway.CellLedgerContractHarness{
+			Ledger: ledger,
+			Cipher: enc,
+			CreateGroup: func(_ context.Context, name, description, platform string) int64 {
+				if platform == "" {
+					platform = service.PlatformAnthropic
+				}
+				g := mustCreateGroup(subT, integrationEntClient, &service.Group{
+					Name:           name + "-" + uuid.NewString()[:8],
+					Description:    description,
+					Platform:       platform,
+					RateMultiplier: 1,
+				})
+				cleanup.groupIDs = append(cleanup.groupIDs, g.ID)
+				return g.ID
+			},
+			BindAccountGroups: func(ctx context.Context, accountID int64, groupIDs []int64) {
+				cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+				_, execErr := integrationDB.ExecContext(ctx, `DELETE FROM account_groups WHERE account_id = $1`, accountID)
+				require.NoError(subT, execErr)
+				for _, gid := range groupIDs {
+					_, execErr = integrationDB.ExecContext(ctx, `INSERT INTO account_groups(account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, accountID, gid)
+					require.NoError(subT, execErr)
+					createdRedisKeys = append(createdRedisKeys, cellgateway.StickyLatchKey(accountID, gid))
+				}
+				refreshAccountStickyLatches(ctx, integrationDB, integrationRedis, accountID)
+			},
+			SetGroupStickyJSON: func(ctx context.Context, rawJSON string) {
+				settingsTouched = true
+				_, execErr := integrationDB.ExecContext(ctx, `INSERT INTO settings(key, value, updated_at)
+					VALUES ($1, $2, now())
+					ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+					cellgateway.SettingKeyGroupStickyPolicies, rawJSON)
+				require.NoError(subT, execErr)
+			},
+			InspectHold: func(ctx context.Context, accountID int64, sessionID string) cellgateway.LedgerHoldView {
+				cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+				d := sha256.Sum256([]byte(sessionID))
+				var view cellgateway.LedgerHoldView
+				scanErr := integrationDB.QueryRowContext(ctx, `SELECT provisional, fence::text, accepted_order, terminal_seen, tool_wait
+					FROM tool_gateway_run_holds
+					WHERE account_id = $1 AND session_digest = $2`, accountID, d[:]).
+					Scan(&view.Provisional, &view.Fence, &view.AcceptedOrder, &view.TerminalSeen, &view.ToolWait)
+				if errors.Is(scanErr, sql.ErrNoRows) {
+					return cellgateway.LedgerHoldView{}
+				}
+				require.NoError(subT, scanErr)
+				view.Exists = true
+				return view
+			},
+			CountPosts: func(ctx context.Context, accountID int64, sessionID string) int {
+				cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+				d := sha256.Sum256([]byte(sessionID))
+				var count int
+				scanErr := integrationDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_gateway_run_posts WHERE account_id = $1 AND session_digest = $2`, accountID, d[:]).Scan(&count)
+				require.NoError(subT, scanErr)
+				return count
+			},
+			InspectPin: func(ctx context.Context, groupID int64, sessionID string) (int64, bool) {
+				rKey := fmt.Sprintf("tg_pin:%d:%s", groupID, sessionID)
+				createdRedisKeys = append(createdRedisKeys, rKey)
+				if val, rErr := integrationRedis.Get(ctx, rKey).Result(); rErr == nil {
+					// Enforce 100% unchanged tg_pin:<group>:<id> = "<user>:<account>:<expMs>" wire format.
+					parts := strings.Split(val, ":")
+					require.Len(subT, parts, 3, "tg_pin wire format must remain user:account:expMs, got %q", val)
+					_, e1 := strconv.ParseInt(parts[0], 10, 64)
+					accID, e2 := strconv.ParseInt(parts[1], 10, 64)
+					expMs, e3 := strconv.ParseInt(parts[2], 10, 64)
+					require.NoError(subT, e1)
+					require.NoError(subT, e2)
+					require.NoError(subT, e3)
+					require.Greater(subT, expMs, time.Now().UnixMilli())
+					return accID, true
+				} else if !errors.Is(rErr, redis.Nil) {
+					require.NoError(subT, rErr)
+				}
+				var accID int64
+				scanErr := integrationDB.QueryRowContext(ctx, `SELECT account_id FROM tool_gateway_session_bindings WHERE group_id = $1 AND session_id = $2 AND expires_at > clock_timestamp()`, groupID, sessionID).Scan(&accID)
+				if errors.Is(scanErr, sql.ErrNoRows) {
+					return 0, false
+				}
+				require.NoError(subT, scanErr)
+				return accID, true
+			},
+			InjectLegacyStickyKeys: func(ctx context.Context, accountID int64, enter, exit float64, adminSource bool) {
+				cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+				var raw []byte
+				require.NoError(subT, integrationDB.QueryRowContext(ctx, `SELECT extra FROM accounts WHERE id = $1`, accountID).Scan(&raw))
+				extra := map[string]any{}
+				require.NoError(subT, json.Unmarshal(raw, &extra))
+				delete(extra, cellgateway.NodeStickyEnterExtraKey)
+				delete(extra, cellgateway.NodeStickyExitExtraKey)
+				extra[cellgateway.AdminStickyEnterExtraKey] = enter
+				extra[cellgateway.AdminStickyExitExtraKey] = exit
+				if adminSource {
+					extra[cellgateway.StickyOverrideSourceExtraKey] = cellgateway.StickyOverrideSourceAdmin
+				} else {
+					delete(extra, cellgateway.StickyOverrideSourceExtraKey)
+				}
+				encoded, mErr := json.Marshal(extra)
+				require.NoError(subT, mErr)
+				_, execErr := integrationDB.ExecContext(ctx, `UPDATE accounts SET extra = $2::jsonb WHERE id = $1`, accountID, string(encoded))
+				require.NoError(subT, execErr)
+			},
+		}
+	})
+}
+
+func TestPostgresRedisSyncNodeBatchZero40P01DeadlockUnderCrossGroupContention(t *testing.T) {
+	ctx := t.Context()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
+
+	groupA := mustCreateGroup(t, integrationEntClient, &service.Group{
+		Name:           "tg-deadlock-a-" + uuid.NewString()[:8],
+		Platform:       service.PlatformAnthropic,
+		RateMultiplier: 1,
+	})
+	groupB := mustCreateGroup(t, integrationEntClient, &service.Group{
+		Name:           "tg-deadlock-b-" + uuid.NewString()[:8],
+		Platform:       service.PlatformAnthropic,
+		RateMultiplier: 1,
+	})
+	cleanup.groupIDs = append(cleanup.groupIDs, groupA.ID, groupB.ID)
+
+	enc, err := NewAESEncryptor(&config.Config{
+		Totp: config.TotpConfig{
+			EncryptionKey:           strings.Repeat("42", 32),
+			EncryptionKeyConfigured: true,
+		},
+	})
+	require.NoError(t, err)
+
+	ledger := NewPostgresRedisCellLedgerAdapter(integrationEntClient, integrationDB, integrationRedis, nil)
+
+	nodeA := "node-dl-a-" + uuid.NewString()[:8]
+	nodeB := "node-dl-b-" + uuid.NewString()[:8]
+	originA := "https://" + nodeA + ".example"
+	originB := "https://" + nodeB + ".example"
+
+	hash1 := fmt.Sprintf("%064x", time.Now().UnixNano())
+	hash2 := fmt.Sprintf("%064x", time.Now().UnixNano()+1)
+	authLogin := "login"
+	ready := true
+
+	// Initial registration of slot A in groupA and slot B in groupB.
+	recA, err := ledger.SyncNodeBatch(ctx, &cellgateway.NodeSyncBatch{
+		SchemaVersion:  1,
+		NodeID:         nodeA,
+		IngressBaseURL: originA,
+		TargetGroupID:  groupA.ID,
+		Cells: []cellgateway.NodeSyncCellInput{{
+			CellID:                   "cell-a",
+			Name:                     "slot-a",
+			APIKey:                   "agw_dl_a",
+			AccountBindingGeneration: 1,
+			Revision:                 1,
+			AuthMode:                 &authLogin,
+			NodeSchedulable:          &ready,
+			SubjectHash:              &hash1,
+		}},
+	}, enc)
+	require.NoError(t, err)
+	accA := recA.Items[0].AccountID
+
+	recB, err := ledger.SyncNodeBatch(ctx, &cellgateway.NodeSyncBatch{
+		SchemaVersion:  1,
+		NodeID:         nodeB,
+		IngressBaseURL: originB,
+		TargetGroupID:  groupB.ID,
+		Cells: []cellgateway.NodeSyncCellInput{{
+			CellID:                   "cell-b",
+			Name:                     "slot-b",
+			APIKey:                   "agw_dl_b",
+			AccountBindingGeneration: 1,
+			Revision:                 1,
+			AuthMode:                 &authLogin,
+			NodeSchedulable:          &ready,
+			SubjectHash:              &hash2,
+		}},
+	}, enc)
+	require.NoError(t, err)
+	accB := recB.Items[0].AccountID
+	cleanup.accountIDs = append(cleanup.accountIDs, accA, accB)
+
+	t.Cleanup(func() {
+		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = integrationRedis.Del(cCtx,
+			cellgateway.StickyLatchKey(accA, groupA.ID),
+			cellgateway.StickyLatchKey(accB, groupB.ID),
+		).Err()
+		_, _ = integrationDB.ExecContext(cCtx, `DELETE FROM ops_error_logs WHERE account_id = ANY($1)`, pq.Array([]int64{accA, accB}))
+	})
+
+	// Hammer concurrent cross-group SyncNodeBatch + SetCellSchedulable swapping hash1 <-> hash2.
+	const workers = 6
+	const rounds = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*rounds)
+	start := make(chan struct{})
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			for r := 0; r < rounds; r++ {
+				rev := int64(10 + r*workers + workerID)
+				h := hash1
+				if (workerID+r)%2 == 1 {
+					h = hash2
+				}
+				switch workerID % 3 {
+				case 0:
+					_, sErr := ledger.SyncNodeBatch(ctx, &cellgateway.NodeSyncBatch{
+						SchemaVersion:  1,
+						NodeID:         nodeA,
+						IngressBaseURL: originA,
+						TargetGroupID:  groupA.ID,
+						SnapshotOnly:   true,
+						Cells: []cellgateway.NodeSyncCellInput{{
+							CellID:                   "cell-a",
+							AccountBindingGeneration: 1,
+							Revision:                 rev,
+							AuthMode:                 &authLogin,
+							NodeSchedulable:          &ready,
+							SubjectHash:              &h,
+						}},
+					}, nil)
+					if sErr != nil {
+						errCh <- sErr
+					}
+				case 1:
+					_, sErr := ledger.SyncNodeBatch(ctx, &cellgateway.NodeSyncBatch{
+						SchemaVersion:  1,
+						NodeID:         nodeB,
+						IngressBaseURL: originB,
+						TargetGroupID:  groupB.ID,
+						SnapshotOnly:   true,
+						Cells: []cellgateway.NodeSyncCellInput{{
+							CellID:                   "cell-b",
+							AccountBindingGeneration: 1,
+							Revision:                 rev,
+							AuthMode:                 &authLogin,
+							NodeSchedulable:          &ready,
+							SubjectHash:              &h,
+						}},
+					}, nil)
+					if sErr != nil {
+						errCh <- sErr
+					}
+				default:
+					targetID := accA
+					if r%2 == 1 {
+						targetID = accB
+					}
+					_, _, toggleErr := ledger.SetCellSchedulable(ctx, targetID, r%3 == 0)
+					// 409 DUPLICATE_SUBJECT_FINGERPRINT is an expected business conflict, never a 40P01 deadlock!
+					if toggleErr != nil && !strings.Contains(toggleErr.Error(), "subject_hash") {
+						errCh <- toggleErr
+					}
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for e := range errCh {
+		var pqErr *pq.Error
+		if errors.As(e, &pqErr) {
+			t.Fatalf("unexpected PostgreSQL error (SQLSTATE=%s): %v", pqErr.Code, e)
+		}
+		require.NoError(t, e)
+	}
+
+	// Verify invariant: for each subject_hash, at most 1 slot is simultaneously active & schedulable.
+	for _, h := range []string{hash1, hash2} {
+		var activeCount int
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COUNT(*)
+			FROM accounts a
+			WHERE a.id = ANY($1)
+			  AND a.deleted_at IS NULL
+			  AND a.status = 'active'
+			  AND a.schedulable = true
+			  AND COALESCE((a.extra->>'node_schedulable')::boolean, true) = true
+			  AND LOWER(TRIM(COALESCE(a.extra->>'subject_hash',''))) = $2`,
+			pq.Array([]int64{accA, accB}), h).Scan(&activeCount))
+		require.LessOrEqual(t, activeCount, 1, "at most 1 simultaneously active slot allowed for subject_hash %s", h)
+	}
+}

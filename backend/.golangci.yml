@@ -43,6 +43,25 @@ linters:
               desc: "handler must not import gorm"
             - pkg: github.com/redis/go-redis/v9
               desc: "handler must not import redis"
+        cellgateway-clean-layering:
+          list-mode: original
+          files:
+            - "**/internal/cellgateway/**"
+          deny:
+            - pkg: github.com/Wei-Shaw/sub2api/internal/service
+              desc: "cellgateway must not import service"
+            - pkg: github.com/Wei-Shaw/sub2api/internal/repository
+              desc: "cellgateway must not import repository"
+            - pkg: github.com/Wei-Shaw/sub2api/internal/handler
+              desc: "cellgateway must not import handler"
+            - pkg: github.com/Wei-Shaw/sub2api/ent
+              desc: "cellgateway must not import ent"
+            - pkg: github.com/gin-gonic/gin
+              desc: "cellgateway must not import gin"
+            - pkg: gorm.io/gorm
+              desc: "cellgateway must not import gorm"
+            - pkg: github.com/redis/go-redis/v9
+              desc: "cellgateway must not import go-redis"
     gosec:
       excludes:
         - G101

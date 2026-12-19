@@ -7,6 +7,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
@@ -53,6 +54,14 @@ func ProvideEmailQueueService(emailService *EmailService) *EmailQueueService {
 	return NewEmailQueueService(emailService, 3)
 }
 
+func ProvideCellTransport() cellgateway.CellTransportPort {
+	return cellgateway.NewHTTPTransport()
+}
+
+func ProvideCellGateway(cfg *config.Config, ledger cellgateway.CellLedgerPort, transport cellgateway.CellTransportPort) cellgateway.Turnstile {
+	return cellgateway.New(cfg, ledger, transport)
+}
+
 // ProvideAdminService wires optional cache invalidators into AdminService while
 // keeping NewAdminService's public constructor compatible with existing tests.
 func ProvideAdminService(
@@ -82,6 +91,7 @@ func ProvideAdminService(
 	billingService *BillingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	availableModelsCacheInvalidator AvailableModelsCacheInvalidator,
+	cellGateway cellgateway.Turnstile,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -112,6 +122,7 @@ func ProvideAdminService(
 	)
 	if impl, ok := svc.(*adminServiceImpl); ok {
 		impl.SetAvailableModelsCacheInvalidator(availableModelsCacheInvalidator)
+		impl.SetCellGateway(cellGateway)
 	}
 	return svc
 }
@@ -302,6 +313,7 @@ func ProvideAccountUsageService(
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
 	opsService *OpsService,
+	cellGateway cellgateway.Turnstile,
 ) *AccountUsageService {
 	service := NewAccountUsageService(
 		accountRepo,
@@ -320,6 +332,7 @@ func ProvideAccountUsageService(
 	if opsService != nil {
 		service.opsMonitoring = opsService
 	}
+	service.SetCellGateway(cellGateway)
 	return service
 }
 
@@ -580,6 +593,8 @@ func ProvideRateLimitService(
 	settingService *SettingService,
 	tokenCacheInvalidator TokenCacheInvalidator,
 	ollamaCloudUsage *OllamaCloudUsageService,
+	cellGateway cellgateway.Turnstile,
+	cellLedger cellgateway.CellLedgerPort,
 ) *RateLimitService {
 	svc := NewRateLimitService(accountRepo, usageRepo, cfg, geminiQuotaService, tempUnschedCache)
 	if healthCache, ok := tempUnschedCache.(OpenAIAPIKeyHealthCache); ok {
@@ -590,6 +605,8 @@ func ProvideRateLimitService(
 	svc.SetSettingService(settingService)
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
 	svc.SetOllamaCloudUsageProbeScheduler(ollamaCloudUsage)
+	svc.SetCellGateway(cellGateway)
+	svc.SetCellLedger(cellLedger)
 	return svc
 }
 
@@ -929,6 +946,8 @@ func ProvideAPIKeyService(
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
 	// Core services
+	ProvideCellTransport,
+	ProvideCellGateway,
 	ProvideAuthService,
 	NewPasskeyService,
 	NewUserService,

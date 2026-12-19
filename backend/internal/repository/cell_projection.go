@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -42,6 +43,9 @@ func mergeCellProjection(id int64, extra, patch map[string]any, actor, operation
 		if strings.Contains(lastState, "model_cooldown") {
 			from, oldReason = lastState, lastReason
 		}
+	}
+	if actor == "nodeadm" {
+		cellgateway.MigrateLegacyStickyExtra(extra)
 	}
 	for key, value := range patch {
 		if value == nil {
@@ -160,6 +164,9 @@ func (r *accountRepository) UpdateCellProjection(ctx context.Context, expected *
 		return err
 	}
 	r.syncSchedulerAccountSnapshot(ctx, expected.ID)
+	if r.redis != nil {
+		refreshAccountStickyLatches(ctx, db, r.redis, expected.ID)
+	}
 	return nil
 }
 

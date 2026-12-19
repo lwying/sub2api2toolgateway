@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
@@ -37,12 +38,28 @@ type RateLimitService struct {
 	// ratelimit_service_ollama_429.go for how real-Ollama 429s schedule an async
 	// probe to learn the true usage-window reset.
 	ollamaCloudUsageProbe ollamaCloudUsageProbeScheduler
+	cellGateway           cellgateway.Turnstile
+	cellLedger            cellgateway.CellLedgerPort
 	usageCacheMu          sync.RWMutex
 	usageCache            map[int64]*geminiUsageCacheEntry
 
 	// OpenAI Team 联动熔断的进程内去重：teamID → 去重窗口截止时间
 	openaiTeamLinkedMu     sync.Mutex
 	openaiTeamLinkedRecent map[string]time.Time
+}
+
+func (s *RateLimitService) SetCellGateway(cg cellgateway.Turnstile) {
+	if s == nil {
+		return
+	}
+	s.cellGateway = cg
+}
+
+func (s *RateLimitService) SetCellLedger(cl cellgateway.CellLedgerPort) {
+	if s == nil {
+		return
+	}
+	s.cellLedger = cl
 }
 
 type AccountRuntimeBlocker interface {
@@ -2374,9 +2391,13 @@ func (s *RateLimitService) recoverCellAfterSuccessfulTest(ctx context.Context, a
 	}
 	var controlErr error
 	if account.hasCellControl() {
-		_, controlErr = callCellControl(ctx, s.accountRepo, account, CellClearUpstream, "", false)
-		if controlErr == nil {
-			return nil
+		if s.cellGateway == nil {
+			controlErr = errors.New("cell control is unavailable")
+		} else {
+			_, controlErr = s.cellGateway.ClearUpstreamState(ctx, account.ID, true)
+			if controlErr == nil {
+				return nil
+			}
 		}
 	}
 	patch := map[string]any{}
@@ -2388,11 +2409,10 @@ func (s *RateLimitService) recoverCellAfterSuccessfulTest(ctx context.Context, a
 		patch["upstream_health"] = nil
 	}
 	if len(patch) > 0 {
-		repo, ok := s.accountRepo.(CellProjectionRepository)
-		if !ok {
+		if s.cellLedger == nil {
 			return errors.Join(controlErr, errors.New("cell projection is unavailable"))
 		}
-		return errors.Join(controlErr, repo.UpdateCellProjection(ctx, account, patch, "admin", ""))
+		return errors.Join(controlErr, s.cellLedger.UpdateCellProjection(ctx, account.toCellGatewayAccount(), patch, "admin", ""))
 	}
 	return controlErr
 }

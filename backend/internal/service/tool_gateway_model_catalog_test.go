@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	gocache "github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
@@ -180,22 +182,6 @@ func TestGatewayService_ToolGatewayCatalogModelNotFoundCooldownAndCacheInvalidat
 	require.Equal(t, int64(2), repo.listByGroupCalls.Load())
 }
 
-type syncModelsCacheAdminAccountRepoStub struct {
-	AdminAccountRepository
-	onSync func()
-}
-
-func (r *syncModelsCacheAdminAccountRepoStub) ApplyToolGatewaySync(_ context.Context, _ *ToolGatewaySyncInput, _ SecretEncryptor) (*ToolGatewaySyncResult, error) {
-	if r.onSync != nil {
-		r.onSync()
-	}
-	return &ToolGatewaySyncResult{
-		NodeID:  "node-1",
-		Updated: 1,
-		Items:   []ToolGatewaySyncItemResult{{CellID: "cell-1", AccountID: 101, Action: "updated", Schedulable: true}},
-	}, nil
-}
-
 type staticAdminGroupRepoForSyncStub struct {
 	AdminGroupRepository
 	group *Group
@@ -209,28 +195,56 @@ func (r *staticAdminGroupRepoForSyncStub) GetByID(_ context.Context, _ int64) (*
 	return r.group, nil
 }
 
+type ledgerBackedModelsAccountRepoStub struct {
+	AccountRepository
+	ledger *cellgateway.MemCellLedgerAdapter
+}
+
+func (r *ledgerBackedModelsAccountRepoStub) ListByGroupIDAndPlatform(ctx context.Context, groupID int64, _ string) ([]Account, error) {
+	return r.ListSchedulableByGroupID(ctx, groupID)
+}
+
+func (r *ledgerBackedModelsAccountRepoStub) ListSchedulableByGroupID(ctx context.Context, groupID int64) ([]Account, error) {
+	ids, err := r.ledger.CellIDs(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Account, 0, len(ids))
+	for _, id := range ids {
+		ca, err := r.ledger.GetAccount(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		var a Account
+		a.applyCellGatewayAccount(ca)
+		out = append(out, a)
+	}
+	return out, nil
+}
+
 func TestSyncToolGatewayCells_ImmediatelyInvalidatesModelsListCache(t *testing.T) {
 	groupID := int64(9702)
-	modelsRepo := &modelsListAccountRepoStub{
-		byGroup: map[int64][]Account{
-			groupID: {
-				{
-					ID:          201,
-					Platform:    PlatformAnthropic,
-					Type:        AccountTypeAPIKey,
-					Status:      StatusActive,
-					Schedulable: true,
-					Extra: map[string]any{
-						"tool_gateway_mode": true,
-						"auth_mode":         "login",
-						"subscription_type": "pro",
-					},
-				},
-			},
+	ledger := cellgateway.NewMemCellLedgerAdapter()
+	ledger.PutGroup(cellgateway.MemGroup{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic})
+	ledger.PutAccount(cellgateway.CellAccount{
+		ID:          201,
+		Name:        "node-1/cell-1",
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"base_url": "https://node.example:8443", "api_key": "agw_key"},
+		Extra: map[string]any{
+			"tool_gateway_mode": true,
+			"node_id":           "node-1",
+			"cell_id":           "cell-1",
+			"auth_mode":         "login",
+			"subscription_type": "pro",
 		},
-	}
+	})
 	gwSvc := &GatewayService{
-		accountRepo:        modelsRepo,
+		accountRepo:        &ledgerBackedModelsAccountRepoStub{ledger: ledger},
 		modelsListCache:    gocache.New(time.Minute, time.Minute),
 		modelsListCacheTTL: time.Minute,
 	}
@@ -241,17 +255,14 @@ func TestSyncToolGatewayCells_ImmediatelyInvalidatesModelsListCache(t *testing.T
 	require.Contains(t, before, "claude-sonnet-5-5")
 
 	// Construct AdminService through the real ProvideAdminService wire provider.
-	syncRepo := &syncModelsCacheAdminAccountRepoStub{
-		onSync: func() {
-			modelsRepo.byGroup[groupID][0].Extra["subscription_type"] = "max"
-		},
-	}
+	cfg := &config.Config{}
 	adminSvc := ProvideAdminService(
-		nil, nil,
+		cfg, nil,
 		&staticAdminGroupRepoForSyncStub{group: &Group{ID: groupID, Platform: PlatformAnthropic}},
-		syncRepo,
+		nil,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		gwSvc,
+		ProvideCellGateway(cfg, ledger, nil),
 	)
 	syncer, ok := adminSvc.(ToolGatewaySyncService)
 	require.True(t, ok)

@@ -69,6 +69,7 @@ func (p *holdTrackingCellPins) Retain(_ context.Context, _ CellPost) error {
 	p.retainCalls++
 	return nil
 }
+
 type diagWaiter struct{}
 
 func (diagWaiter) First(context.Context) (bool, error) { return true, nil }
@@ -88,7 +89,7 @@ func (p *holdTrackingCellPins) GroupMode(context.Context, int64, string) (CellGr
 	return CellGroupDedicated, nil
 }
 func (p *holdTrackingCellPins) CellIDs(context.Context, int64) ([]int64, error) { return nil, nil }
-func (p *holdTrackingCellPins) Prune(context.Context) error                      { return nil }
+func (p *holdTrackingCellPins) Prune(context.Context) error                     { return nil }
 func (p *holdTrackingCellPins) TenantAffinityCells(_ context.Context, groupID, userID int64) ([]int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -208,10 +209,10 @@ func TestCellBoundToollessSideRequestReleasesSelfCreatedHold(t *testing.T) {
 }
 
 // Regression test for Bug 2a & 2b:
-// 1. Fresh session hitting preferred affinity Cell #10 which returns 404 model_not_found
-//    (with X-AGW-Turn-Terminal: true) must fail over immediately to sibling #8.
-// 2. Subsequent brand-new requests for that missing model must skip #10 (short per-model
-//    cooldown) and route directly to #8 even though #10 has higher tenant soft affinity.
+//  1. Fresh session hitting preferred affinity Cell #10 which returns 404 model_not_found
+//     (with X-AGW-Turn-Terminal: true) must fail over immediately to sibling #8.
+//  2. Subsequent brand-new requests for that missing model must skip #10 (short per-model
+//     cooldown) and route directly to #8 even though #10 has higher tenant soft affinity.
 func TestCellModelNotFoundFreshTurnFailsOverAndCoolsDownModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	groupID := int64(2)

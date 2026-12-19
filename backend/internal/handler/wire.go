@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
@@ -119,9 +120,11 @@ func ProvideGatewayHandler(
 	geminiCachedContentService *service.GeminiCachedContentService,
 	openAIHandler *OpenAIGatewayHandler,
 	cellPins service.CellPinStore,
+	cellLedger cellgateway.CellLedgerPort,
 	wheel *service.TimingWheelService,
 ) *GatewayHandler {
 	gatewayService.SetCellPins(cellPins)
+	gatewayService.SetCellLedger(cellLedger)
 	wheel.ScheduleRecurring("tool_gateway_prune_expired", time.Minute, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

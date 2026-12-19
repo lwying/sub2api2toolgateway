@@ -59,7 +59,7 @@ func (u *cellHTTPRecorder) Do(r *http.Request, _ string, _ int64, _ int) (*http.
 	case 9:
 		status = 409
 	}
-	body := fmt.Sprintf(`{"type":"message","stop_reason":%q,"model":"claude-sonnet-4.5","usage":{"input_tokens":3,"output_tokens":1}}`, reason)
+	body := fmt.Sprintf(`{"type":"message","stop_reason":%q,"model":"claude-sonnet-5-5","usage":{"input_tokens":3,"output_tokens":1}}`, reason)
 	if u.stream.Load() {
 		h.Set("Content-Type", "text/event-stream")
 		body = fmt.Sprintf(`data: {"type":"message_delta","delta":{"stop_reason":%q}}
@@ -106,7 +106,7 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	post := func(id, role string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":"claude-sonnet-4.5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":%q,"content":"test"}],"max_tokens":12}`, role)))
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":%q,"content":"test"}],"max_tokens":12}`, role)))
 		c.Request.Header.Set("X-Claude-Code-Session-Id", id)
 		c.Set(string(middleware.ContextKeyAPIKey), key)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 2})

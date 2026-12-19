@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
 
@@ -34,27 +35,14 @@ var toolGatewayImplicitBackgroundModelSet = map[string]struct{}{
 // accounts across all auth modes (e.g. claude-sonnet-4-6, claude-sonnet-4.6,
 // [1m] variants, and dated snapshots).
 func IsRetiredToolGatewayModel(requestedModel string) bool {
-	base := normalizeClaudeCodeLongContextModel(strings.TrimSpace(requestedModel))
-	id := stripToolGatewayExternalPrefixes(base)
-	if id == "" {
-		return false
-	}
-	for _, prefix := range toolGatewayCapSpec.RetiredPrefixes {
-		if id == prefix || strings.HasPrefix(id, prefix+"-") || strings.HasPrefix(id, prefix+".") {
-			return true
-		}
-	}
-	return false
+	return cellgateway.IsRetiredModel(requestedModel)
 }
 
 // normalizeToolGatewayDottedModelAlias maps Claude CLI 2.1.352 known dotted
 // model aliases from tool_gateway_capability_spec.json to canonical hyphenated
 // IDs for read-only catalog/capability checks without mutating forwarded bytes.
 func normalizeToolGatewayDottedModelAlias(id string) string {
-	if canonical, ok := toolGatewayCapSpec.DottedAliases[id]; ok {
-		return canonical
-	}
-	return id
+	return cellgateway.NormalizeDottedModelAlias(id)
 }
 
 func (a *Account) usesToolGatewaySubscriptionCatalog() bool {
@@ -169,7 +157,7 @@ func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string)
 	}
 
 	includeFable := a.toolGatewaySupportsFable()
-	if toolGatewayShortAliasSet[lowerBase] {
+	if cellgateway.IsShortAlias(lowerBase) {
 		if lowerBase == "fable" {
 			return includeFable
 		}
@@ -177,7 +165,7 @@ func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string)
 	}
 
 	dottedNormalized := normalizeToolGatewayDottedModelAlias(lowerBase)
-	dateStripped := normalizeToolGatewayDottedModelAlias(stripToolGatewayDateSuffix(dottedNormalized))
+	dateStripped := normalizeToolGatewayDottedModelAlias(cellgateway.StripDateSuffix(dottedNormalized))
 	candidates := [5]string{
 		lowerBase,
 		dottedNormalized,

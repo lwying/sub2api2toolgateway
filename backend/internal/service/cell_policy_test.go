@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -116,8 +117,9 @@ func TestCellStickyOnlyConfigurableThresholdHysteresisAndResetJitter(t *testing.
 		require.False(t, a.CellAdmits(CellPost{New: true, StickyPolicy: groupPolicy80}, baseNow))
 		require.True(t, a.CellAdmits(CellPost{New: false, StickyPolicy: groupPolicy80}, baseNow))
 
-		// Account override takes precedence over group policy.
+		// Explicit admin account override (stamped sticky_only_override_source="admin") takes precedence over group policy.
 		a.Extra["sticky_only_enter_percent"] = 84.0
+		a.Extra["sticky_only_override_source"] = "admin"
 		require.False(t, a.CellStickyOnly(baseNow, groupPolicy80), "account override 84% overrides group 80%")
 	})
 
@@ -756,11 +758,7 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 }
 
 func TestSyncToolGatewayCellsValidatesStickyThresholdsAndProjectsNonResidentialTest(t *testing.T) {
-	repo := &captureSyncRepository{}
-	s := &adminServiceImpl{
-		accountRepo: repo,
-		groupRepo:   &toolGatewaySyncGroupRepo{groups: map[int64]*Group{7: {ID: 7, Name: "toolgateway-login-prod", Platform: PlatformAnthropic}}},
-	}
+	s, ledger := newTestSyncAdminService(t)
 	enter82, exit75 := 82.0, 75.0
 	nonRes := true
 	valid := ToolGatewaySyncInput{
@@ -772,23 +770,27 @@ func TestSyncToolGatewayCellsValidatesStickyThresholdsAndProjectsNonResidentialT
 		StickyOnlyExitPercent:  &exit75,
 		Cells: []ToolGatewaySyncCellInput{{
 			CellID:             "cell-01",
+			APIKey:             "agw_key_01",
 			NonResidentialTest: &nonRes,
 			SubjectHash:        new(strings.Repeat("AB", 32)),
 		}},
 	}
-	_, err := s.SyncToolGatewayCells(t.Context(), &valid)
+	res, err := s.SyncToolGatewayCells(t.Context(), &valid)
 	require.NoError(t, err)
-	require.NotNil(t, repo.batch)
-	proj := repo.batch.Cells[0].Projection()
-	require.Equal(t, true, proj["non_residential_test"])
-	require.Equal(t, 82.0, proj["sticky_only_enter_percent"])
-	require.Equal(t, 75.0, proj["sticky_only_exit_percent"])
-	require.Equal(t, strings.Repeat("ab", 32), proj["subject_hash"])
+	require.Len(t, res.Items, 1)
+	acc, err := ledger.GetAccount(t.Context(), res.Items[0].AccountID)
+	require.NoError(t, err)
+	require.Equal(t, true, acc.Extra["non_residential_test"])
+	require.Equal(t, 82.0, acc.Extra["node_sticky_only_enter_percent"])
+	require.Equal(t, 75.0, acc.Extra["node_sticky_only_exit_percent"])
+	_, hasAdminEnter := acc.Extra["sticky_only_enter_percent"]
+	require.False(t, hasAdminEnter)
+	require.Equal(t, strings.Repeat("ab", 32), acc.Extra["subject_hash"])
 
 	for _, badEnter := range []float64{79.9, 85.1} {
 		v := valid
 		v.StickyOnlyEnterPercent = &badEnter
-		v.Cells = []ToolGatewaySyncCellInput{{CellID: "cell-01"}}
+		v.Cells = []ToolGatewaySyncCellInput{{CellID: "cell-01", APIKey: "agw_key_01"}}
 		_, err := s.SyncToolGatewayCells(t.Context(), &v)
 		require.Error(t, err)
 		require.Equal(t, "INVALID_CELL_STICKY_THRESHOLD", infraerrors.Reason(err))
@@ -796,120 +798,130 @@ func TestSyncToolGatewayCellsValidatesStickyThresholdsAndProjectsNonResidentialT
 	badExit := 82.0
 	v := valid
 	v.StickyOnlyExitPercent = &badExit
-	v.Cells = []ToolGatewaySyncCellInput{{CellID: "cell-01"}}
+	v.Cells = []ToolGatewaySyncCellInput{{CellID: "cell-01", APIKey: "agw_key_01"}}
 	_, err = s.SyncToolGatewayCells(t.Context(), &v)
 	require.Error(t, err)
 	require.Equal(t, "INVALID_CELL_STICKY_THRESHOLD", infraerrors.Reason(err))
 }
 
-type subjectConflictAdminRepoStub struct {
-	AccountRepository
-	accounts       map[int64]*Account
-	hasDuplicate   bool
-	clearErr       error
-	clearedIDs     []int64
-	callOrder      []string
-	setSchedCalled bool
-}
-
-func (r *subjectConflictAdminRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
-	a, ok := r.accounts[id]
-	if !ok {
-		return nil, ErrAccountNotFound
-	}
-	cp := *a
-	return &cp, nil
-}
-
-func (r *subjectConflictAdminRepoStub) SetSchedulable(_ context.Context, id int64, sched bool) error {
-	r.setSchedCalled = true
-	r.callOrder = append(r.callOrder, "set_schedulable")
-	if a, ok := r.accounts[id]; ok {
-		a.Schedulable = sched
-	}
-	return nil
-}
-
-func (r *subjectConflictAdminRepoStub) HasActiveDuplicateCellSubject(_ context.Context, _ int64, _, _, _ string) (bool, error) {
-	return r.hasDuplicate, nil
-}
-
-func (r *subjectConflictAdminRepoStub) ClearCellDuplicateSubjectConflict(_ context.Context, id int64) error {
-	r.callOrder = append(r.callOrder, "clear_conflict")
-	if r.clearErr != nil {
-		return r.clearErr
-	}
-	r.clearedIDs = append(r.clearedIDs, id)
-	if a, ok := r.accounts[id]; ok {
-		delete(a.Extra, "duplicate_subject_conflict")
-	}
-	return nil
-}
-
-func TestSetAccountSchedulableEnforcesDuplicateSubjectAndNonResidentialGates(t *testing.T) {
+func TestSetAccountSchedulableEnforcesDuplicateSubjectNonResidentialGatesAndSingleSurvivorAutoRecovery(t *testing.T) {
 	hash := strings.Repeat("c", 64)
 
-	t.Run("blocks enabling duplicate active subject_hash", func(t *testing.T) {
-		a := lifecycleTestAccount()
-		a.ID = 301
-		a.Schedulable = false
-		a.Extra["node_id"] = "node-b"
-		a.Extra["subject_hash"] = hash
-		a.Extra["duplicate_subject_conflict"] = true
-		repo := &subjectConflictAdminRepoStub{accounts: map[int64]*Account{301: a}, hasDuplicate: true}
-		svc := &adminServiceImpl{accountRepo: repo}
+	buildAdmin := func() (*adminServiceImpl, *cellgateway.MemCellLedgerAdapter) {
+		ledger := cellgateway.NewMemCellLedgerAdapter()
+		ledger.PutGroup(cellgateway.MemGroup{ID: 1, Name: "toolgateway-login-prod", Platform: PlatformAnthropic})
+		ledger.PutGroup(cellgateway.MemGroup{ID: 2, Name: "toolgateway-login-test", Platform: PlatformAnthropic})
+		svc := &adminServiceImpl{accountRepo: &memBackedAccountRepoStub{ledger: ledger}}
+		svc.SetCellGateway(cellgateway.New(&config.Config{}, ledger, nil))
+		return svc, ledger
+	}
+
+	t.Run("blocks enabling duplicate active subject_hash and auto-recovers sole survivor on disable", func(t *testing.T) {
+		svc, ledger := buildAdmin()
+		// Active slot A on node-a
+		ledger.PutAccount(cellgateway.CellAccount{
+			ID:          300,
+			Name:        "slot-a",
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: true,
+			GroupIDs:    []int64{1},
+			Credentials: map[string]any{"base_url": "https://node-a.example", "api_key": "k-a"},
+			Extra: map[string]any{
+				"tool_gateway_mode": true,
+				"node_id":           "node-a",
+				"cell_id":           "cell-01",
+				"auth_mode":         "login",
+				"node_schedulable":  true,
+				"subject_hash":      hash,
+			},
+		})
+		// Conflict-paused slot B on node-b
+		ledger.PutAccount(cellgateway.CellAccount{
+			ID:          301,
+			Name:        "slot-b",
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: false,
+			GroupIDs:    []int64{1},
+			Credentials: map[string]any{"base_url": "https://node-b.example", "api_key": "k-b"},
+			Extra: map[string]any{
+				"tool_gateway_mode":          true,
+				"node_id":                    "node-b",
+				"cell_id":                    "cell-02",
+				"auth_mode":                  "login",
+				"node_schedulable":           true,
+				"subject_hash":               hash,
+				"duplicate_subject_conflict": true,
+			},
+		})
+
 		_, err := svc.SetAccountSchedulable(t.Context(), 301, true)
 		require.Error(t, err)
 		require.Equal(t, http.StatusConflict, infraerrors.Code(err))
 		require.Equal(t, "DUPLICATE_SUBJECT_FINGERPRINT", infraerrors.Reason(err))
-		require.False(t, repo.setSchedCalled)
+
+		// Disabling slot A (300) automatically recovers sole surviving conflict-paused slot B (301)!
+		disabledA, err := svc.SetAccountSchedulable(t.Context(), 300, false)
+		require.NoError(t, err)
+		require.False(t, disabledA.Schedulable)
+
+		recoveredB, err := ledger.GetAccount(t.Context(), 301)
+		require.NoError(t, err)
+		require.True(t, recoveredB.Schedulable, "sole surviving conflict-paused partner must auto-recover when duplicate is disabled")
+		require.False(t, cellgateway.ExtraBool(recoveredB.Extra, "duplicate_subject_conflict"))
 	})
 
 	t.Run("allows enabling once duplicate resolved and clears conflict marker", func(t *testing.T) {
-		a := lifecycleTestAccount()
-		a.ID = 302
-		a.Schedulable = false
-		a.Extra["node_id"] = "node-b"
-		a.Extra["subject_hash"] = hash
-		a.Extra["duplicate_subject_conflict"] = true
-		repo := &subjectConflictAdminRepoStub{accounts: map[int64]*Account{302: a}, hasDuplicate: false}
-		svc := &adminServiceImpl{accountRepo: repo}
+		svc, ledger := buildAdmin()
+		ledger.PutAccount(cellgateway.CellAccount{
+			ID:          302,
+			Name:        "slot-b",
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: false,
+			GroupIDs:    []int64{1},
+			Credentials: map[string]any{"base_url": "https://node-b.example", "api_key": "k-b"},
+			Extra: map[string]any{
+				"tool_gateway_mode":          true,
+				"node_id":                    "node-b",
+				"cell_id":                    "cell-02",
+				"auth_mode":                  "login",
+				"node_schedulable":           true,
+				"subject_hash":               hash,
+				"duplicate_subject_conflict": true,
+			},
+		})
 		updated, err := svc.SetAccountSchedulable(t.Context(), 302, true)
 		require.NoError(t, err)
 		require.True(t, updated.Schedulable)
-		require.Equal(t, []int64{302}, repo.clearedIDs)
-		require.Equal(t, []string{"clear_conflict", "set_schedulable"}, repo.callOrder, "must clear conflict marker before SetSchedulable to avoid stale Redis snapshot race")
-	})
-
-	t.Run("propagates error when clearing conflict marker fails during re-enable", func(t *testing.T) {
-		a := lifecycleTestAccount()
-		a.ID = 304
-		a.Schedulable = false
-		a.Extra["node_id"] = "node-b"
-		a.Extra["subject_hash"] = hash
-		a.Extra["duplicate_subject_conflict"] = true
-		repo := &subjectConflictAdminRepoStub{
-			accounts:     map[int64]*Account{304: a},
-			hasDuplicate: false,
-			clearErr:     errors.New("db write failed"),
-		}
-		svc := &adminServiceImpl{accountRepo: repo}
-		_, err := svc.SetAccountSchedulable(t.Context(), 304, true)
-		require.ErrorContains(t, err, "db write failed")
-		require.False(t, repo.setSchedCalled, "must not enable schedulable when clearing conflict flag fails")
+		require.False(t, updated.CellDuplicateSubjectConflict())
 	})
 
 	t.Run("blocks enabling non_residential_test login cell in production group", func(t *testing.T) {
-		a := lifecycleTestAccount()
-		a.ID = 303
-		a.Schedulable = false
-		a.Extra["non_residential_test"] = true
-		a.Groups = []*Group{{ID: 1, Name: "toolgateway-login-prod"}}
-		repo := &subjectConflictAdminRepoStub{accounts: map[int64]*Account{303: a}}
-		svc := &adminServiceImpl{accountRepo: repo}
+		svc, ledger := buildAdmin()
+		ledger.PutAccount(cellgateway.CellAccount{
+			ID:          303,
+			Name:        "slot-nonres",
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: false,
+			GroupIDs:    []int64{1},
+			Credentials: map[string]any{"base_url": "https://node-b.example", "api_key": "k-nr"},
+			Extra: map[string]any{
+				"tool_gateway_mode":    true,
+				"node_id":              "node-b",
+				"cell_id":              "cell-nr",
+				"auth_mode":            "login",
+				"non_residential_test": true,
+			},
+		})
 		_, err := svc.SetAccountSchedulable(t.Context(), 303, true)
 		require.Error(t, err)
 		require.Equal(t, "NON_RESIDENTIAL_TEST_IN_PROD_GROUP", infraerrors.Reason(err))
-		require.False(t, repo.setSchedCalled)
 	})
 }

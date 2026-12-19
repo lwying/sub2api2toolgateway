@@ -197,11 +197,11 @@ func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
 		// Verify BillingService bills claude-sonnet-5-5 1h cache creation at $4.00/1M ($0.0562164 total, not 5m $0.0388854).
 		pricingSvc := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
 			"claude-sonnet-5-5": {
-				InputCostPerToken:                    2e-6,
-				OutputCostPerToken:                   1e-5,
-				CacheCreationInputTokenCost:          2.5e-6,
-				CacheCreationInputTokenCostAbove1hr:  4e-6,
-				CacheReadInputTokenCost:              1e-7,
+				InputCostPerToken:                   2e-6,
+				OutputCostPerToken:                  1e-5,
+				CacheCreationInputTokenCost:         2.5e-6,
+				CacheCreationInputTokenCostAbove1hr: 4e-6,
+				CacheReadInputTokenCost:             1e-7,
 			},
 		}}
 		billingSvc := NewBillingService(&config.Config{}, pricingSvc)

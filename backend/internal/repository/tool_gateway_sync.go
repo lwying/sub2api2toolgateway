@@ -18,9 +18,13 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// ApplyToolGatewaySync is a batch transaction. The group row lock serializes
-// imports into a group, the identity indexes arbitrate competing inserts from
-// other groups/processes, and row locks serialize updates. No network I/O here.
+const maxSyncAdvisoryAttempts = 4
+
+// ApplyToolGatewaySync is a batch transaction. To eliminate PostgreSQL 40P01
+// AB-BA deadlocks across concurrent groups sharing a subject_hash, it pre-reads
+// existing subject_hash values by (node_id OR tool_gateway_sync_origin(base_url)),
+// merges them with inbound subject_hash values, and acquires pg_advisory_xact_lock
+// in ascending key order BEFORE locking groups FOR UPDATE or accounts FOR UPDATE.
 func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *service.ToolGatewaySyncInput, cipher service.SecretEncryptor) (*service.ToolGatewaySyncResult, error) {
 	db, ok := r.sql.(*sql.DB)
 	if !ok {
@@ -28,63 +32,154 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
+
+	cellIDs := make([]string, 0, len(b.Cells))
+	knownHashes := make(map[string]struct{}, len(b.Cells)*2)
+	for i := range b.Cells {
+		if b.Cells[i].CellID != "" {
+			cellIDs = append(cellIDs, b.Cells[i].CellID)
+		}
+		if b.Cells[i].SubjectHash != nil {
+			if h := service.NormalizeCellSubjectHash(*b.Cells[i].SubjectHash); h != "" {
+				knownHashes[h] = struct{}{}
+			}
+		}
 	}
-	defer func() { _ = tx.Rollback() }()
-	var platform, groupName, groupDesc string
-	if err = tx.QueryRowContext(ctx, `SELECT platform, name, coalesce(description,'') FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, b.TargetGroupID).Scan(&platform, &groupName, &groupDesc); err != nil {
-		return nil, err
-	}
-	if platform != service.PlatformAnthropic {
-		return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_GROUP", "Anthropic group required")
-	}
-	isProdGroup := service.IsToolGatewayProductionGroup(groupName, groupDesc)
-	var mixed bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_groups g JOIN accounts a ON a.id=g.account_id WHERE g.group_id=$1 AND a.deleted_at IS NULL AND NOT `+sqlCellMember+`)`, b.TargetGroupID).Scan(&mixed); err != nil {
-		return nil, err
-	}
-	if mixed {
-		return nil, infraerrors.BadRequest("TOOL_GATEWAY_MIXED_GROUP_FORBIDDEN", "dedicated group required")
-	}
-	result := &service.ToolGatewaySyncResult{NodeID: b.NodeID, Items: make([]service.ToolGatewaySyncItemResult, len(b.Cells))}
-	order := make([]int, len(b.Cells))
-	for i := range order {
-		order[i] = i
-	}
-	sort.Slice(order, func(i, j int) bool { return b.Cells[order[i]].CellID < b.Cells[order[j]].CellID })
-	var affectedSubjectHashes []string
-	for _, i := range order {
-		item, hashes, err := applySyncCellWithGroupPolicy(ctx, tx, b, b.Cells[i], cipher, isProdGroup)
+
+	var (
+		result        *service.ToolGatewaySyncResult
+		reconciledIDs []int64
+	)
+	for attempt := 0; attempt < maxSyncAdvisoryAttempts; attempt++ {
+		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
-		result.Items[i] = item
-		affectedSubjectHashes = append(affectedSubjectHashes, hashes...)
-		switch item.Action {
-		case "created":
-			result.Created++
-		case "updated":
-			result.Updated++
-		default:
-			result.Skipped++
+
+		attemptHashes := make(map[string]struct{}, len(knownHashes)+len(cellIDs))
+		maps.Copy(attemptHashes, knownHashes)
+		if len(cellIDs) > 0 {
+			preRows, preErr := tx.QueryContext(ctx, `SELECT DISTINCT LOWER(TRIM(COALESCE(a.extra->>'subject_hash','')))
+				FROM accounts a
+				WHERE a.deleted_at IS NULL
+				  AND `+sqlCellMember+`
+				  AND a.extra->>'cell_id' = ANY($1)
+				  AND (a.extra->>'node_id' = $2 OR tool_gateway_sync_origin(a.credentials->>'base_url') = tool_gateway_sync_origin($3))`,
+				pq.Array(cellIDs), b.NodeID, b.IngressBaseURL)
+			if preErr != nil {
+				_ = tx.Rollback()
+				return nil, preErr
+			}
+			for preRows.Next() {
+				var rawHash string
+				if scanErr := preRows.Scan(&rawHash); scanErr != nil {
+					_ = preRows.Close()
+					_ = tx.Rollback()
+					return nil, scanErr
+				}
+				if h := service.NormalizeCellSubjectHash(rawHash); h != "" {
+					attemptHashes[h] = struct{}{}
+				}
+			}
+			if rowsErr := preRows.Err(); rowsErr != nil {
+				_ = preRows.Close()
+				_ = tx.Rollback()
+				return nil, rowsErr
+			}
+			_ = preRows.Close()
 		}
-	}
-	var reconciledIDs []int64
-	if len(affectedSubjectHashes) > 0 {
-		reconciledIDs, err = reconcileCellSubjectConflicts(ctx, tx, affectedSubjectHashes, result)
+
+		lockedKeys, err := acquireOrderedSubjectAdvisoryLocks(ctx, tx, attemptHashes)
 		if err != nil {
+			_ = tx.Rollback()
 			return nil, err
 		}
+
+		var platform, groupName, groupDesc string
+		if err = tx.QueryRowContext(ctx, `SELECT platform, name, coalesce(description,'') FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, b.TargetGroupID).Scan(&platform, &groupName, &groupDesc); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
+		if platform != service.PlatformAnthropic {
+			_ = tx.Rollback()
+			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_GROUP", "Anthropic group required")
+		}
+		isProdGroup := service.IsToolGatewayProductionGroup(groupName, groupDesc)
+		var mixed bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_groups g JOIN accounts a ON a.id=g.account_id WHERE g.group_id=$1 AND a.deleted_at IS NULL AND NOT `+sqlCellMember+`)`, b.TargetGroupID).Scan(&mixed); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
+		if mixed {
+			_ = tx.Rollback()
+			return nil, infraerrors.BadRequest("TOOL_GATEWAY_MIXED_GROUP_FORBIDDEN", "dedicated group required")
+		}
+
+		result = &service.ToolGatewaySyncResult{NodeID: b.NodeID, Items: make([]service.ToolGatewaySyncItemResult, len(b.Cells))}
+		order := make([]int, len(b.Cells))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool { return b.Cells[order[i]].CellID < b.Cells[order[j]].CellID })
+
+		var affectedSubjectHashes []string
+		cellErr := error(nil)
+		for _, i := range order {
+			item, hashes, err := applySyncCellWithGroupPolicy(ctx, tx, b, b.Cells[i], cipher, isProdGroup)
+			if err != nil {
+				cellErr = err
+				break
+			}
+			result.Items[i] = item
+			affectedSubjectHashes = append(affectedSubjectHashes, hashes...)
+			switch item.Action {
+			case "created":
+				result.Created++
+			case "updated":
+				result.Updated++
+			default:
+				result.Skipped++
+			}
+		}
+		if cellErr != nil {
+			_ = tx.Rollback()
+			return nil, cellErr
+		}
+
+		missingAdvisoryLock := false
+		for _, rawHash := range affectedSubjectHashes {
+			if h := service.NormalizeCellSubjectHash(rawHash); h != "" {
+				if _, held := lockedKeys[subjectHashLockKey(h)]; !held {
+					knownHashes[h] = struct{}{}
+					missingAdvisoryLock = true
+				}
+			}
+		}
+		if missingAdvisoryLock && attempt < maxSyncAdvisoryAttempts-1 {
+			_ = tx.Rollback()
+			continue
+		}
+
+		reconciledIDs = nil
+		if len(affectedSubjectHashes) > 0 {
+			reconciledIDs, err = reconcileCellSubjectConflictsWithLocked(ctx, tx, affectedSubjectHashes, lockedKeys, result)
+			if err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
+		}
+		if err = tx.Commit(); err != nil {
+			return nil, err
+		}
+		break
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
+
 	syncedIDs := make(map[int64]struct{}, len(result.Items)+len(reconciledIDs))
+	var stickyIDs []int64
 	for _, item := range result.Items {
 		if !item.Stale && (item.Action == "created" || item.Action == "updated") {
 			syncedIDs[item.AccountID] = struct{}{}
+			stickyIDs = append(stickyIDs, item.AccountID)
 			r.syncSchedulerAccountSnapshot(ctx, item.AccountID)
 		}
 	}
@@ -93,6 +188,9 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 			syncedIDs[id] = struct{}{}
 			r.syncSchedulerAccountSnapshot(ctx, id)
 		}
+	}
+	if r.redis != nil && len(stickyIDs) > 0 {
+		refreshAccountStickyLatches(ctx, db, r.redis, stickyIDs...)
 	}
 	return result, nil
 }
@@ -107,6 +205,14 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	if b.SnapshotOnly {
 		c.APIKey = ""
 		c.FreshEmptyVolume = false
+	}
+	if c.StickyOnlyEnterPercent == nil && b.StickyOnlyEnterPercent != nil {
+		v := *b.StickyOnlyEnterPercent
+		c.StickyOnlyEnterPercent = &v
+	}
+	if c.StickyOnlyExitPercent == nil && b.StickyOnlyExitPercent != nil {
+		v := *b.StickyOnlyExitPercent
+		c.StickyOnlyExitPercent = &v
 	}
 	conflict := func() error {
 		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", "conflicting Cell identity or group; reconcile before registration")

@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -359,6 +361,14 @@ type AccountUsageService struct {
 	agentIdentityTaskMu     sync.Mutex
 	agentIdentityWS         agentIdentityWSConnectionInvalidator
 	opsMonitoring           opsMonitoringStatusReader
+	cellGateway             cellgateway.Turnstile
+}
+
+func (s *AccountUsageService) SetCellGateway(cg cellgateway.Turnstile) {
+	if s == nil {
+		return
+	}
+	s.cellGateway = cg
 }
 
 // NewAccountUsageService 创建AccountUsageService实例
@@ -412,7 +422,10 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 		if !account.hasCellControl() {
 			return cellUsage(account.CellPublicSnapshot("quota_snapshot"), "passive"), nil
 		}
-		result, err := callCellControl(ctx, s.accountRepo, account, CellRefreshUsage, "", forceProbe)
+		if s.cellGateway == nil {
+			return nil, infraerrors.New(http.StatusServiceUnavailable, "CELL_CONTROL_UNAVAILABLE", "Cell control is unavailable")
+		}
+		result, _, err := s.cellGateway.RefreshUsage(cellgateway.WithForceRefreshUsage(ctx, forceProbe), account.ID)
 		if err != nil {
 			return nil, err
 		}

@@ -12,8 +12,37 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
+
+type memBackedAccountRepoStub struct {
+	AccountRepository
+	ledger *cellgateway.MemCellLedgerAdapter
+}
+
+func (r *memBackedAccountRepoStub) GetByID(ctx context.Context, id int64) (*Account, error) {
+	ca, err := r.ledger.GetAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	a := &Account{}
+	a.applyCellGatewayAccount(ca)
+	return a, nil
+}
+
+func seedControlTestCell(a *Account) (*adminServiceImpl, *cellgateway.MemCellLedgerAdapter) {
+	if a.ID <= 0 {
+		a.ID = 101
+	}
+	ledger := cellgateway.NewMemCellLedgerAdapter()
+	ledger.PutAccount(*a.toCellGatewayAccount())
+	repo := &memBackedAccountRepoStub{ledger: ledger}
+	admin := &adminServiceImpl{accountRepo: repo}
+	admin.SetCellGateway(cellgateway.New(&config.Config{}, ledger, cellgateway.NewHTTPTransport()))
+	return admin, ledger
+}
 
 func TestCellControlActionsAndProjection(t *testing.T) {
 	for _, tc := range []struct {
@@ -43,46 +72,69 @@ func TestCellControlActionsAndProjection(t *testing.T) {
 				}
 			}))
 			defer server.Close()
+
 			a := lifecycleTestAccount()
 			a.Credentials["control_base_url"] = server.URL
 			a.Credentials["node_control_token"] = "node-secret"
-			repo := &cellLifecycleTestRepo{account: a}
-			result, err := callCellControl(t.Context(), repo, a, tc.action, "operation-one", tc.action == CellRefreshUsage)
+			admin, ledger := seedControlTestCell(a)
+
+			var (
+				result map[string]any
+				err    error
+			)
+			switch tc.action {
+			case CellRefreshUsage:
+				result, _, err = admin.RefreshCellUsage(t.Context(), a.ID, true)
+			case CellResetCredits:
+				result, _, err = admin.InspectCellResetCredits(t.Context(), a.ID)
+			case CellRedeemCredit:
+				idemKey, kErr := cellgateway.NewIdempotencyKey("operation-one")
+				require.NoError(t, kErr)
+				result, _, err = admin.RedeemCellResetCredit(t.Context(), a.ID, idemKey)
+			case CellClearUpstream:
+				_, err = admin.ClearCellUpstreamState(t.Context(), a.ID)
+			}
 			require.NoError(t, err)
 			require.Equal(t, "/api/v1/node-control/cells/cell-01/"+tc.action, path)
 			require.Equal(t, tc.method, method)
 			require.Equal(t, "Bearer node-secret", auth)
+
+			updated, err := ledger.GetAccount(t.Context(), a.ID)
+			require.NoError(t, err)
+
 			if tc.action == CellRedeemCredit {
 				require.Equal(t, "operation-one", key)
 				require.Empty(t, body)
 				require.Equal(t, "completed", result["status"])
 				require.Equal(t, "reset", result["outcome"])
-				require.Equal(t, result["reset_credits"], repo.patch["reset_credits"])
+				require.Equal(t, result["reset_credits"], updated.Extra["reset_credits"])
 			} else {
 				require.Empty(t, key)
 			}
 			if tc.action == CellRefreshUsage {
 				require.JSONEq(t, `{"force":true}`, body)
-				require.NotNil(t, repo.patch["quota_snapshot"])
+				require.NotNil(t, updated.Extra["quota_snapshot"])
 			}
 			if tc.action == CellClearUpstream {
-				require.Equal(t, false, repo.patch["route_auth_failed"])
-				require.Equal(t, "available", repo.patch["upstream_health"].(map[string]any)["state"])
+				require.Equal(t, false, updated.Extra["route_auth_failed"])
+				require.Equal(t, "available", updated.Extra["upstream_health"].(map[string]any)["state"])
 			}
 			if tc.action == CellResetCredits {
 				require.Equal(t, tc.state, result["state"])
-				require.Equal(t, result, repo.patch["reset_credits"])
+				require.Equal(t, result, updated.Extra["reset_credits"])
 			}
-			raw, err := json.Marshal(result)
-			require.NoError(t, err)
-			require.NotContains(t, string(raw), "secret")
-			require.NotContains(t, string(raw), "private@example.com")
+			if result != nil {
+				raw, err := json.Marshal(result)
+				require.NoError(t, err)
+				require.NotContains(t, string(raw), "secret")
+				require.NotContains(t, string(raw), "private@example.com")
+			}
 		})
 	}
 }
 
 func TestCellControlRejectsRedirect(t *testing.T) {
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	destination := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
 		t.Error("control redirect was followed")
 	}))
 	defer destination.Close()
@@ -93,14 +145,16 @@ func TestCellControlRejectsRedirect(t *testing.T) {
 	a := lifecycleTestAccount()
 	a.Credentials["control_base_url"] = server.URL
 	a.Credentials["node_control_token"] = "node-secret"
-	repo := &cellLifecycleTestRepo{account: a}
-	_, err := callCellControl(t.Context(), repo, a, CellResetCredits, "", false)
+	admin, ledger := seedControlTestCell(a)
+	_, _, err := admin.InspectCellResetCredits(t.Context(), a.ID)
 	require.Error(t, err)
-	require.Nil(t, repo.patch)
+	updated, getErr := ledger.GetAccount(t.Context(), a.ID)
+	require.NoError(t, getErr)
+	require.Nil(t, updated.Extra["reset_credits"])
 }
 
 func TestCellConfirmedRedemptionSurvivesProjectionWriteFailure(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Nodeadm-Audit-ID", "receipt-1")
 		fmt.Fprint(w, `{"status":"completed","credits":{"state":"confirmed_zero"}}`)
 	}))
@@ -108,8 +162,11 @@ func TestCellConfirmedRedemptionSurvivesProjectionWriteFailure(t *testing.T) {
 	a := lifecycleTestAccount()
 	a.Credentials["control_base_url"] = server.URL
 	a.Credentials["node_control_token"] = "node-secret"
-	repo := &cellLifecycleTestRepo{account: a, projectionErr: errors.New("projection changed")}
-	result, err := callCellControl(t.Context(), repo, a, CellRedeemCredit, "operation-one", false)
+	admin, ledger := seedControlTestCell(a)
+	ledger.SetUpdateProjectionError(errors.New("projection changed"))
+	idemKey, err := cellgateway.NewIdempotencyKey("operation-one")
+	require.NoError(t, err)
+	result, _, err := admin.RedeemCellResetCredit(t.Context(), a.ID, idemKey)
 	require.NoError(t, err)
 	require.Equal(t, "completed", result["status"])
 	require.Equal(t, "reset", result["outcome"])
@@ -143,7 +200,10 @@ func TestCellRedemptionNormalizesNodeStatus(t *testing.T) {
 			a := lifecycleTestAccount()
 			a.Credentials["control_base_url"] = server.URL
 			a.Credentials["node_control_token"] = "node-secret"
-			result, err := callCellControl(t.Context(), nil, a, CellRedeemCredit, "operation-one", false)
+			admin, _ := seedControlTestCell(a)
+			idemKey, err := cellgateway.NewIdempotencyKey("operation-one")
+			require.NoError(t, err)
+			result, _, err := admin.RedeemCellResetCredit(t.Context(), a.ID, idemKey)
 			require.NoError(t, err)
 			require.Equal(t, outcome, result["outcome"])
 		})
@@ -153,10 +213,11 @@ func TestCellRedemptionNormalizesNodeStatus(t *testing.T) {
 func TestCellExplicitClearResumesRouteAuth(t *testing.T) {
 	a := lifecycleTestAccount()
 	a.Extra["route_auth_failed"] = true
-	repo := &cellLifecycleTestRepo{account: a}
-	admin := &adminServiceImpl{accountRepo: repo}
+	admin, ledger := seedControlTestCell(a)
 	_, handled, err := admin.ControlCell(context.Background(), a.ID, CellClearUpstream, "")
 	require.NoError(t, err)
 	require.True(t, handled)
-	require.Equal(t, false, repo.patch["route_auth_failed"])
+	updated, err := ledger.GetAccount(t.Context(), a.ID)
+	require.NoError(t, err)
+	require.Equal(t, false, updated.Extra["route_auth_failed"])
 }

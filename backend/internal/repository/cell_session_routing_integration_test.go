@@ -199,14 +199,14 @@ func (l cellRoutingLab) routeBody(ctx context.Context, id, body string) (*servic
 	hdr := http.Header{}
 	hdr.Set("X-Claude-Code-Session-Id", l.sessionID(id))
 	count := l.up.count.Load()
-	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "", "claude-sonnet-4.5", count)
+	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "", "claude-sonnet-5-5", count)
 	if err != nil || route == nil {
 		return route, err
 	}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
 	c.Request.Header = hdr
-	p := &service.ParsedRequest{CellRoute: route, Stream: l.up.stream.Load(), Model: "claude-sonnet-4.5", Body: service.NewRequestBodyRef([]byte(body))}
+	p := &service.ParsedRequest{CellRoute: route, Stream: l.up.stream.Load(), Model: "claude-sonnet-5-5", Body: service.NewRequestBodyRef([]byte(body))}
 	if count {
 		err = l.gateway.ForwardCountTokens(ctx, c, route.Selection.Account, p)
 	} else {
@@ -445,13 +445,13 @@ func TestCellSegmentReceiptPersistsOrReleasesFirstPostHold(t *testing.T) {
 			h := make(http.Header)
 			h.Set("X-Claude-Code-Session-Id", session)
 			body := []byte(`{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
-			route, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-4.5", false)
+			route, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-5-5", false)
 			require.NoError(t, err)
 			l.up.mode.Store(tc.mode)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			c.Request.Header = h
-			p := &service.ParsedRequest{CellRoute: route, Body: service.NewRequestBodyRef(body), Model: "claude-sonnet-4.5"}
+			p := &service.ParsedRequest{CellRoute: route, Body: service.NewRequestBodyRef(body), Model: "claude-sonnet-5-5"}
 			_, err = l.gateway.Forward(ctx, c, route.Selection.Account, p)
 			l.gateway.CloseCellRoute(ctx, route)
 			digest := sha256.Sum256([]byte(session))
@@ -464,7 +464,7 @@ func TestCellSegmentReceiptPersistsOrReleasesFirstPostHold(t *testing.T) {
 				var failover *service.UpstreamFailoverError
 				require.ErrorAs(t, err, &failover)
 				require.True(t, failover.CellFirstPostRefused)
-				other, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-4.5", false, map[int64]struct{}{route.Selection.Account.ID: {}})
+				other, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-5-5", false, map[int64]struct{}{route.Selection.Account.ID: {}})
 				require.NoError(t, err)
 				defer l.gateway.CloseCellRoute(ctx, other)
 				require.NotEqual(t, route.Selection.Account.ID, other.Selection.Account.ID)
@@ -507,7 +507,7 @@ func TestCellCooldownStartingAfterBeginAllowsOnlyActiveToolResult(t *testing.T) 
 	header := http.Header{"X-Claude-Code-Session-Id": {session}}
 	request := func(body string) *service.CellRoute {
 		t.Helper()
-		route, err := l.gateway.RouteCell(ctx, l.key, header, []byte(body), "", "claude-sonnet-4.5", false)
+		route, err := l.gateway.RouteCell(ctx, l.key, header, []byte(body), "", "claude-sonnet-5-5", false)
 		require.NoError(t, err)
 		t.Cleanup(func() { l.gateway.CloseCellRoute(context.Background(), route) })
 		return route
@@ -554,15 +554,15 @@ func TestCellCooldownRejectsInFlightOrdinaryRetry(t *testing.T) {
 	header := make(http.Header)
 	header.Set("X-Claude-Code-Session-Id", session)
 	body := []byte(`{"messages":[{"role":"user","content":"next turn"}]}`)
-	pending, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-4.5", false)
+	pending, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-5-5", false)
 	require.NoError(t, err)
 	defer l.gateway.CloseCellRoute(ctx, pending)
 	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown"}}'::jsonb WHERE id=$1`, bound.Selection.Account.ID)
 	require.NoError(t, err)
-	other, err := l.gateway.RouteCell(ctx, l.key, header, body, "different=1", "claude-sonnet-4.5", false)
+	other, err := l.gateway.RouteCell(ctx, l.key, header, body, "different=1", "claude-sonnet-5-5", false)
 	require.ErrorIs(t, err, service.ErrCellUnavailable)
 	require.Nil(t, other)
-	replay, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-4.5", false)
+	replay, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-5-5", false)
 	require.ErrorIs(t, err, service.ErrCellUnavailable)
 	require.Nil(t, replay)
 }

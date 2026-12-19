@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -447,6 +448,13 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, OllamaCloudUsageSnapshotExtraKey)
 	delete(accountExtra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(accountExtra, OpenCodeGoUsageSnapshotExtraKey)
+	for _, key := range CellManagedExtraKeys {
+		delete(accountExtra, key)
+	}
+	if err := ValidateCellStickyExtraUpdates(accountExtra); err != nil {
+		return nil, err
+	}
+	cellgateway.StampAdminStickyOverrideFull(accountExtra)
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
 		Name:        input.Name,
@@ -777,8 +785,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				normalizedExtra[key] = v
 			}
 		}
+		for _, key := range CellManagedExtraKeys {
+			delete(normalizedExtra, key)
+		}
+		cellgateway.StampAdminStickyOverrideFull(normalizedExtra)
 		if account.IsToolGateway() {
-			for _, key := range []string{"tool_gateway_mode", "node_id", "cell_id"} {
+			for _, key := range append([]string{"tool_gateway_mode", "node_id", "cell_id"}, CellManagedExtraKeys...) {
 				if value, ok := account.Extra[key]; ok {
 					normalizedExtra[key] = value
 				}
@@ -1056,6 +1068,15 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := ValidateCellStickyExtraUpdates(updates); err != nil {
 		return err
 	}
+	if touchesAdminStickyKeys(updates) {
+		var existingExtra map[string]any
+		if !hasNonNilAdminStickyKey(updates) && s.accountRepo != nil {
+			if existing, getErr := s.accountRepo.GetByID(ctx, id); getErr == nil && existing != nil {
+				existingExtra = existing.Extra
+			}
+		}
+		cellgateway.StampAdminStickyOverridePatch(existingExtra, updates)
+	}
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
@@ -1113,6 +1134,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if err := ValidateCellStickyExtraUpdates(input.Extra); err != nil {
 		return nil, err
 	}
+	cellgateway.StampAdminStickyOverridePatch(nil, input.Extra)
 	delete(input.Credentials, "control_base_url")
 	delete(input.Credentials, "node_control_token")
 
@@ -1570,64 +1592,66 @@ func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorM
 	return nil
 }
 
+func touchesAdminStickyKeys(extra map[string]any) bool {
+	if len(extra) == 0 {
+		return false
+	}
+	for _, key := range []string{
+		cellgateway.AdminStickyEnterExtraKey,
+		cellgateway.LegacyAdminStickyEnterExtraKey,
+		cellgateway.AdminStickyExitExtraKey,
+		cellgateway.LegacyAdminStickyExitExtraKey,
+	} {
+		if _, exists := extra[key]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonNilAdminStickyKey(extra map[string]any) bool {
+	for _, key := range []string{
+		cellgateway.AdminStickyEnterExtraKey,
+		cellgateway.LegacyAdminStickyEnterExtraKey,
+		cellgateway.AdminStickyExitExtraKey,
+		cellgateway.LegacyAdminStickyExitExtraKey,
+	} {
+		if v, exists := extra[key]; exists && v != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, schedulable bool) (*Account, error) {
-	// B2-③ 保存期无价门禁：手动启用调度（false→true）与保存路径的「启用」是同一
-	// 调度准入开关，ollama_cloud 账号必须先过门禁，否则存量不合规账号可被一键放量
-	// （评审收口）。判定复用 ollamaCloudSchedulableBySave（active + Schedulable），
-	// 与单账号 Update 的启用语义一致；停用（true→false）属维护性操作，放行不校验。
-	var existingAccount *Account
-	if schedulable {
+	// B2-③ 保存期无价门禁与 ToolGateway Cell 事务化可调度切换（委托 CellLedgerPort.SetCellSchedulable）。
+	if schedulable || s.cellGateway != nil {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		existingAccount = account
-		if account.IsOllamaCloud() && !ollamaCloudSchedulableBySave(account) {
-			if err := validateOllamaCloudAccountModelPricingGate(s.billingService, account); err != nil {
+		if account.IsToolGateway() {
+			if s.cellGateway == nil {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "TOOL_GATEWAY_UNAVAILABLE", "cell gateway not configured")
+			}
+			if err := s.cellGateway.SetCellSchedulable(ctx, id, schedulable); err != nil {
 				return nil, err
 			}
-		}
-		if account.IsCellNonResidentialTestLogin() {
-			if account.CellNonResidentialTestBlocked() {
-				return nil, infraerrors.BadRequest("NON_RESIDENTIAL_TEST_IN_PROD_GROUP", "non-residential test login Cell cannot be scheduled in a production group")
+			updated, err := s.accountRepo.GetByID(ctx, id)
+			if err != nil {
+				return nil, err
 			}
-			for _, g := range account.Groups {
-				if g != nil && IsToolGatewayProductionGroup(g.Name, g.Description) {
-					return nil, infraerrors.BadRequest("NON_RESIDENTIAL_TEST_IN_PROD_GROUP", "non-residential test login Cell cannot be scheduled in a production group")
-				}
-			}
+			s.invalidateAvailableModelsCache(nil, updated.Platform)
+			return updated, nil
 		}
-		if account.IsToolGateway() && account.IsActive() && account.CellNodeSchedulable() &&
-			account.GetExtraString("auth_mode") != "env" && account.cellIdentityState() != "signed_out" {
-			if hash := account.CellSubjectHash(); hash != "" {
-				if conflictRepo, ok := s.accountRepo.(ToolGatewaySubjectConflictRepository); ok {
-					dup, err := conflictRepo.HasActiveDuplicateCellSubject(ctx, account.ID, hash, account.GetExtraString("node_id"), account.GetExtraString("cell_id"))
-					if err != nil {
-						return nil, err
-					}
-					if dup {
-						return nil, infraerrors.Conflict("DUPLICATE_SUBJECT_FINGERPRINT", "another active login Cell already uses this subject_hash")
-					}
-				}
-			}
-		}
-	}
-	if schedulable && existingAccount != nil && existingAccount.CellDuplicateSubjectConflict() {
-		if conflictRepo, ok := s.accountRepo.(ToolGatewaySubjectConflictRepository); ok {
-			if err := conflictRepo.ClearCellDuplicateSubjectConflict(ctx, id); err != nil {
+		if schedulable && account.IsOllamaCloud() && !ollamaCloudSchedulableBySave(account) {
+			if err := validateOllamaCloudAccountModelPricingGate(s.billingService, account); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if err := s.accountRepo.SetSchedulable(ctx, id, schedulable); err != nil {
 		return nil, err
-	}
-	if !schedulable {
-		if conflictRepo, ok := s.accountRepo.(ToolGatewaySubjectConflictRepository); ok {
-			if err := conflictRepo.ClearCellDuplicateSubjectConflict(ctx, id); err != nil {
-				return nil, err
-			}
-		}
 	}
 	updated, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {

@@ -693,14 +693,14 @@ func (s *GatewayService) writeCellJSON(ctx context.Context, c *gin.Context, a *A
 		code := "upstream_auth_unavailable"
 		if resp.Header.Get("X-AGW-Ingress-Auth-Refused") == "cell_key" {
 			code = "cell_route_unavailable"
-			if repo, ok := s.accountRepo.(CellProjectionRepository); ok {
+			if s.cellLedger != nil {
 				persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				defer cancel()
 				patch := map[string]any{
 					"route_auth_failed":    true,
 					"route_auth_failed_at": time.Now().UTC().Format(time.RFC3339Nano),
 				}
-				if err := repo.UpdateCellProjection(persist, a, patch, "gateway", resp.Header.Get("X-AGW-Operation-Id")); err != nil {
+				if err := s.cellLedger.UpdateCellProjection(persist, a.toCellGatewayAccount(), patch, "gateway", resp.Header.Get("X-AGW-Operation-Id")); err != nil {
 					slog.Warn("cell_route_auth_failure_update_failed", "account_id", a.ID)
 				}
 			}

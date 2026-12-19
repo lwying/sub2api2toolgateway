@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -23,9 +24,7 @@ import (
 type cellLifecycleTestRepo struct {
 	AccountRepository
 	account         *Account
-	patch           map[string]any
 	permanentErrors int
-	projectionErr   error
 }
 
 func (r *cellLifecycleTestRepo) GetByID(context.Context, int64) (*Account, error) {
@@ -35,11 +34,6 @@ func (r *cellLifecycleTestRepo) GetByID(context.Context, int64) (*Account, error
 func (r *cellLifecycleTestRepo) SetError(context.Context, int64, string) error {
 	r.permanentErrors++
 	return nil
-}
-
-func (r *cellLifecycleTestRepo) UpdateCellProjection(_ context.Context, _ *Account, patch map[string]any, _, _ string) error {
-	r.patch = patch
-	return r.projectionErr
 }
 
 func lifecycleTestAccount() *Account {
@@ -130,8 +124,13 @@ func TestCell401IsolatedFromAccountError(t *testing.T) {
 	for _, marker := range []string{"cell_key", ""} {
 		t.Run("marker_"+marker, func(t *testing.T) {
 			a := lifecycleTestAccount()
+			if a.ID <= 0 {
+				a.ID = 101
+			}
+			ledger := cellgateway.NewMemCellLedgerAdapter()
+			ledger.PutAccount(*a.toCellGatewayAccount())
 			repo := &cellLifecycleTestRepo{account: a}
-			s := &GatewayService{accountRepo: repo, cfg: &config.Config{}, rateLimitService: &RateLimitService{accountRepo: repo}}
+			s := &GatewayService{accountRepo: repo, cellLedger: ledger, cfg: &config.Config{}, rateLimitService: &RateLimitService{accountRepo: repo}}
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
@@ -147,12 +146,14 @@ func TestCell401IsolatedFromAccountError(t *testing.T) {
 			require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
 			require.Equal(t, 401, c.GetInt(OpsUpstreamStatusCodeKey))
 			require.Zero(t, repo.permanentErrors)
+			updated, err := ledger.GetAccount(t.Context(), a.ID)
+			require.NoError(t, err)
 			if marker == "cell_key" {
-				require.Equal(t, true, repo.patch["route_auth_failed"])
-				require.NotEmpty(t, repo.patch["route_auth_failed_at"])
+				require.Equal(t, true, updated.Extra["route_auth_failed"])
+				require.NotEmpty(t, updated.Extra["route_auth_failed_at"])
 				require.Equal(t, "cell_route_unavailable", c.GetString(OpsUpstreamErrorMessageKey))
 			} else {
-				require.Nil(t, repo.patch)
+				require.Nil(t, updated.Extra["route_auth_failed"])
 				require.Equal(t, "upstream_auth_unavailable", c.GetString(OpsUpstreamErrorMessageKey))
 			}
 		})
@@ -382,6 +383,9 @@ func (*cellScheduledResultRepo) PruneOldResults(context.Context, int64, int) err
 func TestCellScheduledSuccessfulTestRecoversUpstream(t *testing.T) {
 	for _, autoRecover := range []bool{true, false} {
 		a := lifecycleTestAccount()
+		if a.ID <= 0 {
+			a.ID = 101
+		}
 		a.Extra["route_auth_failed"] = true
 		a.Extra["upstream_health"] = map[string]any{"state": "cooldown"}
 		var controlPath string
@@ -392,6 +396,8 @@ func TestCellScheduledSuccessfulTestRecoversUpstream(t *testing.T) {
 		defer node.Close()
 		a.Credentials["control_base_url"] = node.URL
 		a.Credentials["node_control_token"] = "node-secret"
+		ledger := cellgateway.NewMemCellLedgerAdapter()
+		ledger.PutAccount(*a.toCellGatewayAccount())
 		repo := &cellLifecycleTestRepo{account: a}
 		upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 			StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
@@ -399,19 +405,25 @@ func TestCellScheduledSuccessfulTestRecoversUpstream(t *testing.T) {
 		}}
 		plans := cellScheduledPlanRepo{}
 		results := &cellScheduledResultRepo{}
+		rateLimitSvc := &RateLimitService{accountRepo: repo}
+		rateLimitSvc.SetCellLedger(ledger)
+		rateLimitSvc.SetCellGateway(cellgateway.New(&config.Config{}, ledger, cellgateway.NewHTTPTransport()))
 		runner := NewScheduledTestRunnerService(plans, NewScheduledTestService(plans, results),
 			&AccountTestService{accountRepo: repo, cfg: &config.Config{}, httpUpstream: upstream},
-			&RateLimitService{accountRepo: repo}, nil)
+			rateLimitSvc, nil)
 		runner.runOnePlan(t.Context(), &ScheduledTestPlan{AccountID: a.ID, AutoRecover: autoRecover, CronExpression: "* * * * *"})
 		require.Equal(t, "success", results.status)
+		updated, err := ledger.GetAccount(t.Context(), a.ID)
+		require.NoError(t, err)
 		if autoRecover {
 			require.Equal(t, "/api/v1/node-control/cells/cell-01/clear-upstream-state", controlPath)
-			require.Equal(t, false, repo.patch["route_auth_failed"])
-			require.Contains(t, repo.patch, "upstream_health")
-			require.Nil(t, repo.patch["upstream_health"])
+			require.Equal(t, false, updated.Extra["route_auth_failed"])
+			_, hasUpstreamHealth := updated.Extra["upstream_health"]
+			require.False(t, hasUpstreamHealth)
 		} else {
 			require.Empty(t, controlPath)
-			require.Nil(t, repo.patch)
+			require.Equal(t, true, updated.Extra["route_auth_failed"])
+			require.NotNil(t, updated.Extra["upstream_health"])
 		}
 	}
 }
@@ -425,15 +437,25 @@ func TestCellSuccessfulTestCannotRecoverChangedCell(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tested := lifecycleTestAccount()
+			if tested.ID <= 0 {
+				tested.ID = 101
+			}
 			tested.Extra["route_auth_failed"] = true
 			current := lifecycleTestAccount()
+			current.ID = tested.ID
 			current.Extra["route_auth_failed"] = true
 			change(current)
+			ledger := cellgateway.NewMemCellLedgerAdapter()
+			ledger.PutAccount(*current.toCellGatewayAccount())
 			repo := &cellLifecycleTestRepo{account: current}
 			svc := &RateLimitService{accountRepo: repo}
+			svc.SetCellLedger(ledger)
+			svc.SetCellGateway(cellgateway.New(&config.Config{}, ledger, cellgateway.NewHTTPTransport()))
 			_, err := svc.RecoverAccountAfterSuccessfulTest(t.Context(), current.ID, tested)
 			require.NoError(t, err)
-			require.Nil(t, repo.patch)
+			updated, getErr := ledger.GetAccount(t.Context(), current.ID)
+			require.NoError(t, getErr)
+			require.Equal(t, true, updated.Extra["route_auth_failed"])
 		})
 	}
 }

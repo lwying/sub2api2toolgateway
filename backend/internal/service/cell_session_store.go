@@ -2,7 +2,8 @@ package service
 
 import (
 	"context"
-	"errors"
+
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 )
 
 // Group and ID identify the route; User is the authenticated owner, never a client header.
@@ -11,7 +12,7 @@ type CellSessionKey struct {
 	ID          string
 }
 
-var ErrCellSessionOwner = errors.New("conversation not resumable")
+var ErrCellSessionOwner = cellgateway.ErrCellSessionOwner
 
 type CellWaiter interface {
 	First(context.Context) (bool, error)
@@ -33,8 +34,8 @@ type CellPost struct {
 	Fence                  string
 	CountOnly              bool
 	New                    bool
-	SideRequest            bool              // A stateless request selected before a session binding exists.
-	SubScope               bool              // Bound sub-scope / toolless side request that must not clobber an active parent hold.
+	SideRequest            bool                // A stateless request selected before a session binding exists.
+	SubScope               bool                // Bound sub-scope / toolless side request that must not clobber an active parent hold.
 	CreatedHold            bool                // Set by Begin when this POST created a brand-new tool_gateway_run_holds row.
 	StickyPolicy           *CellStickyPolicy   // Optional group-level Sticky-only policy resolved by GatewayService.
 	ClientEcosystem        CellClientEcosystem // Read-only inbound OS/surface signature extracted without mutating body.

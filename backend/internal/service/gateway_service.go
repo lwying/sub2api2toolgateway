@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -882,6 +883,7 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 // GatewayService handles API gateway operations
 type GatewayService struct {
 	cellPins              CellPinStore
+	cellLedger            cellgateway.CellLedgerPort
 	cellEcosystem         cellEcosystemTracker
 	cellModelNotFound     sync.Map // key: cellModelCooldownKey -> time.Time (per-(account_id, model) short cooldown after model_not_found)
 	accountRepo           AccountRepository

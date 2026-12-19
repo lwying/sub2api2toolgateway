@@ -36,10 +36,21 @@ func cellCooldown(health map[string]any, now time.Time) bool {
 
 // CellAdmits uses active Run evidence recorded by the row-locked Begin.
 func (a *Account) CellAdmits(p CellPost, now time.Time) bool {
-	return a.cellAdmitsPost(p, now) && (p.PenetratesHardCooldown || (a.CellNodeSchedulable() && !a.CellHardCooldown(p.Model, now)))
+	return a.CellAdmitsWithGroupLatch(p, now, false)
+}
+
+// CellAdmitsWithGroupLatch evaluates row-locked Cell admission including the
+// per-(account, group) Redis hysteresis latch tg_sticky:<acc>:<grp>.
+func (a *Account) CellAdmitsWithGroupLatch(p CellPost, now time.Time, wasGroupSticky bool) bool {
+	return a.cellAdmitsPostWithLatch(p, now, wasGroupSticky) &&
+		(p.PenetratesHardCooldown || (a.CellNodeSchedulable() && !a.CellHardCooldown(p.Model, now)))
 }
 
 func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
+	return a.cellAdmitsPostWithLatch(p, now, false)
+}
+
+func (a *Account) cellAdmitsPostWithLatch(p CellPost, now time.Time, wasGroupSticky bool) bool {
 	if !a.IsToolGateway() || !a.IsActive() || !a.Schedulable || a.CellRouteAuthFailed() ||
 		(a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt)) {
 		return false
@@ -59,7 +70,7 @@ func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
 	if health["state"] == "action_required" || a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
 		return false
 	}
-	if p.New && a.CellStickyOnly(now, p.StickyPolicy) {
+	if p.New && a.CellStickyOnlyForGroup(now, p.StickyPolicy, wasGroupSticky) {
 		return false
 	}
 	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {
@@ -124,8 +135,4 @@ func cellModelFamily(model string) string {
 func (a *Account) CellTargetFingerprint() string {
 	digest := cellTarget(a)
 	return hex.EncodeToString(digest[:])
-}
-
-type CellProjectionRepository interface {
-	UpdateCellProjection(ctx context.Context, account *Account, patch map[string]any, actor, operationID string) error
 }

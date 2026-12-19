@@ -459,37 +459,37 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		wantReason      string
 	}{
 		{
-			name: "ordinary anthropic apikey without tool_gateway_mode",
+			name:     "ordinary anthropic apikey without tool_gateway_mode",
 			platform: service.PlatformAnthropic, accountType: service.AccountTypeAPIKey, toolGatewayMode: false,
 			cellID: "cell-01", baseURL: "https://node.example", hasPlain: true, digest: digestA,
 			wantReason: "NOT_TOOL_GATEWAY_ACCOUNT",
 		},
 		{
-			name: "wrong platform",
+			name:     "wrong platform",
 			platform: service.PlatformOpenAI, accountType: service.AccountTypeAPIKey, toolGatewayMode: true,
 			cellID: "cell-01", baseURL: "https://node.example", hasPlain: true, digest: digestA,
 			wantReason: "NOT_TOOL_GATEWAY_ACCOUNT",
 		},
 		{
-			name: "missing cell_id",
+			name:     "missing cell_id",
 			platform: service.PlatformAnthropic, accountType: service.AccountTypeAPIKey, toolGatewayMode: true,
 			cellID: "", baseURL: "https://node.example", hasPlain: true, digest: digestA,
 			wantReason: "INVALID_TOOL_GATEWAY_ACCOUNT",
 		},
 		{
-			name: "missing base_url",
+			name:     "missing base_url",
 			platform: service.PlatformAnthropic, accountType: service.AccountTypeAPIKey, toolGatewayMode: true,
 			cellID: "cell-01", baseURL: "", hasPlain: true, digest: digestA,
 			wantReason: "INVALID_TOOL_GATEWAY_ACCOUNT",
 		},
 		{
-			name: "missing credentials",
+			name:     "missing credentials",
 			platform: service.PlatformAnthropic, accountType: service.AccountTypeAPIKey, toolGatewayMode: true,
 			cellID: "cell-01", baseURL: "https://node.example", hasPlain: false, hasSealed: false, digest: digestA,
 			wantReason: "INVALID_TOOL_GATEWAY_ACCOUNT",
 		},
 		{
-			name: "invalid digest length",
+			name:     "invalid digest length",
 			platform: service.PlatformAnthropic, accountType: service.AccountTypeAPIKey, toolGatewayMode: true,
 			cellID: "cell-01", baseURL: "https://node.example", hasPlain: false, hasSealed: true, digest: []byte("short"),
 			wantReason: "INVALID_TOOL_GATEWAY_DIGEST",

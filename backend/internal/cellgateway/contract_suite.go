@@ -1,0 +1,548 @@
+package cellgateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+)
+
+// LedgerHoldView exposes the observable tool_gateway_run_holds state for contract assertions.
+type LedgerHoldView struct {
+	Exists        bool
+	Provisional   bool
+	Fence         string
+	AcceptedOrder int64
+	TerminalSeen  bool
+	ToolWait      bool
+}
+
+// CellLedgerContractHarness connects RunCellLedgerContractSuite to either
+// MemCellLedgerAdapter (-tags=unit) or PostgresRedisCellLedgerAdapter (-tags=integration).
+type CellLedgerContractHarness struct {
+	Ledger                 CellLedgerPort
+	Cipher                 SecretEncryptor
+	CreateGroup            func(ctx context.Context, name, description, platform string) int64
+	BindAccountGroups      func(ctx context.Context, accountID int64, groupIDs []int64)
+	SetGroupStickyJSON     func(ctx context.Context, rawJSON string)
+	InspectHold            func(ctx context.Context, accountID int64, sessionID string) LedgerHoldView
+	CountPosts             func(ctx context.Context, accountID int64, sessionID string) int
+	InspectPin             func(ctx context.Context, groupID int64, sessionID string) (accountID int64, exists bool)
+	InjectLegacyStickyKeys func(ctx context.Context, accountID int64, enter, exit float64, adminSource bool)
+}
+
+// RunCellLedgerContractSuite verifies all three-stage Typestate invariants,
+// SubScope CompleteToolWait non-clobbering, SetCellSchedulable duplicate &
+// single-survivor auto-recovery, and Sticky-only migration + hysteresis latches.
+func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) CellLedgerContractHarness) {
+	t.Helper()
+
+	seedAdmittedCell := func(t *testing.T, h CellLedgerContractHarness, groupID int64, nodeSuffix, cellID string) (int64, [32]byte) {
+		t.Helper()
+		ctx := t.Context()
+		nodeID := "node-" + nodeSuffix
+		origin := "https://" + nodeID + ".example"
+		apiKey := "agw_contract_key_" + cellID
+		ready := true
+		authLogin := "login"
+		rec, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  groupID,
+			Cells: []NodeSyncCellInput{{
+				CellID:           cellID,
+				Name:             nodeID + "/" + cellID,
+				APIKey:           apiKey,
+				Concurrency:      2,
+				MaxScopes:        4,
+				MaxMainSessions:  2,
+				AuthMode:         &authLogin,
+				NodeSchedulable:  &ready,
+				FreshEmptyVolume: true,
+			}},
+		}, h.Cipher)
+		if err != nil {
+			t.Fatalf("SyncNodeBatch seed failed: %v", err)
+		}
+		if len(rec.Items) != 1 || rec.Items[0].AccountID <= 0 {
+			t.Fatalf("unexpected sync receipt: %+v", rec)
+		}
+		accID := rec.Items[0].AccountID
+		if !rec.Items[0].Admitted {
+			if _, err := h.Ledger.AdmitCell(ctx, accID); err != nil {
+				t.Fatalf("AdmitCell failed: %v", err)
+			}
+		}
+		return accID, ComputeTargetDigest(origin, cellID, apiKey)
+	}
+
+	t.Run("Stage1_ProvisionalAutoRollbacksOnEarlyReturnOrPanic", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-test-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		accID, target := seedAdmittedCell(t, h, gid, NewFenceUUID()[:8], "cell-prov")
+
+		sessErr := "sess-prov-err-" + NewFenceUUID()
+		wantErr := errors.New("pre-send capability veto")
+		err := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: gid, User: 101, ID: sessErr},
+				Account: accID,
+				Target:  target,
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			hv := h.InspectHold(ctx, accID, sessErr)
+			if !hv.Exists || !hv.Provisional {
+				t.Fatalf("expected provisional hold inside Stage 1, got %+v", hv)
+			}
+			if cnt := h.CountPosts(ctx, accID, sessErr); cnt != 1 {
+				t.Fatalf("expected 1 post inside Stage 1, got %d", cnt)
+			}
+			_ = seg
+			return nil, wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, err)
+		}
+		if hv := h.InspectHold(ctx, accID, sessErr); hv.Exists {
+			t.Fatalf("provisional hold must auto-rollback on pre-dispatch error, got %+v", hv)
+		}
+		if cnt := h.CountPosts(ctx, accID, sessErr); cnt != 0 {
+			t.Fatalf("provisional post must auto-rollback, got %d", cnt)
+		}
+		if _, pinned := h.InspectPin(ctx, gid, sessErr); pinned {
+			t.Fatalf("unsent provisional attempt must never write 30d binding")
+		}
+
+		// Pre-dispatch panic must ALSO auto-rollback the provisional hold!
+		sessPanic := "sess-prov-panic-" + NewFenceUUID()
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("expected panic to propagate")
+				}
+			}()
+			_ = h.Ledger.SelectAndLease(ctx, LeaseRequest{
+				Post: CellPost{
+					Key:     SessionKey{Group: gid, User: 101, ID: sessPanic},
+					Account: accID,
+					Target:  target,
+					Fence:   NewFenceUUID(),
+					Model:   "claude-sonnet-5-5",
+				},
+				Bound: false,
+			}, func(_ context.Context, _ *ProvisionalSegment) (LeaseDisposition, error) {
+				panic("boom before MarkDispatched")
+			})
+		}()
+		if hv := h.InspectHold(ctx, accID, sessPanic); hv.Exists {
+			t.Fatalf("provisional hold must auto-rollback on pre-dispatch panic, got %+v", hv)
+		}
+	})
+
+	t.Run("Stage2_DispatchedPanicAndUnhandledErrorDefaultFailClosedFenced", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-test-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		accID, target := seedAdmittedCell(t, h, gid, NewFenceUUID()[:8], "cell-disp-fence")
+
+		sessPanic := "sess-disp-panic-" + NewFenceUUID()
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("expected post-dispatch panic to propagate")
+				}
+			}()
+			_ = h.Ledger.SelectAndLease(ctx, LeaseRequest{
+				Post: CellPost{
+					Key:     SessionKey{Group: gid, User: 102, ID: sessPanic},
+					Account: accID,
+					Target:  target,
+					Fence:   NewFenceUUID(),
+					Model:   "claude-sonnet-5-5",
+				},
+				Bound: false,
+			}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+				_ = seg.MarkDispatched()
+				panic("crash after bytes hit wire")
+			})
+		}()
+
+		hv := h.InspectHold(ctx, accID, sessPanic)
+		if !hv.Exists {
+			t.Fatalf("post-dispatch panic MUST leave hold fenced (never auto-rollback)")
+		}
+		if cnt := h.CountPosts(ctx, accID, sessPanic); cnt != 1 {
+			t.Fatalf("post-dispatch panic MUST keep post fence intact, got %d", cnt)
+		}
+		_, lookupErr := h.Ledger.LookupSession(ctx, SessionKey{Group: gid, User: 102, ID: sessPanic})
+		if !errors.Is(lookupErr, ErrCellBusy) {
+			t.Fatalf("fenced ambiguous session must report ErrCellBusy, got %v", lookupErr)
+		}
+	})
+
+	t.Run("Stage2_SettleBeforeBindRetiresHoldWithoutWriting30dBinding", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-test-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		accID, target := seedAdmittedCell(t, h, gid, NewFenceUUID()[:8], "cell-prebind")
+
+		for _, reason := range []string{"dial_refused", "refused_before_start", "fresh_first_turn_zero_tool_terminal"} {
+			sessID := fmt.Sprintf("sess-%s-%s", reason, NewFenceUUID())
+			err := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+				Post: CellPost{
+					Key:     SessionKey{Group: gid, User: 103, ID: sessID},
+					Account: accID,
+					Target:  target,
+					Fence:   NewFenceUUID(),
+					Model:   "claude-sonnet-5-5",
+				},
+				Bound: false,
+			}, func(c context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+				disp := seg.MarkDispatched()
+				return disp.SettleBeforeBind(c)
+			})
+			if err != nil {
+				t.Fatalf("%s SettleBeforeBind failed: %v", reason, err)
+			}
+			if hv := h.InspectHold(ctx, accID, sessID); hv.Exists {
+				t.Fatalf("%s must clear provisional hold, got %+v", reason, hv)
+			}
+			if cnt := h.CountPosts(ctx, accID, sessID); cnt != 0 {
+				t.Fatalf("%s must clear post row, got %d", reason, cnt)
+			}
+			if _, pinned := h.InspectPin(ctx, gid, sessID); pinned {
+				t.Fatalf("%s must NEVER write 30d sticky binding", reason)
+			}
+			winner, err := h.Ledger.LookupSession(ctx, SessionKey{Group: gid, User: 103, ID: sessID})
+			if err != nil || winner != 0 {
+				t.Fatalf("%s session must remain unbound for failover, got winner=%d err=%v", reason, winner, err)
+			}
+		}
+	})
+
+	t.Run("Stage3_SubScopeCompleteToolWaitAndCompleteTurnTerminalNeverClobberParentHold", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-test-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		accID, target := seedAdmittedCell(t, h, gid, NewFenceUUID()[:8], "cell-subscope")
+
+		sessID := "sess-parent-with-subscopes-" + NewFenceUUID()
+		parentKey := SessionKey{Group: gid, User: 202, ID: sessID}
+		parentFence := NewFenceUUID()
+
+		err := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     parentKey,
+				Account: accID,
+				Target:  target,
+				Fence:   parentFence,
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(c context.Context, parentProv *ProvisionalSegment) (LeaseDisposition, error) {
+			parentAcc, err := parentProv.MarkDispatched().Accept(c)
+			if err != nil {
+				return nil, fmt.Errorf("parent Accept: %w", err)
+			}
+			parentViewBefore := h.InspectHold(c, accID, sessID)
+			if !parentViewBefore.Exists || parentViewBefore.Provisional || parentViewBefore.Fence != parentFence || parentViewBefore.AcceptedOrder <= 0 {
+				return nil, fmt.Errorf("unexpected parent hold after Accept: %+v", parentViewBefore)
+			}
+
+			// Concurrent joined SubScope 1 finishes with CompleteToolWait (the bugfix path!).
+			err = h.Ledger.SelectAndLease(c, LeaseRequest{
+				Post: CellPost{
+					Key:      parentKey,
+					Account:  accID,
+					Target:   target,
+					Fence:    NewFenceUUID(),
+					Model:    "claude-sonnet-5-5",
+					SubScope: true,
+				},
+				Bound: true,
+			}, func(sc context.Context, subProv *ProvisionalSegment) (LeaseDisposition, error) {
+				if subProv.Post().CreatedHold {
+					return nil, errors.New("joined SubScope must have CreatedHold == false")
+				}
+				subAcc, err := subProv.MarkDispatched().Accept(sc)
+				if err != nil {
+					return nil, fmt.Errorf("subscope 1 Accept: %w", err)
+				}
+				return subAcc.CompleteToolWait(sc)
+			})
+			if err != nil {
+				return nil, err
+			}
+
+			afterSubToolWait := h.InspectHold(c, accID, sessID)
+			if !afterSubToolWait.Exists ||
+				afterSubToolWait.Fence != parentViewBefore.Fence ||
+				afterSubToolWait.AcceptedOrder != parentViewBefore.AcceptedOrder ||
+				afterSubToolWait.ToolWait ||
+				afterSubToolWait.TerminalSeen {
+				return nil, fmt.Errorf("SubScope CompleteToolWait corrupted parent hold: before=%+v after=%+v", parentViewBefore, afterSubToolWait)
+			}
+			if cnt := h.CountPosts(c, accID, sessID); cnt != 1 {
+				return nil, fmt.Errorf("expected only parent post (1) remaining after SubScope CompleteToolWait, got %d", cnt)
+			}
+
+			// Concurrent joined SubScope 2 finishes with CompleteTurnTerminal (must auto-Retain parent hold!).
+			err = h.Ledger.SelectAndLease(c, LeaseRequest{
+				Post: CellPost{
+					Key:      parentKey,
+					Account:  accID,
+					Target:   target,
+					Fence:    NewFenceUUID(),
+					Model:    "claude-sonnet-5-5",
+					SubScope: true,
+				},
+				Bound: true,
+			}, func(sc context.Context, subProv *ProvisionalSegment) (LeaseDisposition, error) {
+				subAcc, err := subProv.MarkDispatched().Accept(sc)
+				if err != nil {
+					return nil, fmt.Errorf("subscope 2 Accept: %w", err)
+				}
+				return subAcc.CompleteTurnTerminal(sc)
+			})
+			if err != nil {
+				return nil, err
+			}
+
+			afterSubTerm := h.InspectHold(c, accID, sessID)
+			if !afterSubTerm.Exists || afterSubTerm.Fence != parentFence || afterSubTerm.TerminalSeen {
+				return nil, fmt.Errorf("SubScope CompleteTurnTerminal must retain parent hold, got %+v", afterSubTerm)
+			}
+
+			// Now parent main turn completes terminally and MUST cleanly release the hold!
+			return parentAcc.CompleteTurnTerminal(c)
+		})
+		if err != nil {
+			t.Fatalf("parent + SubScope flow failed: %v", err)
+		}
+		if hv := h.InspectHold(ctx, accID, sessID); hv.Exists {
+			t.Fatalf("parent CompleteTurnTerminal must cleanly release hold after SubScopes finished, got %+v", hv)
+		}
+		if cnt := h.CountPosts(ctx, accID, sessID); cnt != 0 {
+			t.Fatalf("expected 0 posts after parent terminal, got %d", cnt)
+		}
+		if pinnedID, ok := h.InspectPin(ctx, gid, sessID); !ok || pinnedID != accID {
+			t.Fatalf("30d sticky binding must remain pinned to %d, got id=%d ok=%v", accID, pinnedID, ok)
+		}
+	})
+
+	t.Run("SetCellSchedulable_DuplicateConflictGateAndSingleSurvivorAutoRecovery", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-test-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		sharedHash := strings.Repeat("f1", 32)
+		ready := true
+		authLogin := "login"
+
+		syncOne := func(nodeSuffix, cellID string) int64 {
+			nodeID := "node-" + nodeSuffix
+			rec, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+				SchemaVersion:  SyncSchemaVersion,
+				NodeID:         nodeID,
+				IngressBaseURL: "https://" + nodeID + ".example",
+				TargetGroupID:  gid,
+				Cells: []NodeSyncCellInput{{
+					CellID:          cellID,
+					Name:            nodeID + "/" + cellID,
+					APIKey:          "agw_dup_" + nodeID,
+					Concurrency:     2,
+					AuthMode:        &authLogin,
+					SubjectHash:     &sharedHash,
+					NodeSchedulable: &ready,
+				}},
+			}, h.Cipher)
+			if err != nil {
+				t.Fatalf("SyncNodeBatch %s failed: %v", nodeID, err)
+			}
+			return rec.Items[0].AccountID
+		}
+
+		accA := syncOne("dup-a-"+NewFenceUUID()[:8], "cell-a")
+		accB := syncOne("dup-b-"+NewFenceUUID()[:8], "cell-b")
+
+		// Both must now be conflict-paused.
+		stateA, err := h.Ledger.GetAccount(ctx, accA)
+		if err != nil || stateA.Schedulable || !ExtraBool(stateA.Extra, "duplicate_subject_conflict") {
+			t.Fatalf("expected accA conflict-paused, got %+v err=%v", stateA, err)
+		}
+		stateB, err := h.Ledger.GetAccount(ctx, accB)
+		if err != nil || stateB.Schedulable || !ExtraBool(stateB.Extra, "duplicate_subject_conflict") {
+			t.Fatalf("expected accB conflict-paused, got %+v err=%v", stateB, err)
+		}
+
+		// Admin disables accA -> sole surviving conflict-paused partner accB MUST auto-recover!
+		afterDisableA, isTG, err := h.Ledger.SetCellSchedulable(ctx, accA, false)
+		if err != nil || !isTG || afterDisableA.Schedulable || ExtraBool(afterDisableA.Extra, "duplicate_subject_conflict") {
+			t.Fatalf("expected accA disabled with conflict cleared, got %+v isTG=%v err=%v", afterDisableA, isTG, err)
+		}
+		recoveredB, err := h.Ledger.GetAccount(ctx, accB)
+		if err != nil || !recoveredB.Schedulable || ExtraBool(recoveredB.Extra, "duplicate_subject_conflict") {
+			t.Fatalf("expected sole survivor accB to auto-recover schedulable=true, got %+v err=%v", recoveredB, err)
+		}
+
+		// Attempting to re-enable accA while accB is active with the same subject_hash MUST fail with 409!
+		_, _, dupErr := h.Ledger.SetCellSchedulable(ctx, accA, true)
+		if dupErr == nil || infraerrors.Code(dupErr) != http.StatusConflict || infraerrors.Reason(dupErr) != "DUPLICATE_SUBJECT_FINGERPRINT" {
+			t.Fatalf("expected 409 DUPLICATE_SUBJECT_FINGERPRINT, got %v", dupErr)
+		}
+	})
+
+	t.Run("StickyOnly_LegacyMigrationAndPerGroupRedisHysteresisLatches", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		groupTight := h.CreateGroup(ctx, "tg-tight-"+NewFenceUUID()[:8], "[non-prod] [sticky_only:80/75]", domain.PlatformAnthropic)
+		groupBase := h.CreateGroup(ctx, "tg-base-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+
+		nodeSuffix := NewFenceUUID()[:8]
+		nodeID := "node-" + nodeSuffix
+		origin := "https://" + nodeID + ".example"
+		accID, target := seedAdmittedCell(t, h, groupTight, nodeSuffix, "cell-sticky")
+		h.BindAccountGroups(ctx, accID, []int64{groupTight, groupBase})
+
+		// Simulate pre-upgrade legacy unstamped sticky_only_enter_percent=85 on the account.
+		h.InjectLegacyStickyKeys(ctx, accID, 85.0, 75.0, false)
+
+		now := time.Now().UTC()
+		obs := now.Add(-30 * time.Second).Format(time.RFC3339Nano)
+		futureReset := now.Add(2 * time.Hour).Format(time.RFC3339Nano)
+		enter85, exit75 := 85.0, 75.0
+		ready := true
+		authLogin := "login"
+
+		pushUtil := func(rev int64, util float64) {
+			t.Helper()
+			_, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+				SchemaVersion:          SyncSchemaVersion,
+				NodeID:                 nodeID,
+				IngressBaseURL:         origin,
+				TargetGroupID:          groupTight,
+				SnapshotOnly:           true,
+				StickyOnlyEnterPercent: &enter85,
+				StickyOnlyExitPercent:  &exit75,
+				Cells: []NodeSyncCellInput{{
+					CellID:                   "cell-sticky",
+					AccountBindingGeneration: 1,
+					Revision:                 rev,
+					AuthMode:                 &authLogin,
+					NodeSchedulable:          &ready,
+					QuotaSnapshot: map[string]any{
+						"account_binding_generation": 1,
+						"observed_at":                obs,
+						"windows": []any{
+							map[string]any{
+								"kind":        "five_hour",
+								"utilization": util,
+								"freshness":   "fresh",
+								"observed_at": obs,
+								"resets_at":   futureReset,
+							},
+						},
+					},
+				}},
+			}, nil)
+			if err != nil {
+				t.Fatalf("pushUtil(%.1f) failed: %v", util, err)
+			}
+		}
+
+		// 1. At 82%: legacy sticky_only_* migrated to node_sticky_only_*; groupTight (80/75) latches true, groupBase (85/75) stays false!
+		pushUtil(1, 82.0)
+		accAfter, err := h.Ledger.GetAccount(ctx, accID)
+		if err != nil {
+			t.Fatalf("GetAccount: %v", err)
+		}
+		if _, hasLegacy := accAfter.Extra[AdminStickyEnterExtraKey]; hasLegacy {
+			t.Fatalf("legacy unstamped sticky_only_enter_percent must be deleted after sync migration, extra=%+v", accAfter.Extra)
+		}
+		if v, ok := ExtraFloat(accAfter.Extra, NodeStickyEnterExtraKey); !ok || v != 85.0 {
+			t.Fatalf("expected node_sticky_only_enter_percent=85, got %v (ok=%v)", v, ok)
+		}
+		latchedTight, err := h.Ledger.IsGroupStickyLatched(ctx, accID, groupTight)
+		if err != nil || !latchedTight {
+			t.Fatalf("expected groupTight (80/75) latched at 82%%, got %v err=%v", latchedTight, err)
+		}
+		latchedBase, err := h.Ledger.IsGroupStickyLatched(ctx, accID, groupBase)
+		if err != nil || latchedBase {
+			t.Fatalf("expected groupBase (85/75) NOT latched at 82%%, got %v err=%v", latchedBase, err)
+		}
+
+		// 2. Drop to 78%: hysteresis keeps groupTight latched (>= 75%), blocking new sessions in groupTight while admitting groupBase!
+		obs = time.Now().UTC().Format(time.RFC3339Nano)
+		pushUtil(2, 78.0)
+		latchedTight, err = h.Ledger.IsGroupStickyLatched(ctx, accID, groupTight)
+		if err != nil || !latchedTight {
+			t.Fatalf("expected groupTight to remain latched at 78%% via hysteresis, got %v err=%v", latchedTight, err)
+		}
+		errTight := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:          SessionKey{Group: groupTight, User: 301, ID: "sess-tight-78-" + NewFenceUUID()},
+				Account:      accID,
+				Target:       target,
+				Fence:        NewFenceUUID(),
+				Model:        "claude-sonnet-5-5",
+				StickyPolicy: &StickyPolicy{EnterPercent: 80, ExitPercent: 75},
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		})
+		if !errors.Is(errTight, ErrCellUnavailable) {
+			t.Fatalf("groupTight must reject new session while hysteresis latch is active at 78%%, got %v", errTight)
+		}
+
+		errBase := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: groupBase, User: 301, ID: "sess-base-78-" + NewFenceUUID()},
+				Account: accID,
+				Target:  target,
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		})
+		if errBase != nil {
+			t.Fatalf("groupBase (85/75) must still admit new session at 78%%, got %v", errBase)
+		}
+
+		// 3. Drop to 74% (< 75%): groupTight latch clears and new sessions reopen!
+		obs = time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+		pushUtil(3, 74.0)
+		latchedTight, err = h.Ledger.IsGroupStickyLatched(ctx, accID, groupTight)
+		if err != nil || latchedTight {
+			t.Fatalf("expected groupTight latch cleared at 74%%, got %v err=%v", latchedTight, err)
+		}
+		errReopen := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:          SessionKey{Group: groupTight, User: 301, ID: "sess-tight-74-" + NewFenceUUID()},
+				Account:      accID,
+				Target:       target,
+				Fence:        NewFenceUUID(),
+				Model:        "claude-sonnet-5-5",
+				StickyPolicy: &StickyPolicy{EnterPercent: 80, ExitPercent: 75},
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		})
+		if errReopen != nil {
+			t.Fatalf("groupTight must reopen new-session admission at 74%%, got %v", errReopen)
+		}
+	})
+}
