@@ -584,9 +584,17 @@ func (m *MemCellLedgerAdapter) lookupSessionLocked(key SessionKey, now time.Time
 // SnapshotFleet returns a unified read snapshot of group mode, bound session, candidates,
 // tenant affinity, active holds, and sticky latches.
 func (m *MemCellLedgerAdapter) SnapshotFleet(ctx context.Context, req FleetSnapshotRequest) (*FleetSnapshot, error) {
-	mode, err := m.GroupMode(ctx, req.GroupID, req.SessionID)
-	if err != nil {
-		return nil, err
+	var mode GroupMode
+	var err error
+	if req.GroupID > 0 {
+		if cached, ok := PreflightFromContext(ctx); ok {
+			mode = cached.Mode
+		} else {
+			mode, err = m.GroupMode(ctx, req.GroupID, req.SessionID)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	var boundID int64
 	if req.SessionID != "" && req.UserID > 0 && req.GroupID > 0 {

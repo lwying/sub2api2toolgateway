@@ -422,3 +422,31 @@ func TestSetCellSchedulableFailsClosedOnAdvisoryLockRetryExhaustion(t *testing.T
 	require.Contains(t, err.Error(), "advisory lock retry limit")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestPostgresRedisCellLedgerSnapshotFleetReusesMemoizedPreflightGroupMode(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	// When PreflightVerdict is already memoized on ctx, SnapshotFleet MUST NOT issue a second
+	// PostgreSQL GroupMode query; the very first query must be CellIDs.
+	mock.ExpectQuery("SELECT a\\.id\\s+FROM accounts a\\s+WHERE").
+		WithArgs(int64(44)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	adapter := NewPostgresRedisCellLedgerAdapter(nil, db, rdb, nil)
+	ctx := cellgateway.WithPreflightVerdict(t.Context(), cellgateway.PreflightVerdict{
+		Mode:                  cellgateway.GroupModeDedicated,
+		Dedicated:             true,
+		SuppressWaitHeartbeat: true,
+	})
+	snap, err := adapter.SnapshotFleet(ctx, cellgateway.FleetSnapshotRequest{GroupID: 44})
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, cellgateway.GroupModeDedicated, snap.Mode)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

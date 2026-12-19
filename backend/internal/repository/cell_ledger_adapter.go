@@ -140,11 +140,15 @@ func (a *PostgresRedisCellLedgerAdapter) SnapshotFleet(ctx context.Context, req 
 		StickyLatches: make(map[int64]bool),
 	}
 	if req.GroupID > 0 {
-		mode, err := a.GroupMode(ctx, req.GroupID, req.SessionID)
-		if err != nil {
-			return nil, err
+		if cached, ok := cellgateway.PreflightFromContext(ctx); ok {
+			snap.Mode = cached.Mode
+		} else {
+			mode, err := a.GroupMode(ctx, req.GroupID, req.SessionID)
+			if err != nil {
+				return nil, err
+			}
+			snap.Mode = mode
 		}
-		snap.Mode = mode
 	}
 	if req.SessionID != "" && req.GroupID > 0 && req.UserID > 0 {
 		boundID, err := a.LookupSession(ctx, cellgateway.SessionKey{

@@ -23,6 +23,8 @@ const (
 	profitVetoExhaustedMessage          = "No available accounts: all candidates rejected by group profit control"
 )
 
+var errProfitVetoExhausted = errors.New("all candidates rejected by group profit control")
+
 type failoverCandidateError struct {
 	statusCode int
 	headers    http.Header
@@ -77,6 +79,7 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 	if !verdict.Dedicated {
 		return false, nil, nil
 	}
+	ctx = WithPreflightVerdict(ctx, verdict)
 
 	groupID := *req.GroupID
 	if req.Hooks.ValidateGroupAndPlatform != nil {
@@ -193,8 +196,15 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 				return true, receipt, attemptErr
 			}
 			if !wroteResp {
-				if lastFailover != nil {
+				if lastFailover != nil && isSelectionError(attemptErr) {
 					g.writeFailoverExhausted(req, lastFailover)
+					return true, receipt, nil
+				}
+				if errors.Is(attemptErr, errProfitVetoExhausted) {
+					if req.Hooks.OnRoutingCapacityLimited != nil {
+						req.Hooks.OnRoutingCapacityLimited()
+					}
+					g.writeTurnstileError(req, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, nil)
 					return true, receipt, nil
 				}
 				if isSelectionError(attemptErr) {
@@ -291,7 +301,7 @@ func (g *Gateway) selectAndRunAttempt(
 				return nil, true, nil
 			}
 
-			healthy := false
+			waitableCapacity := false
 			now := time.Now()
 			for i := range candidates {
 				cand := &candidates[i]
@@ -323,7 +333,6 @@ func (g *Gateway) selectAndRunAttempt(
 				if !admitted {
 					continue
 				}
-				healthy = true
 
 				// HostAttemptGate Step 3: Account content moderation (before warmup, slot, or hold).
 				if req.Hooks.CheckAccountModeration != nil && req.Hooks.CheckAccountModeration(ctx, latest.ID) {
@@ -354,6 +363,7 @@ func (g *Gateway) selectAndRunAttempt(
 						return nil, false, sErr
 					}
 					if !acquired {
+						waitableCapacity = true
 						continue
 					}
 					slotRelease = rel
@@ -368,11 +378,7 @@ func (g *Gateway) selectAndRunAttempt(
 						excluded[latest.ID] = struct{}{}
 						*profitVetoCount++
 						if *profitVetoCount >= maxProfitControlVetoAttempts {
-							if req.Hooks.OnRoutingCapacityLimited != nil {
-								req.Hooks.OnRoutingCapacityLimited()
-							}
-							g.writeTurnstileError(req, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, nil)
-							return nil, true, nil
+							return nil, false, errProfitVetoExhausted
 						}
 						continue
 					}
@@ -383,7 +389,7 @@ func (g *Gateway) selectAndRunAttempt(
 				freshPost.Account = latest.ID
 				freshPost.Target = latest.TargetDigest()
 
-				receipt, wroteResp, execErr := g.executeLeasedAttempt(
+				receipt, wroteResp, leaseEntered, execErr := g.executeLeasedAttempt(
 					ctx,
 					req,
 					freshPost,
@@ -394,8 +400,11 @@ func (g *Gateway) selectAndRunAttempt(
 					slotRelease,
 					closeWaiter,
 				)
-				if errors.Is(execErr, ErrCellBusy) || errors.Is(execErr, ErrCellUnavailable) {
-					// Lease contended with another concurrent caller on this candidate; try next candidate.
+				if !leaseEntered && !wroteResp && (errors.Is(execErr, ErrCellBusy) || errors.Is(execErr, ErrCellUnavailable)) {
+					if errors.Is(execErr, ErrCellBusy) {
+						waitableCapacity = true
+					}
+					// Pre-lease Begin contended or candidate became unavailable before entering callback; try next candidate.
 					continue
 				}
 				if errors.As(execErr, new(*failoverCandidateError)) {
@@ -405,11 +414,21 @@ func (g *Gateway) selectAndRunAttempt(
 				return receipt, wroteResp, execErr
 			}
 
-			if !healthy {
+			if !waitableCapacity {
+				if *profitVetoCount > 0 {
+					return nil, false, errProfitVetoExhausted
+				}
 				return nil, false, ErrCellUnavailable
 			}
 		}
 
+		if waiter == nil {
+			var jErr error
+			waiter, jErr = g.ledger.JoinQueue(waitCtx, post.Key.Group, g.fallbackMaxWaiting())
+			if jErr != nil {
+				return nil, false, jErr
+			}
+		}
 		if wErr := waiter.Wait(waitCtx); wErr != nil {
 			if ctx.Err() == nil && waitCtx.Err() != nil {
 				return nil, false, ErrCellBusy
@@ -477,7 +496,8 @@ func (g *Gateway) runBoundAttempt(
 		}
 	}
 
-	return g.executeLeasedAttempt(ctx, req, boundPost, acc, false, false, isSubpath, nil, nil)
+	receipt, wroteResp, _, execErr := g.executeLeasedAttempt(ctx, req, boundPost, acc, false, false, isSubpath, nil, nil)
+	return receipt, wroteResp, execErr
 }
 
 func (g *Gateway) executeLeasedAttempt(
@@ -490,7 +510,7 @@ func (g *Gateway) executeLeasedAttempt(
 	isSubpath bool,
 	slotRelease func(),
 	onLeaseAcquired func(),
-) (*BillingReceipt, bool, error) {
+) (*BillingReceipt, bool, bool, error) {
 	var (
 		receipt      *BillingReceipt
 		wroteResp    bool
@@ -577,9 +597,9 @@ func (g *Gateway) executeLeasedAttempt(
 	})
 
 	if leaseErr != nil {
-		return receipt, wroteResp, leaseErr
+		return receipt, wroteResp, leaseEntered, leaseErr
 	}
-	return receipt, wroteResp, innerErr
+	return receipt, wroteResp, leaseEntered, innerErr
 }
 
 func (g *Gateway) executeCountTokensOnLease(
@@ -859,7 +879,30 @@ func (g *Gateway) executeMessagesOnLease(
 	// 2xx Accepted response
 	accSeg, accErr := disp.Accept(cellCtx)
 	if accErr != nil {
-		return leaseSettled{}, nil, false, ErrCellUnavailable
+		var partialReceipt *BillingReceipt
+		if billable := parseBillableUsageHeader(account, resp.Header); billable != nil && billable.HasObservedTokens() {
+			partialReceipt = &BillingReceipt{
+				AccountID:        account.ID,
+				SessionID:        post.Key.ID,
+				RequestID:        resp.Header.Get("x-request-id"),
+				Model:            post.Model,
+				UpstreamModel:    post.Model,
+				ServiceTier:      requestedTier,
+				Stream:           req.Stream,
+				ClientDisconnect: clientCanceled(),
+				Duration:         time.Since(start),
+				Usage:            *billable,
+				UpstreamHeaders:  resp.Header,
+			}
+		}
+		if clientCanceled() {
+			if req.Hooks.OnClientDisconnectedPreHeader != nil {
+				req.Hooks.OnClientDisconnectedPreHeader()
+			}
+			return leaseSettled{}, partialReceipt, false, context.Canceled
+		}
+		g.writeTurnstileError(req, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error(), nil)
+		return leaseSettled{}, partialReceipt, true, accErr
 	}
 
 	var (
@@ -1126,10 +1169,11 @@ func (g *Gateway) loadOrderedCandidates(
 		}
 	}
 
+	// Session binding was already resolved by LookupSession before fresh candidate ordering;
+	// omit SessionID here to avoid redundant session queries and concurrent provisional-hold races.
 	snap, err := g.ledger.SnapshotFleet(ctx, FleetSnapshotRequest{
 		GroupID:             post.Key.Group,
 		UserID:              post.Key.User,
-		SessionID:           post.Key.ID,
 		CandidateAccountIDs: candIDs,
 	})
 	if err != nil {
@@ -1336,7 +1380,8 @@ func isSelectionError(err error) bool {
 		errors.Is(err, ErrInvalidCellSession) ||
 		errors.Is(err, ErrCellSessionOwner) ||
 		errors.Is(err, ErrCellBusy) ||
-		errors.Is(err, ErrCellUnavailable)
+		errors.Is(err, ErrCellUnavailable) ||
+		errors.Is(err, errProfitVetoExhausted)
 }
 
 func (g *Gateway) writeSelectionError(req SegmentRequest, err error) {
