@@ -375,11 +375,6 @@ func (s *cellPinStore) TenantAffinityCells(ctx context.Context, groupID, userID 
 	return ids, nil
 }
 
-var (
-	_ service.CellTenantAffinityStore = (*cellPinStore)(nil)
-	_ service.CellActivityStore       = (*cellPinStore)(nil)
-)
-
 // CellActivitySnapshots returns a batched per-Cell map of active non-expired
 // run holds (tool_gateway_run_holds) and recent 2h distinct users
 // (tool_gateway_session_bindings union active holds) with zero PostgreSQL

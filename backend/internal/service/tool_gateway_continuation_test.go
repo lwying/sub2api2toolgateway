@@ -27,6 +27,8 @@ func TestToolGatewayHTTP2SSENeverEmitsHopByHopConnectionHeader(t *testing.T) {
 		``,
 	}, "\n")
 
+	reqBody := []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+
 	t.Run("HTTP/2 client must not receive Connection: keep-alive", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
@@ -34,10 +36,12 @@ func TestToolGatewayHTTP2SSENeverEmitsHopByHopConnectionHeader(t *testing.T) {
 		req.Proto = "HTTP/2.0"
 		req.ProtoMajor = 2
 		req.ProtoMinor = 0
+		req.Header.Set(claudeCodeSessionHeader, "sess-h2")
 		c.Request = req
 
 		a := newAnthropicAPIKeyAccountForTest()
-		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+		a.Schedulable = true
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03", "auth_mode": "env"}
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Header: http.Header{
@@ -46,13 +50,14 @@ func TestToolGatewayHTTP2SSENeverEmitsHopByHopConnectionHeader(t *testing.T) {
 			},
 			Body: io.NopCloser(strings.NewReader(sseBody)),
 		}
+		ledger := newServiceTestMemLedger(t, nil, a)
 		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
-		_, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
-			Model:  "claude-sonnet-5-5",
-			Stream: true,
-			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
-		})
+		wireServiceTestTurnstile(svc, ledger, a)
+
+		handled, _, _, err := runServiceTurnstile(context.Background(), svc, c, nil, reqBody, "claude-sonnet-5-5", true, false, 0)
+		require.True(t, handled)
 		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rec.Code)
 		require.Empty(t, rec.Header().Get("Connection"), "RFC 9113 §8.2.2 forbids hop-by-hop Connection header on HTTP/2 responses")
 	})
 
@@ -63,68 +68,27 @@ func TestToolGatewayHTTP2SSENeverEmitsHopByHopConnectionHeader(t *testing.T) {
 		req.Proto = "HTTP/1.1"
 		req.ProtoMajor = 1
 		req.ProtoMinor = 1
+		req.Header.Set(claudeCodeSessionHeader, "sess-h1")
 		c.Request = req
 
 		a := newAnthropicAPIKeyAccountForTest()
-		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+		a.Schedulable = true
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03", "auth_mode": "env"}
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(strings.NewReader(sseBody)),
 		}
+		ledger := newServiceTestMemLedger(t, nil, a)
 		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
-		_, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
-			Model:  "claude-sonnet-5-5",
-			Stream: true,
-			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
-		})
+		wireServiceTestTurnstile(svc, ledger, a)
+
+		handled, _, _, err := runServiceTurnstile(context.Background(), svc, c, nil, reqBody, "claude-sonnet-5-5", true, false, 0)
+		require.True(t, handled)
 		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, "keep-alive", rec.Header().Get("Connection"))
 	})
-}
-
-type boundCellAccountRepoStub struct {
-	AccountRepository
-	acct *Account
-}
-
-func (r boundCellAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
-	if r.acct != nil && r.acct.ID == id {
-		return r.acct, nil
-	}
-	return nil, ErrAccountNotFound
-}
-
-type boundCellPinStoreStub struct {
-	CellPinStore
-	begins   int
-	finished []bool
-	waits    int
-	retained int
-}
-
-func (s *boundCellPinStoreStub) Begin(_ context.Context, _ *CellPost, _ bool) error {
-	s.begins++
-	return nil
-}
-
-func (s *boundCellPinStoreStub) Wake(_ context.Context, _ int64) error { return nil }
-
-func (s *boundCellPinStoreStub) Accept(context.Context, CellPost) error { return nil }
-
-func (s *boundCellPinStoreStub) Finish(_ context.Context, _ CellPost, rejected bool) error {
-	s.finished = append(s.finished, rejected)
-	return nil
-}
-
-func (s *boundCellPinStoreStub) ToolWait(context.Context, CellPost) error {
-	s.waits++
-	return nil
-}
-
-func (s *boundCellPinStoreStub) Retain(context.Context, CellPost) error {
-	s.retained++
-	return nil
 }
 
 type boundCellConcurrencyStub struct {
@@ -139,6 +103,7 @@ func (boundCellConcurrencyStub) ReleaseAccountSlot(_ context.Context, _ int64, _
 }
 
 func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) {
+	const groupID int64 = 910
 	acct := newAnthropicAPIKeyAccountForTest()
 	acct.ID = 911
 	acct.Status = StatusActive
@@ -148,33 +113,60 @@ func TestBoundCellAllowsContinuationDuringTransientGatewayUnready(t *testing.T) 
 	acct.Extra = map[string]any{
 		"tool_gateway_mode": true,
 		"cell_id":           "cell-03",
+		"auth_mode":         "env",
 		"sync_reason":       "gateway_unready",
 		"node_schedulable":  false,
 	}
-	acct.AccountGroups = []AccountGroup{{AccountID: 911, GroupID: 910}}
+	acct.AccountGroups = []AccountGroup{{AccountID: 911, GroupID: groupID}}
 
-	pins := &boundCellPinStoreStub{}
+	ledger := newServiceTestMemLedger(t, &Group{ID: groupID, Platform: PlatformAnthropic}, acct)
+	ledger.SeedActiveParentHold(groupID, 1, "sess-active", 911, true)
+
+	okResp := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+			Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+		}
+	}
+	upstream := &anthropicHTTPUpstreamRecorder{resp: okResp()}
 	svc := &GatewayService{
 		cfg:                &config.Config{},
-		accountRepo:        boundCellAccountRepoStub{acct: acct},
 		concurrencyService: NewConcurrencyService(boundCellConcurrencyStub{}),
-		cellPins:           pins,
+		httpUpstream:       upstream,
 	}
-	key := CellSessionKey{Group: 910, User: 1, ID: "sess-active"}
+	wireServiceTestTurnstile(svc, ledger, acct)
+	key := &APIKey{ID: 1, UserID: 1, GroupID: new(groupID)}
 
-	// ToolResult continuation on an active bound run must pass through
-	// to the Cell's own continuation fence instead of failing with 503 at Sub2API.
-	route, err := svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5", Continuation: true, ToolResult: true}, 911)
-	require.NoError(t, err, "bound tool_result continuation must not be rejected with 503 on transient gateway_unready")
-	require.NotNil(t, route)
-	require.Equal(t, 1, pins.begins)
-	route.Selection.ReleaseFunc()
+	// 1. ToolResult continuation on an active bound run must pass through to the Cell's own continuation fence instead of failing with 503.
+	toolResultBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}]}`)
+	rec1 := httptest.NewRecorder()
+	c1, _ := gin.CreateTestContext(rec1)
+	c1.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c1.Request.Header.Set(claudeCodeSessionHeader, "sess-active")
+	handled, _, _, err := runServiceTurnstile(context.Background(), svc, c1, key, toolResultBody, "claude-sonnet-5-5", false, false, 0)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec1.Code, "bound tool_result continuation must not be rejected with 503 on transient gateway_unready")
 
-	// Ordinary continuation without tool_result and non-continuation on an unschedulable Cell must still be rejected.
-	_, err = svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5", Continuation: true}, 911)
-	require.ErrorIs(t, err, ErrCellUnavailable)
-	_, err = svc.boundCell(context.Background(), CellPost{Key: key, Model: "claude-sonnet-5-5"}, 911)
-	require.ErrorIs(t, err, ErrCellUnavailable)
+	// 2. Ordinary continuation without tool_result and non-continuation on an unschedulable Cell must still be rejected with 503.
+	contNoToolBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}`)
+	rec2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(rec2)
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c2.Request.Header.Set(claudeCodeSessionHeader, "sess-active")
+	handled, _, _, _ = runServiceTurnstile(context.Background(), svc, c2, key, contNoToolBody, "claude-sonnet-5-5", false, false, 0)
+	require.True(t, handled)
+	require.Equal(t, http.StatusServiceUnavailable, rec2.Code)
+
+	freshBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"brand new"}]}`)
+	rec3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(rec3)
+	c3.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c3.Request.Header.Set(claudeCodeSessionHeader, "sess-fresh-unready")
+	handled, _, _, _ = runServiceTurnstile(context.Background(), svc, c3, key, freshBody, "claude-sonnet-5-5", false, false, 0)
+	require.True(t, handled)
+	require.Equal(t, http.StatusServiceUnavailable, rec3.Code)
 }
 
 func TestToolGatewaySideRequestHoldLifecycle(t *testing.T) {
@@ -189,9 +181,13 @@ func TestToolGatewaySideRequestHoldLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
+			const groupID int64 = 910
 			acct := newAnthropicAPIKeyAccountForTest()
 			acct.ID = 911
-			acct.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+			acct.Schedulable = true
+			acct.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03", "auth_mode": "env"}
+			acct.AccountGroups = []AccountGroup{{AccountID: 911, GroupID: groupID}}
+
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
@@ -199,28 +195,32 @@ func TestToolGatewaySideRequestHoldLifecycle(t *testing.T) {
 			if tc.fresh {
 				c.Request.Header.Set("X-AGW-Branch", "branch")
 			}
-			pins := &boundCellPinStoreStub{}
-			svc := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+
+			ledger := newServiceTestMemLedger(t, &Group{ID: groupID, Platform: PlatformAnthropic}, acct)
+			if !tc.fresh {
+				ledger.SeedActiveParentHold(groupID, 1, "side-session", acct.ID, false)
+			}
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": {"application/json"}},
 				Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"` + tc.stopReason + `","usage":{"input_tokens":2,"output_tokens":1}}`)),
-			}}}
-			p := &ParsedRequest{
-				Model: "claude-sonnet-5-5",
-				Body:  NewRequestBodyRef([]byte(`{"tools":[],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title?"}]}`)),
-				CellRoute: &CellRoute{post: CellPost{
-					Key: CellSessionKey{ID: "side-session"}, Account: acct.ID, Target: cellTarget(acct), New: tc.fresh, SideRequest: tc.fresh,
-				}},
-			}
-			_, err := svc.Forward(ctx, c, acct, p)
+			}}
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			wireServiceTestTurnstile(svc, ledger, acct)
+
+			body := []byte(`{"tools":[],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title?"}]}`)
+			handled, _, _, err := runServiceTurnstile(ctx, svc, c, &APIKey{ID: 1, UserID: 1, GroupID: new(groupID)}, body, "claude-sonnet-5-5", false, false, 0)
+			require.True(t, handled)
 			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec.Code)
 			if tc.fresh {
-				require.Equal(t, []bool{false}, pins.finished)
-				require.Zero(t, pins.waits)
+				require.Equal(t, "branch", upstream.lastReq.Header.Get("X-AGW-Branch"))
+				require.Zero(t, ledger.TotalActiveHolds())
+				require.Zero(t, ledger.TotalActivePosts())
+				require.Zero(t, ledger.TotalBindings())
 			} else {
-				require.Empty(t, pins.finished)
-				require.Zero(t, pins.waits)
-				require.Equal(t, 1, pins.retained)
+				require.Equal(t, 1, ledger.TotalActiveHolds())
+				require.Zero(t, ledger.TotalActivePosts())
 			}
 		})
 	}

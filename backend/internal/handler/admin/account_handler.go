@@ -755,7 +755,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		if holdSvc, ok := h.adminService.(service.ToolGatewayRunHoldConcurrencyService); ok {
 			if holdCounts, holdErr := holdSvc.GetToolGatewayActiveRunHoldCountMap(c.Request.Context(), toolGatewayAccountIDs); holdErr != nil {
 				slog.Warn("tool_gateway_run_hold_concurrency_batch_failed", "account_count", len(toolGatewayAccountIDs), "error", holdErr)
-			} else if holdCounts != nil {
+			} else {
 				for id, cnt := range holdCounts {
 					concurrencyCounts[id] = cnt
 				}

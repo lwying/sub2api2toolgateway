@@ -68,6 +68,14 @@ func NewHTTPTransport() CellTransportPort {
 	}
 }
 
+// DoIngress executes an outbound Node Ingress HTTP request over the redirect-disabled client.
+func (t *HTTPTransport) DoIngress(_ context.Context, req *http.Request) (*http.Response, error) {
+	if t == nil || t.client == nil {
+		return http.DefaultClient.Do(req)
+	}
+	return t.client.Do(req)
+}
+
 // CallControl sends a typed reverse-control request to Node Admin.
 func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest) (*ControlCallResponse, error) {
 	method := http.MethodPost
@@ -206,9 +214,50 @@ func PreflightFromContext(ctx context.Context) (PreflightVerdict, bool) {
 
 // Gateway implements Turnstile over CellLedgerPort and CellTransportPort.
 type Gateway struct {
-	cfg       *config.Config
-	ledger    CellLedgerPort
-	transport CellTransportPort
+	cfg                  *config.Config
+	ledger               CellLedgerPort
+	transport            CellTransportPort
+	ecosystem            ecosystemTracker
+	modelNotFound        modelNotFoundTracker
+	drainTimeoutOverride time.Duration
+}
+
+// SetDisconnectDrainTimeoutForTest overrides the 90s post-disconnect drain window in tests.
+func (g *Gateway) SetDisconnectDrainTimeoutForTest(d time.Duration) {
+	if g != nil {
+		g.drainTimeoutOverride = d
+	}
+}
+
+// IsModelNotFoundCooledDown reports whether (accountID, model) is within its 5-minute model_not_found cooldown.
+func (g *Gateway) IsModelNotFoundCooledDown(accountID int64, model string, now time.Time) bool {
+	if g == nil {
+		return false
+	}
+	return g.modelNotFound.IsCooledDown(accountID, model, now)
+}
+
+// MarkModelNotFound records a 5-minute model_not_found cooldown for (accountID, model).
+func (g *Gateway) MarkModelNotFound(accountID int64, model string, now time.Time) {
+	if g == nil {
+		return
+	}
+	g.modelNotFound.Mark(accountID, model, now)
+}
+
+// RecordEcosystem records an observed client ecosystem signature for anti-correlation scheduling.
+func (g *Gateway) RecordEcosystem(accountID int64, eco ClientEcosystem, now time.Time) {
+	if g != nil {
+		g.ecosystem.Record(accountID, eco, now)
+	}
+}
+
+// GetEcosystem returns any unexpired recent client ecosystem signature for accountID.
+func (g *Gateway) GetEcosystem(accountID int64, now time.Time) (RecentEcosystem, bool) {
+	if g == nil {
+		return RecentEcosystem{}, false
+	}
+	return g.ecosystem.Get(accountID, now)
 }
 
 // New constructs a Turnstile instance.
@@ -253,11 +302,6 @@ func (g *Gateway) Preflight(ctx context.Context, groupID *int64, sessionID strin
 		Dedicated:             mode == GroupModeDedicated,
 		SuppressWaitHeartbeat: mode != GroupModeOrdinary,
 	}, nil
-}
-
-// HandleSegment is the data-plane Turnstile entry point (wired into GatewayHandler in CAD-T06).
-func (g *Gateway) HandleSegment(_ context.Context, _ SegmentRequest) (bool, *BillingReceipt, error) {
-	return false, nil, nil
 }
 
 // AdmitCell explicitly admits a single ToolGateway Cell account in the ledger.

@@ -45,10 +45,6 @@ func normalizeToolGatewayDottedModelAlias(id string) string {
 	return cellgateway.NormalizeDottedModelAlias(id)
 }
 
-func (a *Account) usesToolGatewaySubscriptionCatalog() bool {
-	return a != nil && a.IsToolGateway() && len(a.GetModelMapping()) == 0
-}
-
 func (a *Account) toolGatewayAuthMode() string {
 	if a == nil {
 		return ""

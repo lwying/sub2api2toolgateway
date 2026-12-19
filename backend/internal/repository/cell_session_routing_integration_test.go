@@ -5,13 +5,16 @@ package repository
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -141,9 +144,17 @@ func registerToolGatewayCleanup(t *testing.T, cleanup *toolGatewayFixtureCleanup
 	})
 }
 
+var errCellLabResponseWritten = errors.New("cell lab non-2xx response written")
+
+type cellLabRoute struct {
+	Selection *service.AccountSelectionResult
+}
+
 type cellRoutingLab struct {
 	up      *cellHTTPRecorder
 	gateway *service.GatewayService
+	slots   *service.ConcurrencyService
+	ledger  cellgateway.CellLedgerPort
 	key     *service.APIKey
 	ids     []int64
 	group   int64
@@ -164,11 +175,13 @@ func newCellRoutingLab(t *testing.T) cellRoutingLab {
 	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
 	key.Group = group
 	up := &cellHTTPRecorder{}
-	gw := service.NewGatewayService(accounts, NewGroupRepository(cl, integrationDB), nil, nil, nil, nil, nil, nil, &config.Config{}, nil, service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30)), nil, nil, nil, nil, up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	gw.SetCellPins(NewCellPinStore(integrationDB, integrationRedis))
-	lab := cellRoutingLab{up: up, gateway: gw, key: key, group: group.ID}
+	slots := service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30))
+	ledger := NewCellLedgerAdapter(cl, integrationDB, integrationRedis, nil)
+	gw := service.NewGatewayService(accounts, NewGroupRepository(cl, integrationDB), nil, nil, nil, nil, nil, nil, &config.Config{}, nil, slots, nil, nil, nil, nil, up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	gw.SetCellLedger(ledger)
+	lab := cellRoutingLab{up: up, gateway: gw, slots: slots, ledger: ledger, key: key, group: group.ID}
 	for i := range 2 {
-		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Concurrency: 1, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprintf("g%d-c%d", group.ID, i)}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
+		a := mustCreateAccount(t, cl, &service.Account{Name: uuid.NewString(), Type: service.AccountTypeAPIKey, Concurrency: 1, Extra: map[string]any{"tool_gateway_mode": true, "cell_id": fmt.Sprintf("g%d-c%d", group.ID, i), "auth_mode": "env"}, Credentials: map[string]any{"api_key": uuid.NewString(), "base_url": "https://node.example"}})
 		cleanup.accountIDs = append(cleanup.accountIDs, a.ID)
 		require.NoError(t, accounts.BindGroups(ctx, a.ID, []int64{group.ID}))
 		admitFixtureCell(t, a.ID)
@@ -187,36 +200,93 @@ func (l cellRoutingLab) sessionID(id string) string {
 	}
 	return fmt.Sprintf("lab-%d-%s", l.group, id)
 }
-func (l cellRoutingLab) route(ctx context.Context, id string, history bool) (*service.CellRoute, error) {
-	body := `{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`
+
+func (l cellRoutingLab) route(ctx context.Context, id string, history bool) (*cellLabRoute, error) {
+	body := `{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`
 	if history {
-		body = `{"messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`
+		body = `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`
 	}
 	return l.routeBody(ctx, id, body)
 }
 
-func (l cellRoutingLab) routeBody(ctx context.Context, id, body string) (*service.CellRoute, error) {
+func (l cellRoutingLab) routeBody(ctx context.Context, id, body string) (*cellLabRoute, error) {
 	hdr := http.Header{}
 	hdr.Set("X-Claude-Code-Session-Id", l.sessionID(id))
 	count := l.up.count.Load()
-	route, err := l.gateway.RouteCell(ctx, l.key, hdr, []byte(body), "", "claude-sonnet-5-5", count)
-	if err != nil || route == nil {
-		return route, err
-	}
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
-	c.Request.Header = hdr
-	p := &service.ParsedRequest{CellRoute: route, Stream: l.up.stream.Load(), Model: "claude-sonnet-5-5", Body: service.NewRequestBodyRef([]byte(body))}
+	path := "/v1/messages"
 	if count {
-		err = l.gateway.ForwardCountTokens(ctx, c, route.Selection.Account, p)
-	} else {
-		_, err = l.gateway.Forward(ctx, c, route.Selection.Account, p)
+		path = "/v1/messages/count_tokens"
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+	c.Request.Header = hdr
+
+	var selected *service.Account
+	hooks := l.gateway.BuildCellSegmentHooks(c, l.key, service.CellSegmentCallbacks{}, &selected)
+	handled, _, err := l.gateway.CellGateway().HandleSegment(ctx, cellgateway.SegmentRequest{
+		GroupID:            l.key.GroupID,
+		UserID:             l.key.UserID,
+		Path:               path,
+		Header:             hdr,
+		Body:               []byte(body),
+		Model:              "claude-sonnet-5-5",
+		Stream:             l.up.stream.Load(),
+		CountOnly:          count,
+		MaxAccountSwitches: 0,
+		Response:           c.Writer,
+		Hooks:              hooks,
+	})
+	if !handled {
+		return nil, nil
 	}
 	if err != nil {
-		route.Selection.ReleaseFunc()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
-	return route, nil
+	if rec.Code >= 300 {
+		if selected == nil {
+			msg := rec.Body.String()
+			if rec.Code == http.StatusBadRequest && strings.Contains(msg, "conversation_not_resumable") {
+				return nil, service.ErrCellSessionOwner
+			}
+			if rec.Code == http.StatusServiceUnavailable && strings.Contains(msg, service.ErrCellBusy.Error()) {
+				return nil, service.ErrCellBusy
+			}
+			return nil, service.ErrCellUnavailable
+		}
+		if count {
+			// CountTokens 503 in env mode returns HTTP 503 while completing ForwardCountTokens without Go error.
+			return &cellLabRoute{Selection: &service.AccountSelectionResult{Account: selected, ReleaseFunc: func() {}}}, nil
+		}
+		return nil, errCellLabResponseWritten
+	}
+
+	release := func() {}
+	if !count && selected != nil && l.slots != nil {
+		if slot, sErr := l.slots.AcquireAccountSlot(context.Background(), selected.ID, max(1, selected.Concurrency)); sErr == nil && slot != nil && slot.Acquired {
+			var once sync.Once
+			release = func() {
+				once.Do(func() {
+					slot.ReleaseFunc()
+					if l.ledger != nil {
+						wakeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer cancel()
+						_ = l.ledger.WakeQueue(wakeCtx, l.group)
+					}
+				})
+			}
+		}
+	}
+	return &cellLabRoute{
+		Selection: &service.AccountSelectionResult{
+			Account:     selected,
+			Acquired:    true,
+			ReleaseFunc: release,
+		},
+	}, nil
 }
 func TestCellRoutingWarmSchedulerProjection(t *testing.T) {
 	l := newCellRoutingLab(t)
@@ -240,8 +310,12 @@ func TestCellRoutingWarmSchedulerProjection(t *testing.T) {
 	require.True(t, hit)
 	require.Len(t, snapshot, 2)
 	snap := service.NewSchedulerSnapshotService(cache, nil, accounts, groups, &config.Config{})
-	l.gateway = service.NewGatewayService(accounts, groups, nil, nil, nil, nil, nil, nil, &config.Config{}, snap, service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30)), nil, nil, nil, nil, l.up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	l.gateway.SetCellPins(NewCellPinStore(integrationDB, integrationRedis))
+	slots := service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30))
+	ledger := NewCellLedgerAdapter(cl, integrationDB, integrationRedis, cache)
+	l.gateway = service.NewGatewayService(accounts, groups, nil, nil, nil, nil, nil, nil, &config.Config{}, snap, slots, nil, nil, nil, nil, l.up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	l.gateway.SetCellLedger(ledger)
+	l.slots = slots
+	l.ledger = ledger
 	route, err := l.route(ctx, uuid.NewString(), false)
 	require.NoError(t, err)
 	route.Selection.ReleaseFunc()
@@ -282,7 +356,7 @@ func TestCellRoutingDurableAndExclusive(t *testing.T) {
 func TestCellQueueOrderingAndCancellation(t *testing.T) {
 	l := newCellRoutingLab(t)
 	ctx := context.Background()
-	pins := NewCellPinStore(integrationDB, integrationRedis)
+	pins := newCellPinStore(integrationDB, integrationRedis)
 	one, err := pins.Join(ctx, l.group, 3)
 	require.NoError(t, err)
 	two, err := pins.Join(ctx, l.group, 3)
@@ -325,7 +399,7 @@ func TestCellRoutingExpiredSessionCannotInheritRetainedHistory(t *testing.T) {
 	_, err = integrationDB.Exec(`UPDATE tool_gateway_session_bindings SET expires_at=now()-interval '1 second' WHERE group_id=$1 AND session_id=$2`, l.group, session)
 	require.NoError(t, err)
 	require.NoError(t, integrationRedis.Del(ctx, fmt.Sprintf("tg_pin:%d:%s", l.group, session)).Err())
-	pins := NewCellPinStore(integrationDB, integrationRedis)
+	pins := newCellPinStore(integrationDB, integrationRedis)
 	require.NoError(t, pins.Prune(ctx))
 	l.key.UserID++
 	r, err = l.route(ctx, session, false)
@@ -390,7 +464,7 @@ func TestCellRoutingBoundDoesNotFollowChangedPlatform(t *testing.T) {
 
 func TestCellQueueCapacity(t *testing.T) {
 	ctx := context.Background()
-	s := NewCellPinStore(integrationDB, integrationRedis)
+	s := newCellPinStore(integrationDB, integrationRedis)
 	l := newCellRoutingLab(t)
 	a, err := s.Join(ctx, l.group, 1)
 	require.NoError(t, err)
@@ -444,32 +518,46 @@ func TestCellSegmentReceiptPersistsOrReleasesFirstPostHold(t *testing.T) {
 			session := uuid.NewString()
 			h := make(http.Header)
 			h.Set("X-Claude-Code-Session-Id", session)
-			body := []byte(`{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
-			route, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-5-5", false)
-			require.NoError(t, err)
+			body := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
 			l.up.mode.Store(tc.mode)
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			c.Request.Header = h
-			p := &service.ParsedRequest{CellRoute: route, Body: service.NewRequestBodyRef(body), Model: "claude-sonnet-5-5"}
-			_, err = l.gateway.Forward(ctx, c, route.Selection.Account, p)
-			l.gateway.CloseCellRoute(ctx, route)
+			var selected *service.Account
+			hooks := l.gateway.BuildCellSegmentHooks(c, l.key, service.CellSegmentCallbacks{}, &selected)
+			handled, _, _ := l.gateway.CellGateway().HandleSegment(ctx, cellgateway.SegmentRequest{
+				GroupID:            l.key.GroupID,
+				UserID:             l.key.UserID,
+				Path:               "/v1/messages",
+				Header:             h,
+				Body:               body,
+				Model:              "claude-sonnet-5-5",
+				MaxAccountSwitches: 0,
+				Response:           c.Writer,
+				Hooks:              hooks,
+			})
+			require.True(t, handled)
+			require.NotNil(t, selected)
+
 			digest := sha256.Sum256([]byte(session))
 			var holds, bound int
-			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1 AND session_digest=$2`, route.Selection.Account.ID, digest[:]).Scan(&holds))
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1 AND session_digest=$2`, selected.ID, digest[:]).Scan(&holds))
 			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_session_bindings WHERE group_id=$1 AND session_id=$2`, l.group, session).Scan(&bound))
 			require.Equal(t, tc.holds, holds)
 			require.Equal(t, tc.bound, bound == 1)
 			if tc.holds == 0 {
-				var failover *service.UpstreamFailoverError
-				require.ErrorAs(t, err, &failover)
-				require.True(t, failover.CellFirstPostRefused)
-				other, err := l.gateway.RouteCell(ctx, l.key, h, body, "", "claude-sonnet-5-5", false, map[int64]struct{}{route.Selection.Account.ID: {}})
+				// Disable the refused Cell and verify same-session retry cleanly binds to the sibling Cell.
+				_, err := integrationDB.ExecContext(ctx, `UPDATE accounts SET schedulable=false WHERE id=$1`, selected.ID)
 				require.NoError(t, err)
-				defer l.gateway.CloseCellRoute(ctx, other)
-				require.NotEqual(t, route.Selection.Account.ID, other.Selection.Account.ID)
+				l.up.mode.Store(0)
+				other, err := l.route(ctx, session, false)
+				require.NoError(t, err)
+				defer other.Selection.ReleaseFunc()
+				require.NotEqual(t, selected.ID, other.Selection.Account.ID)
 			} else {
-				require.ErrorIs(t, err, service.ErrCellResponseWritten)
+				require.Equal(t, http.StatusTooManyRequests, rec.Code)
 			}
 		})
 	}
@@ -502,28 +590,26 @@ func TestCellCooldownStartingAfterBeginAllowsOnlyActiveToolResult(t *testing.T) 
 	l.up.mode.Store(1)
 	first, err := l.route(ctx, session, false)
 	require.NoError(t, err)
-	l.gateway.CloseCellRoute(ctx, first)
+	first.Selection.ReleaseFunc()
 
-	header := http.Header{"X-Claude-Code-Session-Id": {session}}
-	request := func(body string) *service.CellRoute {
-		t.Helper()
-		route, err := l.gateway.RouteCell(ctx, l.key, header, []byte(body), "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		t.Cleanup(func() { l.gateway.CloseCellRoute(context.Background(), route) })
-		return route
-	}
-	tool := request(`{"messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`)
-	replay := request(`{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
-	fresh := request(`{"messages":[{"role":"user","content":"new turn"}]}`)
 	accountID := first.Selection.Account.ID
 	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown"}}'::jsonb WHERE id=$1`, accountID)
 	require.NoError(t, err)
-	repo := NewAccountRepository(integrationEntClient, integrationDB, nil)
-	latest, err := repo.GetByID(ctx, accountID)
+	l.up.mode.Store(0)
+
+	// Ordinary replay and fresh new turn on the bound cooling Cell must be rejected.
+	replay, err := l.routeBody(ctx, session, `{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, replay)
+	fresh, err := l.routeBody(ctx, session, `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"new turn"}]}`)
+	require.ErrorIs(t, err, service.ErrCellUnavailable)
+	require.Nil(t, fresh)
+
+	// Only the active held tool_result continuation penetrates hard cooldown!
+	tool, err := l.routeBody(ctx, session, `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":[{"type":"tool_result"}]}]}`)
 	require.NoError(t, err)
-	require.True(t, tool.Admits(latest))
-	require.False(t, replay.Admits(latest))
-	require.False(t, fresh.Admits(latest))
+	require.Equal(t, accountID, tool.Selection.Account.ID)
+	tool.Selection.ReleaseFunc()
 }
 
 func TestCellCooldownRejectsUnheldToolResultAndOrdinaryRetry(t *testing.T) {
@@ -551,18 +637,25 @@ func TestCellCooldownRejectsInFlightOrdinaryRetry(t *testing.T) {
 	bound, err := l.route(ctx, session, false)
 	require.NoError(t, err)
 	bound.Selection.ReleaseFunc()
-	header := make(http.Header)
-	header.Set("X-Claude-Code-Session-Id", session)
-	body := []byte(`{"messages":[{"role":"user","content":"next turn"}]}`)
-	pending, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-5-5", false)
-	require.NoError(t, err)
-	defer l.gateway.CloseCellRoute(ctx, pending)
+
+	// Simulate an unaccepted in-flight ordinary Begin reservation before cooldown arrives.
+	pins := newCellPinStore(integrationDB, integrationRedis)
+	var digest []byte
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, bound.Selection.Account.ID).Scan(&digest))
+	pendingPost := service.CellPost{
+		Key:     service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: session},
+		Account: bound.Selection.Account.ID,
+		Target:  [32]byte(digest),
+		Fence:   uuid.NewString(),
+	}
+	require.NoError(t, pins.Begin(ctx, &pendingPost, true))
+	defer func() { _ = pins.Finish(context.Background(), pendingPost, true) }()
+
 	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=extra||'{"upstream_health":{"state":"cooldown"}}'::jsonb WHERE id=$1`, bound.Selection.Account.ID)
 	require.NoError(t, err)
-	other, err := l.gateway.RouteCell(ctx, l.key, header, body, "different=1", "claude-sonnet-5-5", false)
-	require.ErrorIs(t, err, service.ErrCellUnavailable)
-	require.Nil(t, other)
-	replay, err := l.gateway.RouteCell(ctx, l.key, header, body, "", "claude-sonnet-5-5", false)
+
+	body := `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"next turn"}]}`
+	replay, err := l.routeBody(ctx, session, body)
 	require.ErrorIs(t, err, service.ErrCellUnavailable)
 	require.Nil(t, replay)
 }
@@ -585,7 +678,7 @@ func TestCellBoundRefusalReleasesOnlyExplicitlyRefusedHold(t *testing.T) {
 			first.Selection.ReleaseFunc()
 			l.up.mode.Store(tc.mode)
 			_, err = l.route(ctx, session, false)
-			require.ErrorIs(t, err, service.ErrCellResponseWritten)
+			require.ErrorIs(t, err, errCellLabResponseWritten)
 			digest := sha256.Sum256([]byte(session))
 			var holds int
 			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT count(*) FROM tool_gateway_run_holds

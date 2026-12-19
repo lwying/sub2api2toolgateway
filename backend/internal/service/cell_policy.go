@@ -73,10 +73,6 @@ func extraBoolValue(extra map[string]any, key string) bool {
 	return cellgateway.ExtraBool(extra, key)
 }
 
-func extraFloatValue(extra map[string]any, keys ...string) (float64, bool) {
-	return cellgateway.ExtraFloat(extra, keys...)
-}
-
 func toFloat64Value(raw any) (float64, bool) {
 	return cellgateway.ToFloat64(raw)
 }
@@ -138,13 +134,6 @@ func (a *Account) IsCellLoginSubjectActive() bool {
 		return false
 	}
 	return a.CellSubjectHash() != ""
-}
-
-func (a *Account) cellStickySeed() string {
-	if a == nil {
-		return "cell"
-	}
-	return cellgateway.StickySeed(a.ID, a.Extra)
 }
 
 // ResolveCellStickyPolicy splits into the two explicit B4 queries:

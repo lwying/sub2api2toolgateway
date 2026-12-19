@@ -57,7 +57,7 @@ func NewPostgresRedisCellLedgerAdapter(
 		db:       sqlDB,
 		redis:    rdb,
 		accounts: accRepo,
-		pins:     &cellPinStore{db: sqlDB, redis: rdb},
+		pins:     newCellPinStore(sqlDB, rdb),
 	}
 }
 

@@ -42,7 +42,7 @@ func TestCellBeginMaxMainSessions(t *testing.T) {
 			require.NoError(t, err)
 			var target []byte
 			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, account).Scan(&target))
-			pins := NewCellPinStore(integrationDB, integrationRedis)
+			pins := newCellPinStore(integrationDB, integrationRedis)
 			newPost := func() *service.CellPost {
 				return &service.CellPost{
 					Key:     service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()},
@@ -103,7 +103,7 @@ func TestCellHoldSurvivesToolWaitAndDisconnect(t *testing.T) {
 			// An overlapping refusal and an unknown transport outcome must not free this Run.
 			l.up.mode.Store(4)
 			_, err = l.route(ctx, session, true)
-			require.ErrorIs(t, err, service.ErrCellResponseWritten)
+			require.ErrorIs(t, err, errCellLabResponseWritten)
 			expectBusy()
 
 			l.up.mode.Store(0)
@@ -137,13 +137,13 @@ func TestCellStatelessSideRequestsDoNotClaimOrReleaseMainRun(t *testing.T) {
 	l.up.mode.Store(1) // Leave the main Run waiting for a tool result.
 	route, err := l.route(ctx, main, false)
 	require.NoError(t, err)
-	l.gateway.CloseCellRoute(ctx, route)
+	defer route.Selection.ReleaseFunc()
 	mainAccount := route.Selection.Account.ID
 
 	l.up.mode.Store(0)
 	route, err = l.routeBody(ctx, main, sideBody)
 	require.NoError(t, err)
-	l.gateway.CloseCellRoute(ctx, route)
+	route.Selection.ReleaseFunc()
 	require.Equal(t, mainAccount, route.Selection.Account.ID)
 
 	ledger := func(id string) []int {
@@ -161,10 +161,10 @@ func TestCellStatelessSideRequestsDoNotClaimOrReleaseMainRun(t *testing.T) {
 	side := uuid.NewString()
 	route, err = l.routeBody(ctx, side, sideBody)
 	require.NoError(t, err)
-	l.gateway.CloseCellRoute(ctx, route)
+	route.Selection.ReleaseFunc()
 	require.NotEqual(t, mainAccount, route.Selection.Account.ID, "the main Run still occupies its Cell")
 	require.Equal(t, []int{0, 0, 0, 0}, ledger(side))
-	pins := NewCellPinStore(integrationDB, integrationRedis)
+	pins := newCellPinStore(integrationDB, integrationRedis)
 	winner, err := pins.Lookup(ctx, service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: side})
 	require.NoError(t, err)
 	require.Zero(t, winner)
@@ -183,7 +183,7 @@ func TestCellAccepted429ReplayReleasesRunHold(t *testing.T) {
 	digest := sha256.Sum256([]byte(id))
 	l.up.mode.Store(6) // 429 with a trusted accepted receipt.
 	_, err := l.route(ctx, id, false)
-	require.ErrorIs(t, err, service.ErrCellResponseWritten)
+	require.ErrorIs(t, err, errCellLabResponseWritten)
 	var account int64
 	var accepted bool
 	var interimPosts int
@@ -195,7 +195,7 @@ func TestCellAccepted429ReplayReleasesRunHold(t *testing.T) {
 	l.up.mode.Store(0)
 	route, err := l.route(ctx, id, false)
 	require.NoError(t, err)
-	l.gateway.CloseCellRoute(ctx, route)
+	route.Selection.ReleaseFunc()
 	require.Equal(t, account, route.Selection.Account.ID)
 	var holds, posts int
 	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT
@@ -213,12 +213,12 @@ func TestCellSideRequestWaitsForPendingSessionBinding(t *testing.T) {
 	ac := l.ids[0]
 	var digest []byte
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, ac).Scan(&digest))
-	pins := NewCellPinStore(integrationDB, integrationRedis)
+	pins := newCellPinStore(integrationDB, integrationRedis)
 	post := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: ac, Target: [32]byte(digest), Fence: uuid.NewString(), New: true}
 	require.NoError(t, pins.Begin(ctx, &post, false))
 
 	type result struct {
-		route *service.CellRoute
+		route *cellLabRoute
 		err   error
 	}
 	done := make(chan result, 1)
@@ -228,7 +228,9 @@ func TestCellSideRequestWaitsForPendingSessionBinding(t *testing.T) {
 	}()
 	select {
 	case res := <-done:
-		l.gateway.CloseCellRoute(ctx, res.route)
+		if res.route != nil {
+			res.route.Selection.ReleaseFunc()
+		}
 		t.Fatalf("side request returned before binding was confirmed: %v", res.err)
 	case <-time.After(150 * time.Millisecond):
 	}
@@ -236,14 +238,14 @@ func TestCellSideRequestWaitsForPendingSessionBinding(t *testing.T) {
 	defer stopOther()
 	other, err := l.route(otherCtx, uuid.NewString(), false)
 	require.NoError(t, err, "an unrelated request can still use the idle Cell")
-	l.gateway.CloseCellRoute(otherCtx, other)
+	other.Selection.ReleaseFunc()
 	require.NotEqual(t, ac, other.Selection.Account.ID)
 	require.NoError(t, pins.Accept(ctx, post))
 	require.NoError(t, pins.ToolWait(ctx, post))
 	require.NoError(t, pins.Wake(ctx, l.group))
 	res := <-done
 	require.NoError(t, res.err)
-	l.gateway.CloseCellRoute(ctx, res.route)
+	res.route.Selection.ReleaseFunc()
 	require.Equal(t, ac, res.route.Selection.Account.ID)
 }
 
@@ -265,7 +267,7 @@ func TestCellFirstCount503DoesNotClaimOwnership(t *testing.T) {
 	l.up.mode.Store(0)
 	first, err := l.route(ctx, id, false)
 	require.NoError(t, err)
-	l.gateway.CloseCellRoute(ctx, first)
+	first.Selection.ReleaseFunc()
 }
 
 func TestCellUnconfirmedAndMixedGroup(t *testing.T) {
@@ -332,7 +334,7 @@ func TestCellRejectedOverlapPreservesAcceptedResponse(t *testing.T) {
 	r, err := l.route(ctx, id, false)
 	require.NoError(t, err)
 	r.Selection.ReleaseFunc()
-	s := NewCellPinStore(integrationDB, integrationRedis)
+	s := newCellPinStore(integrationDB, integrationRedis)
 	var digest []byte
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&digest))
 	a := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: r.Selection.Account.ID, Target: [32]byte(digest), Fence: uuid.NewString()}
@@ -356,7 +358,7 @@ func TestCellTerminalDoesNotDiscardAnUnresolvedPOST(t *testing.T) {
 	r, err := l.route(ctx, id, false)
 	require.NoError(t, err)
 	r.Selection.ReleaseFunc()
-	s := NewCellPinStore(integrationDB, integrationRedis)
+	s := newCellPinStore(integrationDB, integrationRedis)
 	var target []byte
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&target))
 	earlier := service.CellPost{Key: service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}, Account: r.Selection.Account.ID, Target: [32]byte(target), Fence: uuid.NewString()}
@@ -383,7 +385,7 @@ func TestCellStaleResponseCannotClearNewHold(t *testing.T) {
 	r, err := l.route(ctx, id, false)
 	require.NoError(t, err)
 	r.Selection.ReleaseFunc()
-	s := NewCellPinStore(integrationDB, integrationRedis)
+	s := newCellPinStore(integrationDB, integrationRedis)
 	k := service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: id}
 	var target []byte
 	require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, r.Selection.Account.ID).Scan(&target))

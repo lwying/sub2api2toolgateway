@@ -318,6 +318,10 @@ func TestClassifyNoAccountError_GPT55Retirement(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, cls.Status, "a temporarily unavailable API pool is not a retirement error")
 }
 
+func modelListingSource(platform string, availableModels, fallbackModels []string) []string {
+	return modelListingSourceWithAuthority(platform, availableModels, fallbackModels, false)
+}
+
 func TestGPT55RetirementEmptyListingDoesNotUseDefaults(t *testing.T) {
 	require.Empty(t, modelListingSource(service.PlatformOpenAI, []string{}, []string{"gpt-5.5"}))
 	require.Equal(t, []string{"gpt-5.5"}, modelListingSource(service.PlatformOpenAI, nil, []string{"gpt-5.5"}))

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -24,10 +23,6 @@ type CellControlAdminService interface {
 	InspectCellResetCredits(ctx context.Context, id int64) (map[string]any, bool, error)
 	RedeemCellResetCredit(ctx context.Context, id int64, key cellgateway.IdempotencyKey) (map[string]any, bool, error)
 	ClearCellUpstreamState(ctx context.Context, id int64) (bool, error)
-}
-
-func parseCellControlOrigin(raw string) (*url.URL, error) {
-	return cellgateway.ParseControlOrigin(raw)
 }
 
 func (a *Account) hasCellControl() bool {

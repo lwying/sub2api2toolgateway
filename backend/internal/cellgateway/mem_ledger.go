@@ -253,6 +253,118 @@ func (m *MemCellLedgerAdapter) InspectBinding(groupID int64, sessionID string) (
 	return b.AccountID, true
 }
 
+// SyncAccountState refreshes an existing account's mutable fields in memory without altering admission digests.
+func (m *MemCellLedgerAdapter) SyncAccountState(acc CellAccount) {
+	if m == nil || acc.ID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.accounts[acc.ID]; ok {
+		cp := cloneCellAccount(&acc)
+		if len(cp.GroupIDs) == 0 && len(existing.GroupIDs) > 0 {
+			cp.GroupIDs = append([]int64(nil), existing.GroupIDs...)
+		}
+		m.accounts[acc.ID] = cp
+	}
+}
+
+// SeedSessionOwner records sessionID ownership for userID in memory.
+func (m *MemCellLedgerAdapter) SeedSessionOwner(sessionID string, userID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := sha256.Sum256([]byte(sessionID))
+	m.owners[d] = userID
+}
+
+// SeedSessionBinding writes a 30d sticky session binding and owner record in memory.
+func (m *MemCellLedgerAdapter) SeedSessionBinding(groupID, userID int64, sessionID string, accountID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	var target [32]byte
+	if acc, ok := m.accounts[accountID]; ok {
+		target = acc.TargetDigest()
+	}
+	d := sha256.Sum256([]byte(sessionID))
+	m.owners[d] = userID
+	m.bindings[memBindingKey(groupID, sessionID)] = &memSessionBinding{
+		GroupID:   groupID,
+		SessionID: sessionID,
+		UserID:    userID,
+		AccountID: accountID,
+		Target:    target,
+		ExpiresAt: now.Add(memBindingTTL),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+}
+
+// SeedActiveParentHold seeds both a 30d sticky binding and a confirmed non-provisional active run_hold.
+func (m *MemCellLedgerAdapter) SeedActiveParentHold(groupID, userID int64, sessionID string, accountID int64, toolWait bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	var target [32]byte
+	if acc, ok := m.accounts[accountID]; ok {
+		target = acc.TargetDigest()
+	}
+	d := sha256.Sum256([]byte(sessionID))
+	m.owners[d] = userID
+	m.bindings[memBindingKey(groupID, sessionID)] = &memSessionBinding{
+		GroupID:   groupID,
+		SessionID: sessionID,
+		UserID:    userID,
+		AccountID: accountID,
+		Target:    target,
+		ExpiresAt: now.Add(memBindingTTL),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	m.holds[memHoldKey(accountID, d)] = &memRunHold{
+		AccountID:     accountID,
+		Target:        target,
+		GroupID:       groupID,
+		UserID:        userID,
+		SessionDigest: d,
+		Fence:         NewFenceUUID(),
+		FreshHold:     true,
+		Provisional:   false,
+		AcceptedOrder: 1,
+		TerminalSeen:  false,
+		ToolWait:      toolWait,
+		UpdatedAt:     now,
+	}
+}
+
+// TotalActiveHolds returns the total count of active run_holds across all accounts.
+func (m *MemCellLedgerAdapter) TotalActiveHolds() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.holds)
+}
+
+// TotalActivePosts returns the total count of active run_posts across all accounts.
+func (m *MemCellLedgerAdapter) TotalActivePosts() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.posts)
+}
+
+// TotalBindings returns the total count of unexpired 30d session bindings.
+func (m *MemCellLedgerAdapter) TotalBindings() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	n := 0
+	for _, b := range m.bindings {
+		if b.ExpiresAt.After(now) {
+			n++
+		}
+	}
+	return n
+}
+
 func memHoldKey(accountID int64, sessionDigest [32]byte) string {
 	return fmt.Sprintf("%d:%x", accountID, sessionDigest)
 }

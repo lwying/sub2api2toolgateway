@@ -3,7 +3,6 @@
 package handler
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -11,39 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
-
-type missingCellPin struct{ service.CellPinStore }
-
-func (missingCellPin) GroupMode(context.Context, int64, string) (service.CellGroupMode, error) {
-	return service.CellGroupDedicated, nil
-}
-func (missingCellPin) Lookup(context.Context, service.CellSessionKey) (int64, error) { return 0, nil }
-
-func (missingCellPin) CellIDs(context.Context, int64) ([]int64, error) { return nil, nil }
-
-type sideRequestPin struct {
-	recordingCellPinStore
-	foreignOwner bool
-}
-
-func (p *sideRequestPin) Lookup(ctx context.Context, key service.CellSessionKey) (int64, error) {
-	if p.foreignOwner {
-		return 0, service.ErrCellSessionOwner
-	}
-	return p.recordingCellPinStore.Lookup(ctx, key)
-}
-
-func (p *sideRequestPin) Accept(ctx context.Context, post service.CellPost) error {
-	if post.New && post.SideRequest {
-		return nil
-	}
-	return p.recordingCellPinStore.Accept(ctx, post)
-}
 
 func TestCellRouterRoutesOnlyEligibleUnownedSideRequests(t *testing.T) {
 	const history = `[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"suggest a title"}]`
@@ -77,8 +48,9 @@ func TestCellRouterRoutesOnlyEligibleUnownedSideRequests(t *testing.T) {
 				require.Equal(t, body, string(got))
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}`))}, nil
 			})
-			pins := &sideRequestPin{foreignOwner: tc.foreignOwner}
-			f.handler.gatewayService.SetCellPins(pins)
+			if tc.foreignOwner {
+				f.ledger.SeedSessionOwner("s3-session", f.key.UserID+777)
+			}
 			w := f.post(tc.path, body)
 			require.Equal(t, tc.status, w.Code, w.Body.String())
 			if tc.status == http.StatusBadRequest {
@@ -86,18 +58,12 @@ func TestCellRouterRoutesOnlyEligibleUnownedSideRequests(t *testing.T) {
 				require.Zero(t, calls)
 			} else {
 				require.Equal(t, 1, calls)
-				require.Zero(t, pins.boundAccount)
-				require.Equal(t, 1, pins.finishes)
-				require.Zero(t, pins.toolWaits)
+				require.Zero(t, f.ledger.TotalBindings())
+				require.Zero(t, f.ledger.TotalActiveHolds())
+				require.Zero(t, f.ledger.TotalActivePosts())
 			}
 		})
 	}
-}
-
-type ordinaryCellGroup struct{ missingCellPin }
-
-func (ordinaryCellGroup) GroupMode(context.Context, int64, string) (service.CellGroupMode, error) {
-	return service.CellGroupOrdinary, nil
 }
 
 // A legacy selection may resolve to a Cell after a group fallback or concurrent
@@ -110,7 +76,13 @@ func TestCellRouterDeclinesLegacyCellSelection(t *testing.T) {
 				calls++
 				return nil, errors.New("unexpected cell dispatch")
 			})
-			f.handler.gatewayService.SetCellPins(ordinaryCellGroup{})
+			// Configure an empty ordinary ledger so Turnstile declines handling (GroupModeOrdinary),
+			// causing the request to fall through into the ordinary multi-platform loop where
+			// the leaked ToolGateway account in SchedulerSnapshot must be fail-closed with 503.
+			emptyLedger := cellgateway.NewMemCellLedgerAdapter()
+			f.handler.gatewayService.SetCellLedger(emptyLedger)
+			f.handler.SetCellGateway(cellgateway.New(f.handler.cfg, emptyLedger, nil))
+			f.ledger = nil
 			w := f.post(path, cellRequest)
 			require.Equal(t, http.StatusServiceUnavailable, w.Code)
 			require.Zero(t, calls)
@@ -124,7 +96,6 @@ func TestCellRouterRejectsUnownedHistoryBeforeForward(t *testing.T) {
 		t.Fatal("no Cell may receive the history")
 		return nil, nil
 	})
-	f.handler.gatewayService.SetCellPins(missingCellPin{})
 	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
 		for _, tc := range []struct{ id, reason string }{{"", "invalid_request_error"}, {"valid-session", "conversation_not_resumable"}} {
 			w := httptest.NewRecorder()

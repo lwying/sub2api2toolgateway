@@ -2,21 +2,11 @@ package service
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
-	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/secretbox"
 )
-
-func cellKeyCipher(cfg *config.Config) (SecretEncryptor, error) {
-	if cfg == nil || !cfg.Totp.EncryptionKeyConfigured {
-		return nil, errors.New("persistent encryption key required for ToolGateway credentials")
-	}
-	return secretbox.New(cfg.Totp.EncryptionKey)
-}
 
 // ToolGatewaySyncService exposes idempotent batch Cell import and status sync
 // without expanding unrelated AdminService test stubs.
@@ -88,10 +78,6 @@ type ToolGatewaySyncResult struct {
 	Updated int                         `json:"updated"`
 	Skipped int                         `json:"skipped"`
 	Items   []ToolGatewaySyncItemResult `json:"items"`
-}
-
-func validateToolGatewaySyncIdentifier(field, raw string) (string, error) {
-	return cellgateway.ValidateSyncIdentifier(field, raw)
 }
 
 func CellTargetDigest(origin, id, key string) string {

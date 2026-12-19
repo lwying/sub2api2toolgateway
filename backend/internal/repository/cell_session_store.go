@@ -20,7 +20,7 @@ type cellPinStore struct {
 	redis *redis.Client
 }
 
-func NewCellPinStore(db *sql.DB, rdb *redis.Client) service.CellPinStore {
+func newCellPinStore(db *sql.DB, rdb *redis.Client) *cellPinStore {
 	return &cellPinStore{db, rdb}
 }
 func pinKey(k service.CellSessionKey) string {

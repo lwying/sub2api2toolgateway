@@ -416,8 +416,6 @@ func TestToolGatewayFirstTurnFailoverExhaustedPreservesStatusAndHeaders(t *testi
 						Body:       io.NopCloser(strings.NewReader(fc.upstreamBody)),
 					}, nil
 				})
-				pins := newStatefulCellPinStore(f.account.ID)
-				f.handler.gatewayService.SetCellPins(pins)
 
 				w := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(w)
@@ -448,9 +446,9 @@ func TestToolGatewayFirstTurnFailoverExhaustedPreservesStatusAndHeaders(t *testi
 					require.Equal(t, fc.wantRetryAfter, w.Header().Get("Retry-After"))
 				}
 				// Provisional hold/post released cleanly and never pinned.
-				require.Empty(t, pins.bindings)
-				require.Empty(t, pins.posts)
-				require.Empty(t, pins.holds)
+				require.Zero(t, f.ledger.TotalBindings())
+				require.Zero(t, f.ledger.TotalActivePosts())
+				require.Zero(t, f.ledger.TotalActiveHolds())
 				// Ops recorded failover event with real status & op ID.
 				require.Equal(t, fc.upstreamStatus, c.GetInt(service.OpsUpstreamStatusCodeKey))
 				rawEvents, ok := c.Get(service.OpsUpstreamErrorsKey)

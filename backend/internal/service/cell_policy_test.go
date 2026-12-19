@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -16,8 +18,93 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+const (
+	cellRecentEcosystemTTL        = 2 * time.Hour
+	cellRecentEcosystemMaxEntries = 4096
+)
+
+type cellEcosystemTracker struct {
+	mu      sync.RWMutex
+	entries map[int64]CellRecentEcosystem
+}
+
+func (t *cellEcosystemTracker) Get(accountID int64, now time.Time) (CellRecentEcosystem, bool) {
+	if t == nil || accountID <= 0 {
+		return CellRecentEcosystem{}, false
+	}
+	t.mu.RLock()
+	entry, ok := t.entries[accountID]
+	t.mu.RUnlock()
+	if !ok {
+		return CellRecentEcosystem{}, false
+	}
+	if !entry.LastActiveAt.IsZero() && now.Sub(entry.LastActiveAt) > cellRecentEcosystemTTL {
+		return CellRecentEcosystem{}, false
+	}
+	return entry, true
+}
+
+func (t *cellEcosystemTracker) Record(accountID int64, eco CellClientEcosystem, now time.Time) {
+	if t == nil || accountID <= 0 {
+		return
+	}
+	eco.OS = normalizeCellClientOS(string(eco.OS))
+	switch strings.ToLower(strings.TrimSpace(string(eco.Surface))) {
+	case "desktop":
+		eco.Surface = CellClientSurfaceDesktop
+	case "cli":
+		eco.Surface = CellClientSurfaceCLI
+	default:
+		eco.Surface = CellClientSurfaceAPI
+	}
+	if eco.OS == CellClientOSUnknown && eco.Surface == CellClientSurfaceAPI {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[int64]CellRecentEcosystem)
+	}
+	next := CellRecentEcosystem{
+		LastClientOS:      eco.OS,
+		LastClientSurface: eco.Surface,
+		LastActiveAt:      now,
+	}
+	if existing, ok := t.entries[accountID]; ok && now.Sub(existing.LastActiveAt) <= cellRecentEcosystemTTL {
+		if next.LastClientOS == CellClientOSUnknown && existing.LastClientOS != CellClientOSUnknown {
+			next.LastClientOS = existing.LastClientOS
+		}
+	} else if len(t.entries) >= cellRecentEcosystemMaxEntries {
+		for id, entry := range t.entries {
+			if now.Sub(entry.LastActiveAt) > cellRecentEcosystemTTL {
+				delete(t.entries, id)
+			}
+		}
+		if len(t.entries) >= cellRecentEcosystemMaxEntries {
+			var oldestID int64
+			var oldestAt time.Time
+			first := true
+			for id, entry := range t.entries {
+				if first || entry.LastActiveAt.Before(oldestAt) {
+					oldestID = id
+					oldestAt = entry.LastActiveAt
+					first = false
+				}
+			}
+			if !first {
+				delete(t.entries, oldestID)
+			}
+		}
+	}
+	t.entries[accountID] = next
+}
 
 func TestNormalizeCellSubjectHash(t *testing.T) {
 	validLower := strings.Repeat("a1", 32)
@@ -188,47 +275,71 @@ func TestCellStickyOnlyConfigurableThresholdHysteresisAndResetJitter(t *testing.
 	})
 }
 
-type affinityTestPins struct {
-	cellRouteTestPins
+type policyTestLedger struct {
+	*cellgateway.MemCellLedgerAdapter
 	mu          sync.Mutex
 	affinity    map[string][]int64
-	affinityErr error
-	activity    map[int64]CellActivitySnapshot
-	activityErr error
-	beginErr    func(CellPost) error
+	activity    map[int64]cellgateway.ActivitySnapshot
+	snapshotErr error
+	leaseErr    func(cellgateway.CellPost) error
 }
 
-func (p *affinityTestPins) TenantAffinityCells(_ context.Context, groupID, userID int64) ([]int64, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.affinityErr != nil {
-		return nil, p.affinityErr
+func (l *policyTestLedger) SnapshotFleet(ctx context.Context, req cellgateway.FleetSnapshotRequest) (*cellgateway.FleetSnapshot, error) {
+	l.mu.Lock()
+	sErr := l.snapshotErr
+	l.mu.Unlock()
+	if sErr != nil {
+		return nil, sErr
 	}
-	return append([]int64(nil), p.affinity[fmt.Sprintf("%d:%d", groupID, userID)]...), nil
-}
-
-func (p *affinityTestPins) CellActivitySnapshots(_ context.Context, _ int64, accountIDs []int64) (map[int64]CellActivitySnapshot, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.activityErr != nil {
-		return nil, p.activityErr
+	snap, err := l.MemCellLedgerAdapter.SnapshotFleet(ctx, req)
+	if err != nil {
+		return nil, err
 	}
-	out := make(map[int64]CellActivitySnapshot, len(accountIDs))
-	for _, id := range accountIDs {
-		if snap, ok := p.activity[id]; ok {
-			out[id] = snap
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.affinity != nil {
+		if ids, ok := l.affinity[fmt.Sprintf("%d:%d", req.GroupID, req.UserID)]; ok {
+			snap.TenantAffinity = append([]int64(nil), ids...)
 		}
 	}
-	return out, nil
+	if l.activity != nil {
+		for id, act := range l.activity {
+			snap.Activity[id] = act
+		}
+	}
+	return snap, nil
 }
 
-func (p *affinityTestPins) Begin(ctx context.Context, post *CellPost, bound bool) error {
-	if p.beginErr != nil {
-		if err := p.beginErr(*post); err != nil {
+func (l *policyTestLedger) SelectAndLease(
+	ctx context.Context,
+	req cellgateway.LeaseRequest,
+	fn func(ctx context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error),
+) error {
+	l.mu.Lock()
+	errFn := l.leaseErr
+	l.mu.Unlock()
+	if errFn != nil {
+		if err := errFn(req.Post); err != nil {
 			return err
 		}
 	}
-	return p.cellRouteTestPins.Begin(ctx, post, bound)
+	return l.MemCellLedgerAdapter.SelectAndLease(ctx, req, fn)
+}
+
+func routePolicyTestRequest(t *testing.T, ctx context.Context, svc *GatewayService, key *APIKey, hdr http.Header, body []byte, model string) (int64, int) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	if hdr != nil {
+		c.Request.Header = hdr.Clone()
+	}
+	handled, _, selected, _ := runServiceTurnstile(ctx, svc, c, key, body, model, false, false, 0)
+	require.True(t, handled)
+	if selected == nil {
+		return 0, rec.Code
+	}
+	return selected.ID, rec.Code
 }
 
 func TestRouteCellNewCellTenantSoftAffinityAndGuardrails(t *testing.T) {
@@ -239,6 +350,7 @@ func TestRouteCellNewCellTenantSoftAffinityAndGuardrails(t *testing.T) {
 		a.Status = StatusActive
 		a.Schedulable = true
 		a.Concurrency = 3
+		a.Credentials["api_key"] = fmt.Sprintf("key-%s", cellID)
 		a.Extra = map[string]any{
 			"tool_gateway_mode": true,
 			"cell_id":           cellID,
@@ -253,12 +365,29 @@ func TestRouteCellNewCellTenantSoftAffinityAndGuardrails(t *testing.T) {
 		return a
 	}
 
-	buildSvc := func(accounts []*Account, pins *affinityTestPins, group *Group) (*GatewayService, context.Context) {
+	buildSvc := func(accounts []*Account, cfgLedger func(*policyTestLedger), group *Group) (*GatewayService, context.Context) {
 		rows := make([]Account, 0, len(accounts))
 		byID := make(map[int64]*Account, len(accounts))
 		for _, a := range accounts {
 			rows = append(rows, *a)
 			byID[a.ID] = a
+		}
+		// Admit into a non-prod base group in memory when testing host-level production rejection of non_residential_test.
+		ledgerGroup := group
+		if group != nil && IsToolGatewayProductionGroup(group.Name, group.Description) {
+			for _, a := range accounts {
+				if a.IsCellNonResidentialTestLogin() {
+					cp := *group
+					cp.Name = "toolgateway-login-test"
+					ledgerGroup = &cp
+					break
+				}
+			}
+		}
+		base := newServiceTestMemLedger(t, ledgerGroup, accounts...)
+		wrapped := &policyTestLedger{MemCellLedgerAdapter: base}
+		if cfgLedger != nil {
+			cfgLedger(wrapped)
 		}
 		svc := &GatewayService{
 			cfg: testConfig(),
@@ -267,8 +396,15 @@ func TestRouteCellNewCellTenantSoftAffinityAndGuardrails(t *testing.T) {
 				accountsByID: byID,
 			},
 			concurrencyService: NewConcurrencyService(newTrackingCellConcurrencyCache()),
-			cellPins:           pins,
+			httpUpstream: funcHTTPUpstream{fn: func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+				}, nil
+			}},
 		}
+		wireServiceTestTurnstile(svc, wrapped, accounts...)
 		ctx := context.WithValue(context.Background(), ctxkey.ForcePlatform, PlatformAnthropic)
 		if group != nil {
 			ctx = context.WithValue(ctx, ctxkey.Group, group)
@@ -276,27 +412,23 @@ func TestRouteCellNewCellTenantSoftAffinityAndGuardrails(t *testing.T) {
 		return svc, ctx
 	}
 
-	newBody := []byte(`{"messages":[{"role":"user","content":"second conversation"}]}`)
+	newBody := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"second conversation"}]}`)
 
 	t.Run("prefers healthy non-sticky cell with existing (group_id, user_id) affinity", func(t *testing.T) {
 		c1 := makeCellAccount(101, "cell-01", nil)
 		c2 := makeCellAccount(102, "cell-02", nil)
-		pins := &affinityTestPins{
-			affinity: map[string][]int64{fmt.Sprintf("%d:%d", groupID, 7): {102}},
-		}
-		svc, ctx := buildSvc([]*Account{c1, c2}, pins, &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true})
-		h := http.Header{claudeCodeSessionHeader: {"user7-session-2"}}
-		route, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 7}, h, newBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, route)
-		require.Equal(t, int64(102), route.post.Account, "same (group_id, user_id) should prefer cell-02")
+		grp := &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		svc, ctx := buildSvc([]*Account{c1, c2}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 7, "user7-prior", 102)
+		}, grp)
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 7, Group: grp}, http.Header{claudeCodeSessionHeader: {"user7-session-2"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), picked, "same (group_id, user_id) should prefer cell-02")
 
-		// Different user has no affinity for cell-02 and gets default order cell-01.
-		hOther := http.Header{claudeCodeSessionHeader: {"user8-session-1"}}
-		routeOther, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 8}, hOther, newBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, routeOther)
-		require.Equal(t, int64(101), routeOther.post.Account)
+		// Different user has no affinity for cell-02 and gets pure-idle cell-01.
+		pickedOther, codeOther := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 8, Group: grp}, http.Header{claudeCodeSessionHeader: {"user8-session-1"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, codeOther)
+		require.Equal(t, int64(101), pickedOther)
 	})
 
 	t.Run("never violates Sticky-only under group threshold", func(t *testing.T) {
@@ -310,66 +442,60 @@ func TestRouteCellNewCellTenantSoftAffinityAndGuardrails(t *testing.T) {
 				},
 			},
 		})
-		pins := &affinityTestPins{
-			affinity: map[string][]int64{fmt.Sprintf("%d:%d", groupID, 7): {102}},
-		}
 		prodGroup := &Group{
 			ID: groupID, Name: "toolgateway-login-prod", Description: "[sticky_only:80/75]",
 			Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true,
 		}
-		svc, ctx := buildSvc([]*Account{c1, c2}, pins, prodGroup)
-		h := http.Header{claudeCodeSessionHeader: {"user7-sticky-fallback"}}
-		route, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 7}, h, newBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, route)
-		require.Equal(t, int64(101), route.post.Account, "must skip Sticky-only preferred cell-02 and select healthy cell-01")
+		svc, ctx := buildSvc([]*Account{c1, c2}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 7, "user7-prior", 102)
+		}, prodGroup)
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 7, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"user7-sticky-fallback"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), picked, "must skip Sticky-only preferred cell-02 and select healthy cell-01")
 	})
 
 	t.Run("never violates max_main_sessions when preferred cell returns ErrCellBusy", func(t *testing.T) {
 		c1 := makeCellAccount(101, "cell-01", nil)
 		c2 := makeCellAccount(102, "cell-02", nil)
-		pins := &affinityTestPins{
-			affinity: map[string][]int64{fmt.Sprintf("%d:%d", groupID, 7): {102}},
-			beginErr: func(post CellPost) error {
+		grp := &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		svc, ctx := buildSvc([]*Account{c1, c2}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 7, "user7-prior", 102)
+			l.leaseErr = func(post cellgateway.CellPost) error {
 				if post.Account == 102 {
 					return ErrCellBusy
 				}
 				return nil
-			},
-		}
-		svc, ctx := buildSvc([]*Account{c1, c2}, pins, &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true})
-		h := http.Header{claudeCodeSessionHeader: {"user7-busy-fallback"}}
-		route, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 7}, h, newBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, route)
-		require.Equal(t, int64(101), route.post.Account, "must fall through to cell-01 when cell-02 is at max_main_sessions")
+			}
+		}, grp)
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 7, Group: grp}, http.Header{claudeCodeSessionHeader: {"user7-busy-fallback"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), picked, "must fall through to cell-01 when cell-02 is at max_main_sessions")
 	})
 
-	t.Run("affinity lookup error degrades gracefully", func(t *testing.T) {
+	t.Run("snapshot lookup error degrades gracefully to host candidate list", func(t *testing.T) {
 		c1 := makeCellAccount(101, "cell-01", nil)
-		pins := &affinityTestPins{affinityErr: errors.New("transient db timeout")}
-		svc, ctx := buildSvc([]*Account{c1}, pins, &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true})
-		h := http.Header{claudeCodeSessionHeader: {"user7-err-fallback"}}
-		route, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 7}, h, newBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, route)
-		require.Equal(t, int64(101), route.post.Account)
+		grp := &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		svc, ctx := buildSvc([]*Account{c1}, func(l *policyTestLedger) {
+			l.snapshotErr = errors.New("transient db timeout")
+		}, grp)
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 7, Group: grp}, http.Header{claudeCodeSessionHeader: {"user7-err-fallback"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), picked)
 	})
 
 	t.Run("production group rejects non_residential_test login cell while test group admits it", func(t *testing.T) {
 		testCell := makeCellAccount(201, "cell-test", map[string]any{"non_residential_test": true})
-		pins := &affinityTestPins{}
+		prodGrp := &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		svcProd, ctxProd := buildSvc([]*Account{testCell}, nil, prodGrp)
+		pickedProd, codeProd := routePolicyTestRequest(t, ctxProd, svcProd, &APIKey{GroupID: &groupID, UserID: 9, Group: prodGrp}, http.Header{claudeCodeSessionHeader: {"prod-reject-test-slot"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusServiceUnavailable, codeProd)
+		require.Zero(t, pickedProd)
 
-		svcProd, ctxProd := buildSvc([]*Account{testCell}, pins, &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true})
-		h := http.Header{claudeCodeSessionHeader: {"prod-reject-test-slot"}}
-		_, err := svcProd.RouteCell(ctxProd, &APIKey{GroupID: &groupID, UserID: 9}, h, newBody, "", "claude-sonnet-5-5", false)
-		require.ErrorIs(t, err, ErrCellUnavailable)
-
-		svcTest, ctxTest := buildSvc([]*Account{testCell}, pins, &Group{ID: groupID, Name: "toolgateway-login-test", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true})
-		route, err := svcTest.RouteCell(ctxTest, &APIKey{GroupID: &groupID, UserID: 9}, h, newBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svcTest.CloseCellRoute(ctxTest, route)
-		require.Equal(t, int64(201), route.post.Account)
+		testGrp := &Group{ID: groupID, Name: "toolgateway-login-test", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		svcTest, ctxTest := buildSvc([]*Account{testCell}, nil, testGrp)
+		pickedTest, codeTest := routePolicyTestRequest(t, ctxTest, svcTest, &APIKey{GroupID: &groupID, UserID: 9, Group: testGrp}, http.Header{claudeCodeSessionHeader: {"test-admit-slot"}}, newBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, codeTest)
+		require.Equal(t, int64(201), pickedTest)
 	})
 }
 
@@ -390,6 +516,7 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 		a.Status = StatusActive
 		a.Schedulable = true
 		a.Concurrency = 3
+		a.Credentials["api_key"] = fmt.Sprintf("key-%s", cellID)
 		a.Extra = map[string]any{
 			"tool_gateway_mode": true,
 			"cell_id":           cellID,
@@ -404,12 +531,17 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 		return a
 	}
 
-	buildSvc := func(accounts []*Account, pins *affinityTestPins) (*GatewayService, context.Context) {
+	buildSvc := func(accounts []*Account, cfgLedger func(*policyTestLedger)) (*GatewayService, *policyTestLedger, context.Context) {
 		rows := make([]Account, 0, len(accounts))
 		byID := make(map[int64]*Account, len(accounts))
 		for _, a := range accounts {
 			rows = append(rows, *a)
 			byID[a.ID] = a
+		}
+		base := newServiceTestMemLedger(t, prodGroup, accounts...)
+		wrapped := &policyTestLedger{MemCellLedgerAdapter: base}
+		if cfgLedger != nil {
+			cfgLedger(wrapped)
 		}
 		svc := &GatewayService{
 			cfg: testConfig(),
@@ -418,110 +550,96 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 				accountsByID: byID,
 			},
 			concurrencyService: NewConcurrencyService(newTrackingCellConcurrencyCache()),
-			cellPins:           pins,
+			httpUpstream: funcHTTPUpstream{fn: func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+				}, nil
+			}},
 		}
+		wireServiceTestTurnstile(svc, wrapped, accounts...)
 		ctx := context.WithValue(context.Background(), ctxkey.ForcePlatform, PlatformAnthropic)
 		ctx = context.WithValue(ctx, ctxkey.Group, prodGroup)
-		return svc, ctx
+		return svc, wrapped, ctx
 	}
 
 	winDesktopBody := []byte(`{"model":"claude-sonnet-5-5","system":[{"type":"text","text":"# Environment\n - Primary working directory: C:\\Users\\alice\\project\n - Platform: win32"}],"tools":[{"name":"mcp__ccd_turn__update_plan","input_schema":{"type":"object"}},{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello windows desktop"}]}`)
-	macCLIBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /Users/bob/repo\n</system-reminder>\nhello mac cli"}]}`)
+	macCLIBody := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /Users/bob/repo\n</system-reminder>\nhello mac cli"}]}`)
 	macDesktopBody := []byte(`{"model":"claude-sonnet-5-5","system":"# Environment\n - Primary working directory: /Users/carol/app\n - Platform: darwin","tools":[{"name":"mcp__ccd_turn__update_plan","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello mac desktop"}]}`)
-	plainBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hello"}]}`)
+	plainBody := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello"}]}`)
 
 	t.Run("pure idle cell wins for brand new user while returning user sticks to own cell", func(t *testing.T) {
 		cellA := makeLoginCell(101, 1, "cell-a", nil)
 		cellB := makeLoginCell(102, 1, "cell-b", nil)
-		pins := &affinityTestPins{
-			affinity: map[string][]int64{
-				fmt.Sprintf("%d:%d", groupID, 1): {101},
-			},
-			activity: map[int64]CellActivitySnapshot{
-				101: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-				102: {ActiveHolds: 0, Recent2hDistinctUsers: 0},
-			},
-		}
-		svc, ctx := buildSvc([]*Account{cellA, cellB}, pins)
+		svc, _, ctx := buildSvc([]*Account{cellA, cellB}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 1, "user1-prior", 101)
+		})
 
 		// Brand-new User 2 gets pure-idle Cell B (Tier 0) instead of occupied Cell A (Tier 1).
-		rNew, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 2}, http.Header{claudeCodeSessionHeader: {"user2-new-sess"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rNew)
-		require.Equal(t, int64(102), rNew.post.Account, "new user must route to unoccupied pure-idle Cell B")
+		pickedNew, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 2, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"user2-new-sess"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), pickedNew, "new user must route to unoccupied pure-idle Cell B")
 
 		// Returning User 1 opening a second session stays on Cell A (Key 2 tenant affinity > Key 3 idle tier).
-		rRet, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 1}, http.Header{claudeCodeSessionHeader: {"user1-second-sess"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rRet)
-		require.Equal(t, int64(101), rRet.post.Account, "returning user must stay on own Cell A and not steal idle Cell B")
+		pickedRet, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 1, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"user1-second-sess"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), pickedRet, "returning user must stay on own Cell A and not steal idle Cell B")
 	})
 
 	t.Run("idle tier separates zero-hold recent from active-hold cells", func(t *testing.T) {
 		cellBusy := makeLoginCell(101, 1, "cell-busy", nil)
 		cellRecentIdle := makeLoginCell(102, 1, "cell-recent-idle", nil)
-		pins := &affinityTestPins{
-			activity: map[int64]CellActivitySnapshot{
+		svc, _, ctx := buildSvc([]*Account{cellBusy, cellRecentIdle}, func(l *policyTestLedger) {
+			l.activity = map[int64]cellgateway.ActivitySnapshot{
 				101: {ActiveHolds: 1, Recent2hDistinctUsers: 1},
 				102: {ActiveHolds: 0, Recent2hDistinctUsers: 2},
-			},
-		}
-		svc, ctx := buildSvc([]*Account{cellBusy, cellRecentIdle}, pins)
-		r, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 30}, http.Header{claudeCodeSessionHeader: {"sess-tier1-vs-tier2"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, r)
-		require.Equal(t, int64(102), r.post.Account, "Tier 1 (ActiveHolds==0) must beat Tier 2 (ActiveHolds>0)")
+			}
+		})
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 30, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"sess-tier1-vs-tier2"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), picked, "Tier 1 (ActiveHolds==0) must beat Tier 2 (ActiveHolds>0)")
 	})
 
 	t.Run("ecosystem affinity matches OS and surface with graceful cross-OS fallback", func(t *testing.T) {
 		cellWin := makeLoginCell(101, 1, "cell-win", nil)
 		cellMac := makeLoginCell(102, 1, "cell-mac", nil)
-		pins := &affinityTestPins{
-			affinity: map[string][]int64{
-				fmt.Sprintf("%d:%d", groupID, 11): {101},
-				fmt.Sprintf("%d:%d", groupID, 12): {102},
-			},
-			activity: map[int64]CellActivitySnapshot{
-				101: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-				102: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-			},
-		}
-		svc, ctx := buildSvc([]*Account{cellWin, cellMac}, pins)
+		svc, ledger, ctx := buildSvc([]*Account{cellWin, cellMac}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 11, "u11-prior", 101)
+			l.SeedSessionBinding(groupID, 12, "u12-prior", 102)
+		})
 
-		// Seed Cell 101 with windows+desktop and Cell 102 with macos+cli via real RouteCell calls.
-		rSeedWin, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 11}, http.Header{claudeCodeSessionHeader: {"seed-win"}, "User-Agent": {"claude-cli/2.1.76 (external, claude-desktop)"}}, winDesktopBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		svc.CloseCellRoute(ctx, rSeedWin)
-		require.Equal(t, int64(101), rSeedWin.post.Account)
+		// Seed Cell 101 with windows+desktop and Cell 102 with macos+cli via real Turnstile calls.
+		pWin, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 11, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"seed-win"}, "User-Agent": {"claude-cli/2.1.76 (external, claude-desktop)"}}, winDesktopBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), pWin)
 
-		rSeedMac, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 12}, http.Header{claudeCodeSessionHeader: {"seed-mac"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, macCLIBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		svc.CloseCellRoute(ctx, rSeedMac)
-		require.Equal(t, int64(102), rSeedMac.post.Account)
+		pMac, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 12, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"seed-mac"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, macCLIBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), pMac)
 
 		// New macOS desktop user (no affinity) prefers same-OS Cell 102 (Match 1) over cross-OS Cell 101 (Match 3).
-		rMac, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 21}, http.Header{claudeCodeSessionHeader: {"new-mac-desktop"}}, macDesktopBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rMac)
-		require.Equal(t, int64(102), rMac.post.Account, "macOS request must prefer macOS Cell 102 over Windows Cell 101")
+		rMac, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 21, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"new-mac-desktop"}}, macDesktopBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), rMac, "macOS request must prefer macOS Cell 102 over Windows Cell 101")
 
 		// New Windows desktop user prefers exact-match Cell 101 (Match 0) over macOS Cell 102 (Match 3).
-		rWin, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 22}, http.Header{claudeCodeSessionHeader: {"new-win-desktop"}}, winDesktopBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rWin)
-		require.Equal(t, int64(101), rWin.post.Account, "Windows desktop request must prefer Windows desktop Cell 101")
+		rWin, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 22, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"new-win-desktop"}}, winDesktopBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), rWin, "Windows desktop request must prefer Windows desktop Cell 101")
 
 		// When Cell 102 is busy (ErrCellBusy), macOS request gracefully falls back to Cell 101 without rejection.
-		pins.beginErr = func(post CellPost) error {
+		ledger.mu.Lock()
+		ledger.leaseErr = func(post cellgateway.CellPost) error {
 			if post.Account == 102 {
 				return ErrCellBusy
 			}
 			return nil
 		}
-		rFallback, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 23}, http.Header{claudeCodeSessionHeader: {"mac-fallback"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, macCLIBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rFallback)
-		require.Equal(t, int64(101), rFallback.post.Account, "full-load macOS request must gracefully fall back to Windows Cell 101")
+		ledger.mu.Unlock()
+		rFallback, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 23, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"mac-fallback"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, macCLIBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), rFallback, "full-load macOS request must gracefully fall back to Windows Cell 101")
 	})
 
 	t.Run("lowest five_hour utilization wins within same idle and ecosystem tier", func(t *testing.T) {
@@ -541,17 +659,13 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 				},
 			},
 		})
-		pins := &affinityTestPins{
-			activity: map[int64]CellActivitySnapshot{
-				101: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-				102: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-			},
-		}
-		svc, ctx := buildSvc([]*Account{cellHigh, cellLow}, pins)
-		r, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 40}, http.Header{claudeCodeSessionHeader: {"sess-low-util"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, r)
-		require.Equal(t, int64(102), r.post.Account, "lower 5h utilization (15%) must beat higher 5h utilization (62%)")
+		svc, _, ctx := buildSvc([]*Account{cellHigh, cellLow}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 100, "u100-s", 101)
+			l.SeedSessionBinding(groupID, 101, "u101-s", 102)
+		})
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 40, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"sess-low-util"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), picked, "lower 5h utilization (15%) must beat higher 5h utilization (62%)")
 	})
 
 	t.Run("cross-Priority primary tier is strictly preserved over pure-idle standby tier", func(t *testing.T) {
@@ -571,18 +685,16 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 				},
 			},
 		})
-		pins := &affinityTestPins{
-			activity: map[int64]CellActivitySnapshot{
+		// Deliberately pass standby first in slice to verify Priority sorting is strict.
+		svc, _, ctx := buildSvc([]*Account{cellStandby, cellPrimary}, func(l *policyTestLedger) {
+			l.activity = map[int64]cellgateway.ActivitySnapshot{
 				101: {ActiveHolds: 1, Recent2hDistinctUsers: 3},
 				102: {ActiveHolds: 0, Recent2hDistinctUsers: 0},
-			},
-		}
-		// Deliberately pass standby first in slice to verify Priority sorting is strict.
-		svc, ctx := buildSvc([]*Account{cellStandby, cellPrimary}, pins)
-		r, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 50}, http.Header{claudeCodeSessionHeader: {"sess-primary-first"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, r)
-		require.Equal(t, int64(101), r.post.Account, "healthy Priority=1 primary must never be skipped for idle Priority=10 standby")
+			}
+		})
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 50, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"sess-primary-first"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), picked, "healthy Priority=1 primary must never be skipped for idle Priority=10 standby")
 
 		// Once Priority=1 enters Sticky-only (>= 85%), Priority=10 standby is automatically used.
 		cellPrimary.Extra["quota_snapshot"] = map[string]any{
@@ -590,11 +702,15 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 				map[string]any{"kind": "five_hour", "utilization": 86.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
 			},
 		}
-		svcSticky, ctxSticky := buildSvc([]*Account{cellStandby, cellPrimary}, pins)
-		rStandby, err := svcSticky.RouteCell(ctxSticky, &APIKey{GroupID: &groupID, UserID: 51}, http.Header{claudeCodeSessionHeader: {"sess-standby-activate"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svcSticky.CloseCellRoute(ctxSticky, rStandby)
-		require.Equal(t, int64(102), rStandby.post.Account, "Priority=10 standby must activate when Priority=1 enters Sticky-only")
+		svcSticky, _, ctxSticky := buildSvc([]*Account{cellStandby, cellPrimary}, func(l *policyTestLedger) {
+			l.activity = map[int64]cellgateway.ActivitySnapshot{
+				101: {ActiveHolds: 1, Recent2hDistinctUsers: 3},
+				102: {ActiveHolds: 0, Recent2hDistinctUsers: 0},
+			}
+		})
+		pickedStandby, code := routePolicyTestRequest(t, ctxSticky, svcSticky, &APIKey{GroupID: &groupID, UserID: 51, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"sess-standby-activate"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), pickedStandby, "Priority=10 standby must activate when Priority=1 enters Sticky-only")
 	})
 
 	t.Run("preserves bound session_id hard pin and env mode scheduling order", func(t *testing.T) {
@@ -609,99 +725,75 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 		cellEnv2 := makeLoginCell(202, 1, "cell-env-2", map[string]any{
 			"auth_mode": "env",
 		})
-		pins := &affinityTestPins{
-			cellRouteTestPins: cellRouteTestPins{
-				lookup: func(k CellSessionKey) (int64, error) {
-					if k.ID == "hard-pinned-sess" {
-						return 202, nil
-					}
-					return 0, nil
-				},
-			},
-			activity: map[int64]CellActivitySnapshot{
+		svc, _, ctx := buildSvc([]*Account{cellEnv1, cellEnv2}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 60, "hard-pinned-sess", 202)
+			l.activity = map[int64]cellgateway.ActivitySnapshot{
 				201: {ActiveHolds: 1, Recent2hDistinctUsers: 3},
 				202: {ActiveHolds: 0, Recent2hDistinctUsers: 0},
-			},
-		}
-		svc, ctx := buildSvc([]*Account{cellEnv1, cellEnv2}, pins)
+			}
+		})
 
 		// Existing session_id hard pin always routes to bound Cell 202.
-		rPinned, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 60}, http.Header{claudeCodeSessionHeader: {"hard-pinned-sess"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rPinned)
-		require.Equal(t, int64(202), rPinned.post.Account)
+		pickedPinned, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 60, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"hard-pinned-sess"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(202), pickedPinned)
 
 		// Env mode cells preserve their original ordering (cellEnv1 first, not reordered by login idle/5h comparator).
-		rEnv, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 61}, http.Header{claudeCodeSessionHeader: {"env-new-sess"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rEnv)
-		require.Equal(t, int64(201), rEnv.post.Account, "env mode cells must preserve existing scheduling order")
+		pickedEnv, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 61, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"env-new-sess"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(201), pickedEnv, "env mode cells must preserve existing scheduling order")
 	})
 
-	t.Run("activity snapshot lookup error degrades gracefully", func(t *testing.T) {
+	t.Run("snapshot error degrades gracefully", func(t *testing.T) {
 		cellA := makeLoginCell(101, 1, "cell-a", nil)
 		cellB := makeLoginCell(102, 1, "cell-b", nil)
-		pins := &affinityTestPins{activityErr: errors.New("db timeout")}
-		svc, ctx := buildSvc([]*Account{cellA, cellB}, pins)
-		r, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 70}, http.Header{claudeCodeSessionHeader: {"sess-act-err"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, r)
-		require.Equal(t, int64(101), r.post.Account)
+		svc, _, ctx := buildSvc([]*Account{cellA, cellB}, func(l *policyTestLedger) {
+			l.snapshotErr = errors.New("db timeout")
+		})
+		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 70, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"sess-act-err"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(101), picked)
 	})
 
 	t.Run("exact OS+Surface beats same-OS different-surface beats cross-OS, and Key 6 tie-breaks deterministically", func(t *testing.T) {
 		cellWinCLI := makeLoginCell(101, 1, "cell-win-cli", nil)
 		cellWinDesk := makeLoginCell(102, 1, "cell-win-desk", nil)
 		cellLinuxCLI := makeLoginCell(103, 1, "cell-linux-cli", nil)
-		pins := &affinityTestPins{
-			affinity: map[string][]int64{
-				fmt.Sprintf("%d:%d", groupID, 81): {101},
-				fmt.Sprintf("%d:%d", groupID, 82): {102},
-				fmt.Sprintf("%d:%d", groupID, 83): {103},
-			},
-			activity: map[int64]CellActivitySnapshot{
-				101: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-				102: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-				103: {ActiveHolds: 0, Recent2hDistinctUsers: 1},
-			},
-		}
-		svc, ctx := buildSvc([]*Account{cellWinCLI, cellWinDesk, cellLinuxCLI}, pins)
+		svc, _, ctx := buildSvc([]*Account{cellWinCLI, cellWinDesk, cellLinuxCLI}, func(l *policyTestLedger) {
+			l.SeedSessionBinding(groupID, 81, "u81-s", 101)
+			l.SeedSessionBinding(groupID, 82, "u82-s", 102)
+			l.SeedSessionBinding(groupID, 83, "u83-s", 103)
+		})
 
-		winCLIBody := []byte(`{"model":"claude-sonnet-5-5","client_workspace":{"os":"win32","cwd":"D:\\repo"},"messages":[{"role":"user","content":"win cli"}]}`)
-		linuxCLIBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /home/dev/svc\n</system-reminder>\nlinux cli"}]}`)
+		winCLIBody := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"client_workspace":{"os":"win32","cwd":"D:\\repo"},"messages":[{"role":"user","content":"win cli"}]}`)
+		linuxCLIBody := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /home/dev/svc\n</system-reminder>\nlinux cli"}]}`)
 
-		r1, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 81}, http.Header{claudeCodeSessionHeader: {"seed-wc"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, winCLIBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		svc.CloseCellRoute(ctx, r1)
-		r2, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 82}, http.Header{claudeCodeSessionHeader: {"seed-wd"}, "User-Agent": {"claude-cli/2.1.76 (external, claude-desktop)"}}, winDesktopBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		svc.CloseCellRoute(ctx, r2)
-		r3, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 83}, http.Header{claudeCodeSessionHeader: {"seed-lc"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, linuxCLIBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		svc.CloseCellRoute(ctx, r3)
+		_, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 81, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"seed-wc"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, winCLIBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		_, code = routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 82, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"seed-wd"}, "User-Agent": {"claude-cli/2.1.76 (external, claude-desktop)"}}, winDesktopBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		_, code = routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 83, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"seed-lc"}, "User-Agent": {"claude-cli/2.1.76 (external, cli)"}}, linuxCLIBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
 
 		// Windows Desktop request prefers exact match (102) over same-OS diff-surface (101) over Linux (103).
-		rPick, err := svc.RouteCell(ctx, &APIKey{GroupID: &groupID, UserID: 90}, http.Header{claudeCodeSessionHeader: {"pick-win-desk"}}, winDesktopBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svc.CloseCellRoute(ctx, rPick)
-		require.Equal(t, int64(102), rPick.post.Account, "exact windows+desktop must beat windows+cli")
+		rPick, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 90, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"pick-win-desk"}}, winDesktopBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(102), rPick, "exact windows+desktop must beat windows+cli")
 
 		// Key 6 tie-break: same idle tier, same ecosystem (none), same 5h util -> fewer Recent2hDistinctUsers -> fewer ActiveHolds -> lower Account.ID.
 		cellManyUsers := makeLoginCell(201, 1, "cell-many", nil)
 		cellFewUsersMoreHolds := makeLoginCell(202, 1, "cell-more-holds", nil)
 		cellFewUsersLessHolds := makeLoginCell(203, 1, "cell-less-holds", nil)
-		pinsTie := &affinityTestPins{
-			activity: map[int64]CellActivitySnapshot{
+		svcTie, _, ctxTie := buildSvc([]*Account{cellManyUsers, cellFewUsersMoreHolds, cellFewUsersLessHolds}, func(l *policyTestLedger) {
+			l.activity = map[int64]cellgateway.ActivitySnapshot{
 				201: {ActiveHolds: 1, Recent2hDistinctUsers: 4},
 				202: {ActiveHolds: 2, Recent2hDistinctUsers: 1},
 				203: {ActiveHolds: 1, Recent2hDistinctUsers: 1},
-			},
-		}
-		svcTie, ctxTie := buildSvc([]*Account{cellManyUsers, cellFewUsersMoreHolds, cellFewUsersLessHolds}, pinsTie)
-		rTie, err := svcTie.RouteCell(ctxTie, &APIKey{GroupID: &groupID, UserID: 91}, http.Header{claudeCodeSessionHeader: {"pick-key6"}}, plainBody, "", "claude-sonnet-5-5", false)
-		require.NoError(t, err)
-		defer svcTie.CloseCellRoute(ctxTie, rTie)
-		require.Equal(t, int64(203), rTie.post.Account, "Key 6 must prefer fewer Recent2hDistinctUsers then fewer ActiveHolds")
+			}
+		})
+		rTie, code := routePolicyTestRequest(t, ctxTie, svcTie, &APIKey{GroupID: &groupID, UserID: 91, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"pick-key6"}}, plainBody, "claude-sonnet-5-5")
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, int64(203), rTie, "Key 6 must prefer fewer Recent2hDistinctUsers then fewer ActiveHolds")
 	})
 
 	t.Run("expired five_hour window resets to 0.0 and ecosystem tracker is bounded and concurrency-safe", func(t *testing.T) {

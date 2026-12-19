@@ -21,6 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
+	return a.cellAdmitsPostWithLatch(p, now, false)
+}
+
 type cellLifecycleTestRepo struct {
 	AccountRepository
 	account         *Account
@@ -29,6 +33,44 @@ type cellLifecycleTestRepo struct {
 
 func (r *cellLifecycleTestRepo) GetByID(context.Context, int64) (*Account, error) {
 	return r.account, nil
+}
+
+func (r *cellLifecycleTestRepo) GetByIDs(context.Context, []int64) ([]*Account, error) {
+	if r.account == nil {
+		return nil, nil
+	}
+	return []*Account{r.account}, nil
+}
+
+func (r *cellLifecycleTestRepo) rows() ([]Account, error) {
+	if r.account == nil {
+		return nil, nil
+	}
+	return []Account{*r.account}, nil
+}
+
+func (r *cellLifecycleTestRepo) ListSchedulable(context.Context) ([]Account, error) {
+	return r.rows()
+}
+
+func (r *cellLifecycleTestRepo) ListSchedulableByGroupID(context.Context, int64) ([]Account, error) {
+	return r.rows()
+}
+
+func (r *cellLifecycleTestRepo) ListSchedulableByPlatform(context.Context, string) ([]Account, error) {
+	return r.rows()
+}
+
+func (r *cellLifecycleTestRepo) ListSchedulableByPlatforms(context.Context, []string) ([]Account, error) {
+	return r.rows()
+}
+
+func (r *cellLifecycleTestRepo) ListSchedulableByGroupIDAndPlatform(context.Context, int64, string) ([]Account, error) {
+	return r.rows()
+}
+
+func (r *cellLifecycleTestRepo) ListSchedulableByGroupIDAndPlatforms(context.Context, int64, []string) ([]Account, error) {
+	return r.rows()
 }
 
 func (r *cellLifecycleTestRepo) SetError(context.Context, int64, string) error {
@@ -44,17 +86,11 @@ func lifecycleTestAccount() *Account {
 	return a
 }
 
-type cellLifecycleTestPins struct {
-	boundCellPinStoreStub
-	accepted int
-}
-
-func (s *cellLifecycleTestPins) Accept(context.Context, CellPost) error {
-	s.accepted++
-	return nil
-}
-
 func TestCellSegmentReceiptSettlesOnlyRefusedPost(t *testing.T) {
+	const (
+		mainToolsReq = `{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`
+		sideReq      = `{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":"summarize"}]}`
+	)
 	for _, tc := range []struct {
 		name, outcome                          string
 		status                                 int
@@ -77,43 +113,91 @@ func TestCellSegmentReceiptSettlesOnlyRefusedPost(t *testing.T) {
 		{"refused bound side request", "refused_before_start", 529, false, true, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			const groupID int64 = 910
 			a := lifecycleTestAccount()
-			pins := &cellLifecycleTestPins{}
-			h := make(http.Header)
-			if tc.outcome != "" {
-				h.Set("X-AGW-Segment-Outcome", tc.outcome)
+			a.ID = 911
+			a.Priority = 1
+			a.Credentials["api_key"] = "cell-a-key"
+			a.Extra["auth_mode"] = "env"
+			b := lifecycleTestAccount()
+			b.ID = 912
+			b.Priority = 2
+			b.Credentials["api_key"] = "cell-b-key"
+			b.Extra["cell_id"] = "cell-02"
+			b.Extra["auth_mode"] = "env"
+
+			grp := &Group{ID: groupID, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+			ledger := newServiceTestMemLedger(t, grp, a, b)
+			if !tc.fresh {
+				ledger.SeedSessionBinding(groupID, 1, "s", a.ID)
 			}
-			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(`{"type":"error"}`))}}
-			s := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: upstream}
+
+			var seenKeys []string
+			var firstReq *http.Request
+			s := &GatewayService{
+				cfg: &config.Config{},
+				httpUpstream: funcHTTPUpstream{fn: func(req *http.Request) (*http.Response, error) {
+					if firstReq == nil {
+						firstReq = req
+					}
+					k := req.Header.Get("X-Api-Key")
+					seenKeys = append(seenKeys, k)
+					if k == "cell-a-key" {
+						h := make(http.Header)
+						h.Set("Content-Type", "application/json")
+						if tc.outcome != "" {
+							h.Set("X-AGW-Segment-Outcome", tc.outcome)
+						}
+						return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(`{"type":"error"}`))}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+						Body:       io.NopCloser(strings.NewReader(`{"id":"msg_b","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+					}, nil
+				}},
+			}
+			wireServiceTestTurnstile(s, ledger, a, b)
+
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			c.Request.Header.Set(claudeCodeSessionHeader, "s")
 			c.Request.Header.Set("X-AGW-Segment-Outcome", "refused_before_start")
 			c.Request.Header.Set("X-AGW-Turn-Terminal", "true")
-			post := CellPost{Account: a.ID, Target: cellTarget(a), Key: CellSessionKey{ID: "s"}, New: tc.fresh, SideRequest: tc.side}
-			_, err := s.forwardCellMessages(t.Context(), c, a, &ParsedRequest{CellRoute: &CellRoute{post: post}, Body: NewRequestBodyRef([]byte("{}"))}, time.Now())
+
+			body := mainToolsReq
+			if tc.side {
+				body = sideReq
+			}
+			handled, _, _, _ := runServiceTurnstile(t.Context(), s, c, &APIKey{ID: 1, UserID: 1, GroupID: new(groupID), Group: grp}, []byte(body), "claude-sonnet-5-5", false, false, 1)
+			require.True(t, handled)
+
 			if tc.failover {
-				var failover *UpstreamFailoverError
-				require.ErrorAs(t, err, &failover)
-				require.True(t, failover.CellFirstPostRefused)
-				require.False(t, c.Writer.Written())
+				require.Equal(t, []string{"cell-a-key", "cell-b-key"}, seenKeys)
+				require.Equal(t, http.StatusOK, w.Code)
 			} else {
-				require.ErrorIs(t, err, ErrCellResponseWritten)
+				require.Equal(t, []string{"cell-a-key"}, seenKeys)
 				wantStatus := tc.status
 				if wantStatus == http.StatusUnauthorized {
 					wantStatus = http.StatusServiceUnavailable
 				}
 				require.Equal(t, wantStatus, w.Code)
 			}
+
+			exists, provisional, _, _, _, _ := ledger.InspectHoldView(a.ID, "s")
 			if tc.release {
-				require.Equal(t, []bool{true}, pins.finished)
+				require.False(t, exists)
+			} else if tc.accept {
+				require.True(t, exists)
+				require.False(t, provisional)
 			} else {
-				require.Empty(t, pins.finished)
+				require.True(t, exists)
+				require.Equal(t, 1, ledger.CountSessionPosts(a.ID, "s"))
 			}
-			require.Equal(t, tc.accept, pins.accepted == 1)
-			require.Empty(t, upstream.lastReq.Header.Get("X-AGW-Segment-Outcome"))
-			require.Empty(t, upstream.lastReq.Header.Get("X-AGW-Turn-Terminal"))
+			require.NotNil(t, firstReq)
+			require.Empty(t, firstReq.Header.Get("X-AGW-Segment-Outcome"))
+			require.Empty(t, firstReq.Header.Get("X-AGW-Turn-Terminal"))
 			require.Empty(t, w.Header().Get("X-AGW-Segment-Outcome"))
 			require.Empty(t, w.Header().Get("X-AGW-Turn-Terminal"))
 		})
@@ -127,17 +211,26 @@ func TestCell401IsolatedFromAccountError(t *testing.T) {
 			if a.ID <= 0 {
 				a.ID = 101
 			}
-			ledger := cellgateway.NewMemCellLedgerAdapter()
-			ledger.PutAccount(*a.toCellGatewayAccount())
 			repo := &cellLifecycleTestRepo{account: a}
-			s := &GatewayService{accountRepo: repo, cellLedger: ledger, cfg: &config.Config{}, rateLimitService: &RateLimitService{accountRepo: repo}}
+			ledger := newServiceTestMemLedger(t, nil, a)
+			h := make(http.Header)
+			h.Set("Content-Type", "application/json")
+			h.Set("X-AGW-Ingress-Auth-Refused", marker)
+			resp := &http.Response{StatusCode: 401, Header: h, Body: io.NopCloser(strings.NewReader("internal secret"))}
+			s := &GatewayService{
+				accountRepo:      repo,
+				cfg:              &config.Config{},
+				rateLimitService: &RateLimitService{accountRepo: repo},
+				httpUpstream:     &anthropicHTTPUpstreamRecorder{resp: resp},
+			}
+			wireServiceTestTurnstile(s, ledger, a)
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-			h := make(http.Header)
-			h.Set("X-AGW-Ingress-Auth-Refused", marker)
-			resp := &http.Response{StatusCode: 401, Header: h, Body: io.NopCloser(strings.NewReader("internal secret"))}
-			require.NoError(t, s.writeCellJSON(t.Context(), c, a, resp))
+			c.Request.Header.Set(claudeCodeSessionHeader, "sess-401")
+			handled, _, _, err := runServiceTurnstile(t.Context(), s, c, nil, []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", false, false, 0)
+			require.True(t, handled)
+			require.NoError(t, err)
 			require.Equal(t, 503, w.Code)
 			require.Contains(t, w.Body.String(), "Service temporarily unavailable")
 			require.NotContains(t, w.Body.String(), "internal secret")
@@ -240,54 +333,55 @@ func TestCellHardCooldownMatchesModelFamilyAndExactName(t *testing.T) {
 }
 
 func TestCellDispatchHonorsLockedCooldownException(t *testing.T) {
-	original := lifecycleTestAccount()
+	now := time.Now()
 	latest := lifecycleTestAccount()
 	latest.Extra["upstream_health"] = map[string]any{"state": "cooldown"}
-	route := &CellRoute{Selection: &AccountSelectionResult{Account: original}, post: CellPost{
-		Account: original.ID, Target: cellTarget(original), ToolResult: true,
-	}}
-	require.False(t, route.Admits(latest), "a client tool result alone is insufficient")
-	route.post.PenetratesHardCooldown = true
-	require.True(t, route.Admits(latest))
-	route.post.PenetratesHardCooldown = false
-	require.False(t, route.Admits(latest))
-	route.post.PenetratesHardCooldown = true
+	post := CellPost{Account: latest.ID, Target: cellTarget(latest), ToolResult: true}
+	require.False(t, latest.CellAdmits(post, now), "a client tool result alone is insufficient")
+	post.PenetratesHardCooldown = true
+	require.True(t, latest.CellAdmits(post, now))
+	post.PenetratesHardCooldown = false
+	require.False(t, latest.CellAdmits(post, now))
+	post.PenetratesHardCooldown = true
 	for _, block := range []func(*Account){
 		func(a *Account) { a.Schedulable = false },
 		func(a *Account) { a.Extra["route_auth_failed"] = true },
 		func(a *Account) { a.Extra["upstream_health"] = map[string]any{"state": "action_required"} },
 		func(a *Account) { a.Extra["identity_state"] = "signed_out" },
-		func(a *Account) { a.AutoPauseOnExpired, a.ExpiresAt = true, new(time.Now().Add(-time.Minute)) },
+		func(a *Account) { a.AutoPauseOnExpired, a.ExpiresAt = true, new(now.Add(-time.Minute)) },
 	} {
 		blocked := lifecycleTestAccount()
 		blocked.Extra["upstream_health"] = latest.Extra["upstream_health"]
 		block(blocked)
-		require.False(t, route.Admits(blocked))
+		require.False(t, blocked.CellAdmits(post, now))
 	}
 }
 
 func TestCellStatelessTransportErrorRetainsHold(t *testing.T) {
 	a := lifecycleTestAccount()
-	pins := &cellLifecycleTestPins{}
+	a.Extra["auth_mode"] = "env"
+	ledger := newServiceTestMemLedger(t, nil, a)
 	upstream := &anthropicHTTPUpstreamRecorder{err: errors.New("connection reset by peer")}
-	s := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: upstream}
+	s := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	wireServiceTestTurnstile(s, ledger, a)
+
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	c.Request.Header.Set(claudeCodeSessionHeader, "side")
-	r := &CellRoute{Selection: &AccountSelectionResult{ReleaseFunc: func() {}}, post: CellPost{
-		Key: CellSessionKey{ID: "side"}, Account: a.ID, Target: cellTarget(a), New: true, SideRequest: true,
-	}}
-	p := &ParsedRequest{CellRoute: r, Body: NewRequestBodyRef([]byte("{}"))}
-	_, err := s.forwardCellMessages(t.Context(), c, a, p, time.Now())
+	handled, _, _, err := runServiceTurnstile(t.Context(), s, c, nil, []byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":"title"}]}`), "claude-sonnet-5-5", false, false, 0)
+	require.True(t, handled)
 	require.ErrorContains(t, err, "node_ingress_transport_error")
 	require.NotNil(t, upstream.lastReq)
-	s.CloseCellRoute(t.Context(), r)
-	require.Empty(t, pins.finished)
-	require.Zero(t, pins.accepted)
+	require.Equal(t, 1, ledger.TotalActiveHolds())
+	require.Zero(t, ledger.TotalBindings())
 }
 
 func TestCellTransportErrorReleasesReservationOnlyOnConnectPhaseDialFailure(t *testing.T) {
 	dial := &url.Error{Op: "Post", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	const (
+		mainBody = `{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`
+		sideBody = `{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":"title"}]}`
+	)
 	for _, tc := range []struct {
 		name            string
 		err             error
@@ -303,31 +397,67 @@ func TestCellTransportErrorReleasesReservationOnlyOnConnectPhaseDialFailure(t *t
 		{"opaque retains hold", errors.New("connection reset by peer"), true, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			const groupID int64 = 910
 			a := lifecycleTestAccount()
-			pins := &cellLifecycleTestPins{}
-			s := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: &anthropicHTTPUpstreamRecorder{err: tc.err}}
+			a.ID = 911
+			a.Priority = 1
+			a.Credentials["api_key"] = "cell-a-key"
+			a.Extra["auth_mode"] = "env"
+			b := lifecycleTestAccount()
+			b.ID = 912
+			b.Priority = 2
+			b.Credentials["api_key"] = "cell-b-key"
+			b.Extra["cell_id"] = "cell-02"
+			b.Extra["auth_mode"] = "env"
+
+			grp := &Group{ID: groupID, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+			ledger := newServiceTestMemLedger(t, grp, a, b)
+			if !tc.fresh {
+				ledger.SeedSessionBinding(groupID, 1, "s", a.ID)
+			}
+
+			var seenKeys []string
+			s := &GatewayService{
+				cfg: &config.Config{},
+				httpUpstream: funcHTTPUpstream{fn: func(req *http.Request) (*http.Response, error) {
+					k := req.Header.Get("X-Api-Key")
+					seenKeys = append(seenKeys, k)
+					if k == "cell-a-key" {
+						return nil, tc.err
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+						Body:       io.NopCloser(strings.NewReader(`{"id":"msg_b","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+					}, nil
+				}},
+			}
+			wireServiceTestTurnstile(s, ledger, a, b)
+
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			c.Request.Header.Set(claudeCodeSessionHeader, "s")
-			post := CellPost{Account: a.ID, Target: cellTarget(a), Key: CellSessionKey{ID: "s"}, New: tc.fresh, SideRequest: tc.side}
-			_, err := s.forwardCellMessages(t.Context(), c, a, &ParsedRequest{CellRoute: &CellRoute{post: post}, Body: NewRequestBodyRef([]byte("{}"))}, time.Now())
-			var failover *UpstreamFailoverError
-			require.Error(t, err)
-			require.Equal(t, tc.failov, errors.As(err, &failover))
-			if !tc.failov {
-				require.ErrorContains(t, err, "node_ingress_transport_error")
+			body := mainBody
+			if tc.side {
+				body = sideBody
 			}
+			handled, _, _, err := runServiceTurnstile(t.Context(), s, c, &APIKey{ID: 1, UserID: 1, GroupID: new(groupID), Group: grp}, []byte(body), "claude-sonnet-5-5", false, false, 1)
+			require.True(t, handled)
 			if tc.failov {
-				require.True(t, failover.CellFirstPostRefused)
-				require.False(t, c.Writer.Written())
-			}
-			if tc.release {
-				require.Equal(t, []bool{true}, pins.finished)
+				require.NoError(t, err)
+				require.Equal(t, []string{"cell-a-key", "cell-b-key"}, seenKeys)
+				require.Equal(t, http.StatusOK, w.Code)
 			} else {
-				require.Empty(t, pins.finished)
+				require.Error(t, err)
+				require.Equal(t, []string{"cell-a-key"}, seenKeys)
 			}
-			require.Zero(t, pins.accepted)
+			exists, _, _, _, _, _ := ledger.InspectHoldView(a.ID, "s")
+			if tc.release {
+				require.False(t, exists)
+			} else {
+				require.True(t, exists)
+			}
 		})
 	}
 }
@@ -336,24 +466,26 @@ func TestCellFirstCountFailureAlwaysReleasesReservation(t *testing.T) {
 	for _, outcome := range []string{"", "accepted", "unknown", "refused_before_start"} {
 		t.Run("outcome="+outcome, func(t *testing.T) {
 			a := lifecycleTestAccount()
-			pins := &cellLifecycleTestPins{}
+			a.Extra["auth_mode"] = "env"
+			ledger := newServiceTestMemLedger(t, nil, a)
 			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusServiceUnavailable,
-				Header:     http.Header{"X-Agw-Segment-Outcome": {outcome}},
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-Agw-Segment-Outcome": {outcome}},
 				Body:       io.NopCloser(strings.NewReader(`{"type":"error"}`)),
 			}}
-			s := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: upstream}
+			s := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			wireServiceTestTurnstile(s, ledger, a)
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
 			c.Request.Header.Set(claudeCodeSessionHeader, "count")
-			p := &ParsedRequest{Body: NewRequestBodyRef([]byte("{}")), CellRoute: &CellRoute{post: CellPost{
-				Key: CellSessionKey{ID: "count"}, Account: a.ID, Target: cellTarget(a), New: true, CountOnly: true,
-			}}}
-			require.NoError(t, s.ForwardCountTokens(t.Context(), c, a, p))
+			handled, _, _, err := runServiceTurnstile(t.Context(), s, c, nil, []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", false, true, 0)
+			require.True(t, handled)
+			require.NoError(t, err)
 			require.Equal(t, http.StatusServiceUnavailable, w.Code)
-			require.Len(t, pins.finished, 1)
-			require.Zero(t, pins.accepted)
+			require.Zero(t, ledger.TotalActiveHolds())
+			require.Zero(t, ledger.TotalActivePosts())
+			require.Zero(t, ledger.TotalBindings())
 		})
 	}
 }

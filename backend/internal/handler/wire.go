@@ -119,22 +119,23 @@ func ProvideGatewayHandler(
 	coordinator *securityaudit.Coordinator,
 	geminiCachedContentService *service.GeminiCachedContentService,
 	openAIHandler *OpenAIGatewayHandler,
-	cellPins service.CellPinStore,
+	cellGateway cellgateway.Turnstile,
 	cellLedger cellgateway.CellLedgerPort,
 	wheel *service.TimingWheelService,
 ) *GatewayHandler {
-	gatewayService.SetCellPins(cellPins)
+	gatewayService.SetCellGateway(cellGateway)
 	gatewayService.SetCellLedger(cellLedger)
 	wheel.ScheduleRecurring("tool_gateway_prune_expired", time.Minute, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := cellPins.Prune(ctx); err != nil {
+		if err := cellLedger.Prune(ctx); err != nil {
 			slog.Warn("tool_gateway_prune_failed")
 		}
 	})
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
 		errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)
+	h.SetCellGateway(cellGateway)
 	h.securityAuditCoordinator = coordinator
 	h.geminiCachedContentService = geminiCachedContentService
 	h.openAIHandler = openAIHandler

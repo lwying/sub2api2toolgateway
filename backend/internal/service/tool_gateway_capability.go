@@ -69,7 +69,7 @@ func (s *GatewayService) IsToolGatewayTargetGroup(ctx context.Context, key *APIK
 	if s == nil || key == nil {
 		return false
 	}
-	if s.cellPins != nil && key.GroupID != nil {
+	if (s.cellGateway != nil || s.cellLedger != nil) && key.GroupID != nil {
 		if dedicated, err := s.HasCellGroup(ctx, key.GroupID, sessionID); err == nil && dedicated {
 			return true
 		}
@@ -84,14 +84,14 @@ func (s *GatewayService) IsToolGatewayTargetGroup(ctx context.Context, key *APIK
 }
 
 // ValidateToolGatewayPreSelection runs read-only C1/C4 validation after client
-// auth and before acquiring any user/account concurrency slot or CellRoute hold
+// auth and before acquiring any user/account concurrency slot or Cell hold
 // whenever the target group exclusively routes to ToolGateway accounts.
 func (s *GatewayService) ValidateToolGatewayPreSelection(ctx context.Context, key *APIKey, sessionID string, cellBody []byte, reqModel string) error {
 	if s == nil || key == nil {
 		return nil
 	}
 	isDedicatedCellGroup := false
-	if s.cellPins != nil && key.GroupID != nil {
+	if (s.cellGateway != nil || s.cellLedger != nil) && key.GroupID != nil {
 		dedicated, err := s.HasCellGroup(ctx, key.GroupID, sessionID)
 		if err == nil && dedicated {
 			isDedicatedCellGroup = true
@@ -179,8 +179,4 @@ func (s *GatewayService) listToolGatewayCandidateAccountsForPrecheck(ctx context
 		return nil
 	}
 	return accounts
-}
-
-func stripToolGatewayExternalPrefixes(raw string) string {
-	return cellgateway.StripExternalPrefixes(raw)
 }

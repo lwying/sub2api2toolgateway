@@ -1,0 +1,1415 @@
+package cellgateway
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+)
+
+const (
+	ClaudeCodeSessionHeader      = "X-Claude-Code-Session-Id"
+	modelNotFoundCooldownTTL     = 5 * time.Minute
+	recentEcosystemTTL           = 2 * time.Hour
+	recentEcosystemMaxEntries    = 4096
+	maxAutoClassifierMessageRows = 8
+)
+
+var proBaseModelSet = map[string]struct{}{
+	"claude-opus-4-6":   {},
+	"claude-opus-4-7":   {},
+	"claude-opus-4-8":   {},
+	"claude-opus-5-5":   {},
+	"claude-opus-5":     {},
+	"claude-sonnet-5-5": {},
+	"claude-sonnet-5":   {},
+	"claude-haiku-5-5":  {},
+}
+
+var fableModelSet = map[string]struct{}{
+	"claude-fable-5-2": {},
+	"claude-fable-5-1": {},
+	"claude-fable-5":   {},
+}
+
+var implicitBackgroundModelSet = map[string]struct{}{
+	"claude-haiku-4-5-20251001": {},
+	"claude-haiku-4-5":          {},
+}
+
+// AuthMode returns the normalized auth_mode ("env" or "login" / "").
+func (a *CellAccount) AuthMode() string {
+	if a == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(a.ExtraString("auth_mode")))
+}
+
+// SubscriptionType returns the normalized subscription tier string from Extra or quota_snapshot.
+func (a *CellAccount) SubscriptionType() string {
+	if a == nil {
+		return ""
+	}
+	if sub := strings.ToLower(strings.TrimSpace(a.ExtraString("subscription_type"))); sub != "" {
+		return sub
+	}
+	if snapshot, ok := a.Extra["quota_snapshot"].(map[string]any); ok {
+		if sub, ok := snapshot["subscription_type"].(string); ok {
+			return strings.ToLower(strings.TrimSpace(sub))
+		}
+	}
+	return ""
+}
+
+func normalizeSubscriptionTier(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "claude_")
+	s = strings.TrimPrefix(s, "claude-")
+	s = strings.TrimPrefix(s, "claude ")
+	return strings.TrimSpace(s)
+}
+
+// SupportsFable reports whether the Cell account's subscription tier or extra usage permits Fable models.
+func (a *CellAccount) SupportsFable() bool {
+	if a == nil {
+		return false
+	}
+	if ExtraBool(a.Extra, "extra_usage_enabled") {
+		return true
+	}
+	switch normalizeSubscriptionTier(a.SubscriptionType()) {
+	case "max", "team", "enterprise":
+		return true
+	default:
+		return false
+	}
+}
+
+// ListingModelIDs returns the authoritative public /v1/models catalog for an unmapped Cell account.
+func (a *CellAccount) ListingModelIDs() []string {
+	if a == nil {
+		return nil
+	}
+	if a.AuthMode() == "env" {
+		models := make([]string, 0, len(claude.DefaultModels))
+		for _, m := range claude.DefaultModels {
+			if IsRetiredModel(m.ID) {
+				continue
+			}
+			models = append(models, m.ID)
+		}
+		return models
+	}
+	includeFable := a.SupportsFable()
+	models := make([]string, 0, len(claude.DefaultModels))
+	for _, m := range claude.DefaultModels {
+		if IsRetiredModel(m.ID) {
+			continue
+		}
+		if _, ok := proBaseModelSet[m.ID]; ok {
+			models = append(models, m.ID)
+			continue
+		}
+		if includeFable {
+			if _, ok := fableModelSet[m.ID]; ok {
+				models = append(models, m.ID)
+			}
+		}
+	}
+	return models
+}
+
+// IsSubscriptionModelSupported reports whether an unmapped Cell account can serve requestedModel.
+func (a *CellAccount) IsSubscriptionModelSupported(requestedModel string) bool {
+	if a == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" {
+		return true
+	}
+	if IsRetiredModel(trimmed) {
+		return false
+	}
+	if a.AuthMode() == "env" {
+		return true
+	}
+	base := stripLongContextSuffixes(trimmed)
+	lowerBase := strings.ToLower(strings.TrimSpace(base))
+	if lowerBase == "" {
+		return false
+	}
+	includeFable := a.SupportsFable()
+	if IsShortAlias(lowerBase) {
+		if lowerBase == "fable" {
+			return includeFable
+		}
+		return true
+	}
+	dottedNormalized := NormalizeDottedModelAlias(lowerBase)
+	dateStripped := NormalizeDottedModelAlias(StripDateSuffix(dottedNormalized))
+	candidates := [5]string{
+		lowerBase,
+		dottedNormalized,
+		dateStripped,
+		strings.ToLower(claude.NormalizeModelID(dottedNormalized)),
+		strings.ToLower(claude.DenormalizeModelID(dottedNormalized)),
+	}
+	for _, candidate := range candidates {
+		if candidate == "" || IsRetiredModel(candidate) {
+			continue
+		}
+		if _, ok := implicitBackgroundModelSet[candidate]; ok {
+			return true
+		}
+		if _, ok := proBaseModelSet[candidate]; ok {
+			return true
+		}
+		if includeFable {
+			if _, ok := fableModelSet[candidate]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsModelSupported reports whether a supports requestedModel (via model_mapping or subscription catalog).
+func (a *CellAccount) IsModelSupported(requestedModel string) bool {
+	if a == nil {
+		return false
+	}
+	mapping := a.ModelMapping()
+	if len(mapping) == 0 {
+		return a.IsSubscriptionModelSupported(requestedModel)
+	}
+	if _, ok := a.ResolveMappedModel(requestedModel); ok {
+		return true
+	}
+	normalized := stripLongContextSuffixes(strings.TrimSpace(requestedModel))
+	if normalized != requestedModel {
+		if _, ok := a.ResolveMappedModel(normalized); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateAccountRequest performs read-only capability and retirement validation on both
+// requestedModel and any account-level mapped target.
+func ValidateAccountRequest(account *CellAccount, body []byte, model string) error {
+	if err := ValidateRequest(body, model); err != nil {
+		return err
+	}
+	if account == nil || !account.IsToolGateway() {
+		return nil
+	}
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return nil
+	}
+	mapped, matched := account.ResolveMappedModel(trimmed)
+	mapped = strings.TrimSpace(mapped)
+	if !matched || mapped == "" {
+		return nil
+	}
+	if IsRetiredModel(mapped) {
+		return fmt.Errorf("model %q maps to retired %q which is no longer supported on ToolGateway", trimmed, mapped)
+	}
+	if !strings.EqualFold(mapped, trimmed) {
+		return ValidateRequest(body, mapped)
+	}
+	return nil
+}
+
+// ModelSupportsFastMode reports whether model supports Anthropic speed="fast" billing.
+func ModelSupportsFastMode(model string) bool {
+	if claude.IsFable52(model) || claude.IsMythos52(model) {
+		return true
+	}
+	modelLower := strings.ToLower(strings.TrimSpace(model))
+	if !strings.Contains(modelLower, "opus") {
+		return false
+	}
+	if strings.Contains(modelLower, "opus-5") || strings.Contains(modelLower, "opus5") {
+		return true
+	}
+	return strings.Contains(modelLower, "4.8") || strings.Contains(modelLower, "4-8")
+}
+
+// ResolveRequestedServiceTier returns "fast" when body requests speed="fast" on a fast-capable model.
+func ResolveRequestedServiceTier(body []byte, model string) string {
+	if len(body) == 0 {
+		return ""
+	}
+	if strings.TrimSpace(jGetBytes(body, "speed").String()) != "fast" {
+		return ""
+	}
+	if !ModelSupportsFastMode(model) {
+		return ""
+	}
+	return "fast"
+}
+
+type modelCooldownKey struct {
+	accountID int64
+	model     string
+}
+
+type modelNotFoundTracker struct {
+	entries sync.Map
+}
+
+func normalizeCooldownModel(model string) string {
+	base := stripLongContextSuffixes(strings.TrimSpace(model))
+	if base == "" {
+		return ""
+	}
+	return strings.ToLower(claude.NormalizeModelID(strings.ToLower(base)))
+}
+
+func (t *modelNotFoundTracker) Mark(accountID int64, model string, now time.Time) {
+	if t == nil || accountID <= 0 {
+		return
+	}
+	norm := normalizeCooldownModel(model)
+	if norm == "" {
+		return
+	}
+	t.entries.Store(modelCooldownKey{accountID: accountID, model: norm}, now.Add(modelNotFoundCooldownTTL))
+}
+
+func (t *modelNotFoundTracker) IsCooledDown(accountID int64, model string, now time.Time) bool {
+	if t == nil || accountID <= 0 {
+		return false
+	}
+	norm := normalizeCooldownModel(model)
+	if norm == "" {
+		return false
+	}
+	k := modelCooldownKey{accountID: accountID, model: norm}
+	v, ok := t.entries.Load(k)
+	if !ok {
+		return false
+	}
+	until, ok := v.(time.Time)
+	if !ok || !until.After(now) {
+		t.entries.Delete(k)
+		return false
+	}
+	return true
+}
+
+// SessionRequest carries read-only routing facts parsed from an inbound Messages request.
+type SessionRequest struct {
+	ToolResult   bool
+	ID           string
+	Continuation bool
+	SideRequest  bool
+}
+
+// ParseSessionRequest parses X-Claude-Code-Session-Id and read-only turn facts from body.
+func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error) {
+	var ids []string
+	if header != nil {
+		ids = header.Values(ClaudeCodeSessionHeader)
+	}
+	if len(ids) != 1 {
+		return SessionRequest{}, errors.New("exactly one conversation identifier is required")
+	}
+	id := ids[0]
+	if id == "" || !utf8.ValidString(id) || len(id) > 256 || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
+		return SessionRequest{}, errors.New("invalid conversation identifier")
+	}
+	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false)}
+	turns := jGetBytes(body, "messages").Array()
+	if len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
+		for _, block := range turns[len(turns)-1].Get("content").Array() {
+			if block.Get("type").String() == "tool_result" {
+				r.ToolResult = true
+				break
+			}
+		}
+	}
+	jGetBytes(body, "messages").ForEach(func(_, m jNode) bool {
+		if m.Get("role").String() == "assistant" {
+			r.Continuation = true
+			return false
+		}
+		if blocks := m.Get("content"); blocks.IsArray() {
+			blocks.ForEach(func(_, block jNode) bool {
+				switch block.Get("type").String() {
+				case "tool_use", "tool_result":
+					r.Continuation = true
+				}
+				return !r.Continuation
+			})
+		}
+		return !r.Continuation
+	})
+	return r, nil
+}
+
+// IsStatelessSideRequest reports whether body is a well-formed tool-less side request eligible for synthetic session routing.
+func IsStatelessSideRequest(body []byte) bool {
+	return isSideRequest(body, true)
+}
+
+// IsToollessSideRequest reports whether body declares no tools and contains no tool_use/tool_result blocks.
+func IsToollessSideRequest(body []byte) bool {
+	tools := jGetBytes(body, "tools")
+	if tools.Exists() && tools.Type != jNull && (!tools.IsArray() || len(tools.Array()) > 0) {
+		return false
+	}
+	hasToolBlock := false
+	jGetBytes(body, "messages").ForEach(func(_, m jNode) bool {
+		if blocks := m.Get("content"); blocks.IsArray() {
+			blocks.ForEach(func(_, block jNode) bool {
+				t := block.Get("type").String()
+				if t == "tool_result" || t == "tool_use" {
+					hasToolBlock = true
+					return false
+				}
+				return true
+			})
+		}
+		return !hasToolBlock
+	})
+	return !hasToolBlock
+}
+
+func isSideRequest(body []byte, validateMessages bool) bool {
+	if validateMessages && !jValidBytes(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := messages.Array()
+	if len(turns) == 0 || turns[len(turns)-1].Get("role").String() != "user" || !IsToollessSideRequest(body) {
+		return false
+	}
+	if hasAmbiguousJSONFields(root, "messages", "tools") {
+		return false
+	}
+	if tools := root.Get("tools"); tools.Exists() && tools.Type == jNull {
+		return false
+	}
+	firstRole := ""
+	for _, turn := range turns {
+		if hasAmbiguousJSONFields(turn, "role", "content") {
+			return false
+		}
+		role := turn.Get("role").String()
+		content := turn.Get("content")
+		if validateMessages {
+			switch role {
+			case "user", "assistant", "system":
+			default:
+				return false
+			}
+			if content.Type != jString && !content.IsArray() {
+				return false
+			}
+		}
+		if firstRole == "" && role != "system" {
+			if role != "user" {
+				return false
+			}
+			firstRole = role
+		}
+		if content.IsArray() {
+			for _, block := range content.Array() {
+				if validateMessages && block.Get("type").Type != jString {
+					return false
+				}
+				if hasAmbiguousJSONFields(block, "type") {
+					return false
+				}
+			}
+		}
+	}
+	return firstRole == "user"
+}
+
+func hasAmbiguousJSONFields(object jNode, fields ...string) bool {
+	ambiguous := false
+	seen := make(map[string]bool, len(fields))
+	object.ForEach(func(key, _ jNode) bool {
+		for _, field := range fields {
+			if strings.EqualFold(key.Str, field) {
+				if key.Str != field || seen[field] {
+					ambiguous = true
+					return false
+				}
+				seen[field] = true
+			}
+		}
+		return true
+	})
+	return ambiguous
+}
+
+func headerHasValue(header http.Header, key string) bool {
+	if header == nil {
+		return false
+	}
+	for _, v := range header.Values(key) {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// IsExplicitSubScopeHeader reports whether header explicitly carries subagent or fork scope metadata.
+func IsExplicitSubScopeHeader(header http.Header) bool {
+	return headerHasValue(header, "X-Claude-Code-Agent-Id") ||
+		headerHasValue(header, "X-AGW-Branch")
+}
+
+// IsSubScopePayload reports whether header/body represents a sub-scope or auxiliary side payload.
+func IsSubScopePayload(header http.Header, body []byte) bool {
+	reqClass := ""
+	if header != nil {
+		reqClass = strings.TrimSpace(header.Get("X-Claude-Code-Request-Class"))
+	}
+	return IsExplicitSubScopeHeader(header) ||
+		reqClass == "auxiliary" ||
+		IsToollessSideRequest(body) ||
+		isNativeWebSearchRequest(body) ||
+		isAutoClassifierRequest(body)
+}
+
+// ShouldInferAuxiliaryClass reports whether X-Claude-Code-Request-Class: auxiliary should be added
+// on a bound non-synthetic segment lacking explicit subagent/branch/class headers.
+func ShouldInferAuxiliaryClass(header http.Header, body []byte, isNew, countOnly, syntheticSession bool) bool {
+	if isNew || countOnly || syntheticSession {
+		return false
+	}
+	if header != nil && len(header.Values("X-Claude-Code-Request-Class")) != 0 {
+		return false
+	}
+	if IsExplicitSubScopeHeader(header) {
+		return false
+	}
+	return isNativeWebSearchRequest(body) || isSingleTurnAuxiliaryRequest(body) || isAutoClassifierRequest(body)
+}
+
+func isAuxiliaryTextBlock(block jNode, requireText bool) bool {
+	if !block.IsObject() || hasAmbiguousJSONFields(block, "type", "text", "cache_control") {
+		return false
+	}
+	validFields := true
+	block.ForEach(func(k, v jNode) bool {
+		switch k.String() {
+		case "type", "text":
+		case "cache_control":
+			if !v.IsObject() {
+				validFields = false
+				return false
+			}
+		default:
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields {
+		return false
+	}
+	if block.Get("type").String() != "text" || block.Get("text").Type != jString {
+		return false
+	}
+	return !requireText || strings.TrimSpace(block.Get("text").String()) != ""
+}
+
+func isAuxiliaryMessage(msg jNode) bool {
+	if !msg.IsObject() || hasAmbiguousJSONFields(msg, "role", "content") {
+		return false
+	}
+	validFields := true
+	msg.ForEach(func(k, _ jNode) bool {
+		if key := k.String(); key != "role" && key != "content" {
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields || msg.Get("role").String() != "user" {
+		return false
+	}
+	content := msg.Get("content")
+	if content.Type == jString {
+		return strings.TrimSpace(content.String()) != ""
+	}
+	if !content.IsArray() {
+		return false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	hasNonEmpty := false
+	for _, block := range blocks {
+		if !isAuxiliaryTextBlock(block, false) {
+			return false
+		}
+		if strings.TrimSpace(block.Get("text").String()) != "" {
+			hasNonEmpty = true
+		}
+	}
+	return hasNonEmpty
+}
+
+func isAuxiliarySystem(sys jNode) bool {
+	if !sys.Exists() || sys.Type == jNull || sys.Type == jString {
+		return true
+	}
+	if !sys.IsArray() {
+		return false
+	}
+	for _, block := range sys.Array() {
+		if !isAuxiliaryTextBlock(block, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWebSearchToolChoice(choice jNode) bool {
+	if !choice.IsObject() || hasAmbiguousJSONFields(choice, "type", "name") {
+		return false
+	}
+	fieldCount := 0
+	validKeys := true
+	choice.ForEach(func(k, _ jNode) bool {
+		fieldCount++
+		switch k.String() {
+		case "type", "name":
+		default:
+			validKeys = false
+			return false
+		}
+		return true
+	})
+	if !validKeys {
+		return false
+	}
+	switch choice.Get("type").String() {
+	case "auto":
+		return fieldCount == 1
+	case "tool":
+		return fieldCount == 2 && choice.Get("name").Type == jString && choice.Get("name").String() == "web_search"
+	default:
+		return false
+	}
+}
+
+func isNativeWebSearchRequest(body []byte) bool {
+	if !jValidBytes(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "tools", "tool_choice", "messages", "system") {
+		return false
+	}
+	tools := root.Get("tools")
+	if !tools.IsArray() {
+		return false
+	}
+	toolItems := tools.Array()
+	if len(toolItems) != 1 || !toolItems[0].IsObject() {
+		return false
+	}
+	tool := toolItems[0]
+	if hasAmbiguousJSONFields(tool, "type", "name", "input_schema") {
+		return false
+	}
+	if tool.Get("type").String() != "web_search_20250305" || tool.Get("name").String() != "web_search" || tool.Get("input_schema").Exists() {
+		return false
+	}
+	if !isWebSearchToolChoice(root.Get("tool_choice")) {
+		return false
+	}
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := messages.Array()
+	if len(turns) != 1 || !isAuxiliaryMessage(turns[0]) {
+		return false
+	}
+	return isAuxiliarySystem(root.Get("system"))
+}
+
+func isSingleTurnAuxiliaryRequest(body []byte) bool {
+	if !isSideRequest(body, true) {
+		return false
+	}
+	root := jParseBytes(body)
+	if hasAmbiguousJSONFields(root, "system") {
+		return false
+	}
+	turns := root.Get("messages").Array()
+	if len(turns) != 1 || !isAuxiliaryMessage(turns[0]) {
+		return false
+	}
+	return isAuxiliarySystem(root.Get("system"))
+}
+
+func auxiliarySystemText(sys jNode) string {
+	if sys.Type == jString {
+		return sys.String()
+	}
+	if !sys.IsArray() {
+		return ""
+	}
+	var sb strings.Builder
+	for _, block := range sys.Array() {
+		if block.Get("type").String() == "text" && block.Get("text").Type == jString {
+			_, _ = sb.WriteString(block.Get("text").String())
+			_ = sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+func isClassifierPrefillMessage(msg jNode) bool {
+	if !msg.IsObject() || hasAmbiguousJSONFields(msg, "role", "content") {
+		return false
+	}
+	validFields := true
+	msg.ForEach(func(k, _ jNode) bool {
+		if key := k.String(); key != "role" && key != "content" {
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields || msg.Get("role").Type != jString || msg.Get("role").String() != "assistant" {
+		return false
+	}
+	content := msg.Get("content")
+	var text string
+	switch {
+	case content.Type == jString:
+		text = content.String()
+	case content.IsArray():
+		blocks := content.Array()
+		if len(blocks) != 1 || !isAuxiliaryTextBlock(blocks[0], true) {
+			return false
+		}
+		text = blocks[0].Get("text").String()
+	default:
+		return false
+	}
+	switch strings.TrimSpace(text) {
+	case "<block>", "<thinking>", "<severity>":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAutoClassifierAnchor(root jNode) bool {
+	stops := root.Get("stop_sequences")
+	if stops.IsArray() {
+		items := stops.Array()
+		if len(items) == 1 {
+			if items[0].Type != jString {
+				return false
+			}
+			switch items[0].String() {
+			case "</block>", "</severity>":
+				return true
+			default:
+				return false
+			}
+		}
+		if len(items) > 1 {
+			return false
+		}
+	} else if stops.Exists() && stops.Type != jNull {
+		return false
+	}
+	sysText := auxiliarySystemText(root.Get("system"))
+	return strings.Contains(sysText, "You are a security monitor for autonomous AI coding agents.") &&
+		(strings.Contains(sysText, "<severity>") || strings.Contains(sysText, "<block>"))
+}
+
+func isAutoClassifierRequest(body []byte) bool {
+	if !jValidBytes(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "model", "messages", "system", "tools", "stream", "stop_sequences", "max_tokens", "thinking") {
+		return false
+	}
+	if stream := root.Get("stream"); stream.Exists() && stream.Type != jFalse {
+		return false
+	}
+	tools := root.Get("tools")
+	if tools.Exists() && tools.Type != jNull && (!tools.IsArray() || len(tools.Array()) > 0) {
+		return false
+	}
+	if !isAuxiliarySystem(root.Get("system")) || !hasAutoClassifierAnchor(root) {
+		return false
+	}
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := messages.Array()
+	if len(turns) < 1 || len(turns) > maxAutoClassifierMessageRows {
+		return false
+	}
+	userCount := len(turns)
+	if turns[len(turns)-1].Get("role").String() == "assistant" {
+		if len(turns) < 2 || !isClassifierPrefillMessage(turns[len(turns)-1]) {
+			return false
+		}
+		userCount = len(turns) - 1
+	}
+	for i := 0; i < userCount; i++ {
+		if !isAuxiliaryMessage(turns[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// StripInboundSpoofedAGWHeaders strips spoofed client X-AGW-* headers while preserving X-AGW-Branch.
+func StripInboundSpoofedAGWHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		trimmed := strings.TrimSpace(k)
+		if strings.HasPrefix(strings.ToLower(trimmed), "x-agw-") && !strings.EqualFold(trimmed, "X-AGW-Branch") {
+			delete(h, k)
+		}
+	}
+}
+
+// StripOutboundAGWHeaders removes all internal X-AGW-* headers from external client responses.
+func StripOutboundAGWHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(k)), "x-agw-") {
+			delete(h, k)
+		}
+	}
+}
+
+// RecentEcosystem records the most recent client ecosystem observed on a Cell.
+type RecentEcosystem struct {
+	LastClientOS      ClientOS
+	LastClientSurface ClientSurface
+	LastActiveAt      time.Time
+}
+
+type ecosystemTracker struct {
+	mu      sync.RWMutex
+	entries map[int64]RecentEcosystem
+}
+
+func (t *ecosystemTracker) Get(accountID int64, now time.Time) (RecentEcosystem, bool) {
+	if t == nil || accountID <= 0 {
+		return RecentEcosystem{}, false
+	}
+	t.mu.RLock()
+	entry, ok := t.entries[accountID]
+	t.mu.RUnlock()
+	if !ok {
+		return RecentEcosystem{}, false
+	}
+	if !entry.LastActiveAt.IsZero() && now.Sub(entry.LastActiveAt) > recentEcosystemTTL {
+		return RecentEcosystem{}, false
+	}
+	return entry, true
+}
+
+func (t *ecosystemTracker) Record(accountID int64, eco ClientEcosystem, now time.Time) {
+	if t == nil || accountID <= 0 {
+		return
+	}
+	eco.OS = normalizeClientOS(string(eco.OS))
+	eco.Surface = normalizeClientSurface(string(eco.Surface))
+	if eco.OS == ClientOSUnknown && eco.Surface == ClientSurfaceAPI {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[int64]RecentEcosystem)
+	}
+	next := RecentEcosystem{
+		LastClientOS:      eco.OS,
+		LastClientSurface: eco.Surface,
+		LastActiveAt:      now,
+	}
+	if existing, ok := t.entries[accountID]; ok && now.Sub(existing.LastActiveAt) <= recentEcosystemTTL {
+		if next.LastClientOS == ClientOSUnknown && existing.LastClientOS != ClientOSUnknown {
+			next.LastClientOS = existing.LastClientOS
+		}
+	} else if len(t.entries) >= recentEcosystemMaxEntries {
+		t.evictLocked(now)
+	}
+	t.entries[accountID] = next
+}
+
+func (t *ecosystemTracker) evictLocked(now time.Time) {
+	for id, entry := range t.entries {
+		if now.Sub(entry.LastActiveAt) > recentEcosystemTTL {
+			delete(t.entries, id)
+		}
+	}
+	if len(t.entries) < recentEcosystemMaxEntries {
+		return
+	}
+	var oldestID int64
+	var oldestAt time.Time
+	first := true
+	for id, entry := range t.entries {
+		if first || entry.LastActiveAt.Before(oldestAt) {
+			oldestID = id
+			oldestAt = entry.LastActiveAt
+			first = false
+		}
+	}
+	if !first {
+		delete(t.entries, oldestID)
+	}
+}
+
+func normalizeClientOS(raw string) ClientOS {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case s == "win32" || s == "windows" || strings.HasPrefix(s, "windows ") || strings.HasPrefix(s, "win32"):
+		return ClientOSWindows
+	case s == "darwin" || s == "macos" || s == "mac" || s == "osx" || s == "mac os x" || strings.HasPrefix(s, "darwin ") || strings.HasPrefix(s, "macos"):
+		return ClientOSMacOS
+	case s == "linux" || strings.HasPrefix(s, "linux "):
+		return ClientOSLinux
+	default:
+		return ClientOSUnknown
+	}
+}
+
+func normalizeClientSurface(raw string) ClientSurface {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "desktop":
+		return ClientSurfaceDesktop
+	case "cli":
+		return ClientSurfaceCLI
+	default:
+		return ClientSurfaceAPI
+	}
+}
+
+var (
+	windowsDrivePathRe = regexp.MustCompile(`(?i)(?:^|[\s"'(\[:=])([A-Z]:\\[^\s"'<>|]{1,256}|[A-Z]:/[^\s"'<>|]{1,256})`)
+	macUsersPathRe     = regexp.MustCompile(`(?:^|[\s"'(\[:=])/Users/[^\s"'<>|/\\]+`)
+	linuxHomePathRe    = regexp.MustCompile(`(?:^|[\s"'(\[:=])/(?:home|root)/[^\s"'<>|/\\]+`)
+	systemReminderRe   = regexp.MustCompile(`(?is)<system-reminder>(.*?)</system-reminder>`)
+)
+
+func inferOSFromPath(path string) ClientOS {
+	p := strings.TrimSpace(path)
+	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return ClientOSWindows
+	}
+	if strings.HasPrefix(p, "/Users/") {
+		return ClientOSMacOS
+	}
+	if strings.HasPrefix(p, "/home/") || strings.HasPrefix(p, "/root/") {
+		return ClientOSLinux
+	}
+	return ClientOSUnknown
+}
+
+func inferOSFromPathMentions(text string) ClientOS {
+	if windowsDrivePathRe.MatchString(text) {
+		return ClientOSWindows
+	}
+	if macUsersPathRe.MatchString(text) {
+		return ClientOSMacOS
+	}
+	if linuxHomePathRe.MatchString(text) {
+		return ClientOSLinux
+	}
+	return ClientOSUnknown
+}
+
+func inferOSFromStructuredText(text string) ClientOS {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	var pathOS ClientOS
+	for _, rawLine := range strings.Split(normalized, "\n") {
+		line := strings.TrimLeft(strings.TrimSpace(rawLine), "-* ")
+		lower := strings.ToLower(line)
+		for _, prefix := range []string{"platform:", "os:", "operating system:", "os version:", "client_workspace.os:"} {
+			if strings.HasPrefix(lower, prefix) {
+				val := strings.TrimSpace(line[len(prefix):])
+				if osVal := normalizeClientOS(val); osVal != ClientOSUnknown {
+					return osVal
+				}
+			}
+		}
+		for _, prefix := range []string{"primary working directory:", "working directory:", "cwd:", "client_workspace.cwd:"} {
+			if strings.HasPrefix(lower, prefix) {
+				val := strings.Trim(strings.TrimSpace(line[len(prefix):]), "\"'`")
+				if osVal := inferOSFromPath(val); osVal != ClientOSUnknown {
+					pathOS = osVal
+				}
+			}
+		}
+	}
+	if pathOS != ClientOSUnknown {
+		return pathOS
+	}
+	return ClientOSUnknown
+}
+
+func inferOSFromSystemReminder(text string) ClientOS {
+	matches := systemReminderRe.FindAllStringSubmatch(text, -1)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		inner := m[1]
+		if osVal := inferOSFromStructuredText(inner); osVal != ClientOSUnknown {
+			return osVal
+		}
+		if osVal := inferOSFromPathMentions(inner); osVal != ClientOSUnknown {
+			return osVal
+		}
+	}
+	return ClientOSUnknown
+}
+
+func collectTextBlocks(field jNode, fn func(string) bool) {
+	if !field.Exists() || field.Type == jNull {
+		return
+	}
+	if field.Type == jString {
+		fn(field.String())
+		return
+	}
+	if !field.IsArray() {
+		return
+	}
+	field.ForEach(func(_, block jNode) bool {
+		if block.Get("type").String() == "text" {
+			if t := block.Get("text"); t.Type == jString {
+				return fn(t.String())
+			}
+		}
+		return true
+	})
+}
+
+// ExtractClientEcosystem extracts ClientOS and ClientSurface read-only from header and body.
+func ExtractClientEcosystem(header http.Header, body []byte) ClientEcosystem {
+	eco := ClientEcosystem{
+		OS:      ClientOSUnknown,
+		Surface: ClientSurfaceAPI,
+	}
+	var root jNode
+	validBody := len(body) > 0 && jValidBytes(body)
+	if validBody {
+		root = jParseBytes(body)
+	}
+	if validBody {
+		if tools := root.Get("tools"); tools.IsArray() {
+			tools.ForEach(func(_, item jNode) bool {
+				if strings.HasPrefix(item.Get("name").String(), "mcp__ccd_turn__") {
+					eco.Surface = ClientSurfaceDesktop
+					return false
+				}
+				return true
+			})
+		}
+	}
+	if eco.Surface == ClientSurfaceAPI && header != nil {
+		ua := strings.ToLower(strings.TrimSpace(header.Get("User-Agent")))
+		xApp := strings.ToLower(strings.TrimSpace(header.Get("X-App")))
+		switch {
+		case strings.Contains(ua, "desktop") || strings.Contains(xApp, "desktop"):
+			eco.Surface = ClientSurfaceDesktop
+		case strings.Contains(ua, "claude-cli") || strings.Contains(ua, "claude-code") || xApp == "cli":
+			eco.Surface = ClientSurfaceCLI
+		}
+	}
+	if validBody {
+		if cw := root.Get("client_workspace"); cw.IsObject() {
+			if osVal := normalizeClientOS(cw.Get("os").String()); osVal != ClientOSUnknown {
+				eco.OS = osVal
+			} else if osVal := inferOSFromPath(cw.Get("cwd").String()); osVal != ClientOSUnknown {
+				eco.OS = osVal
+			}
+		}
+		if eco.OS == ClientOSUnknown {
+			var fallbackPathOS ClientOS
+			collectTextBlocks(root.Get("system"), func(text string) bool {
+				if osVal := inferOSFromStructuredText(text); osVal != ClientOSUnknown {
+					eco.OS = osVal
+					return false
+				}
+				if osVal := inferOSFromSystemReminder(text); osVal != ClientOSUnknown {
+					eco.OS = osVal
+					return false
+				}
+				if fallbackPathOS == ClientOSUnknown {
+					fallbackPathOS = inferOSFromPathMentions(text)
+				}
+				return true
+			})
+			if eco.OS == ClientOSUnknown && fallbackPathOS != ClientOSUnknown {
+				eco.OS = fallbackPathOS
+			}
+		}
+		if eco.OS == ClientOSUnknown {
+			if msgs := root.Get("messages"); msgs.IsArray() {
+				msgs.ForEach(func(_, msg jNode) bool {
+					role := msg.Get("role").String()
+					collectTextBlocks(msg.Get("content"), func(text string) bool {
+						if role == "system" {
+							if osVal := inferOSFromStructuredText(text); osVal != ClientOSUnknown {
+								eco.OS = osVal
+								return false
+							}
+						}
+						if osVal := inferOSFromSystemReminder(text); osVal != ClientOSUnknown {
+							eco.OS = osVal
+							return false
+						}
+						if role == "system" {
+							if osVal := inferOSFromPathMentions(text); osVal != ClientOSUnknown {
+								eco.OS = osVal
+								return false
+							}
+						}
+						return true
+					})
+					return eco.OS == ClientOSUnknown
+				})
+			}
+		}
+	}
+	if eco.OS == ClientOSUnknown && header != nil {
+		if osVal := normalizeClientOS(header.Get("X-Stainless-Os")); osVal != ClientOSUnknown {
+			eco.OS = osVal
+		}
+	}
+	return eco
+}
+
+// FiveHourUtilization returns the synced five_hour window utilization percentage in [0.0, 100.0].
+func (a *CellAccount) FiveHourUtilization(now time.Time) float64 {
+	if a == nil || a.Extra == nil {
+		return 0.0
+	}
+	quota, ok := a.Extra["quota_snapshot"].(map[string]any)
+	if !ok || quota == nil {
+		return 0.0
+	}
+	if util, found := extractFiveHourUtilization(quota, now); found {
+		if math.IsNaN(util) || math.IsInf(util, 0) || util < 0 {
+			return 0.0
+		}
+		if util > 100.0 {
+			return 100.0
+		}
+		return util
+	}
+	return 0.0
+}
+
+func extractFiveHourUtilization(quota map[string]any, now time.Time) (float64, bool) {
+	checkWindow := func(w map[string]any) (float64, bool) {
+		if w == nil {
+			return 0, false
+		}
+		kind, _ := w["kind"].(string)
+		if kind != "five_hour" {
+			return 0, false
+		}
+		util, ok := ToFloat64(w["utilization"])
+		if !ok {
+			return 0, false
+		}
+		if rawReset, ok := w["resets_at"].(string); ok && strings.TrimSpace(rawReset) != "" {
+			if resetsAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawReset)); err == nil && !resetsAt.After(now) {
+				var observedAt time.Time
+				if rawObs, ok := w["observed_at"].(string); ok && strings.TrimSpace(rawObs) != "" {
+					if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawObs)); err == nil {
+						observedAt = parsed
+					}
+				}
+				if observedAt.IsZero() || observedAt.Before(resetsAt) {
+					return 0.0, true
+				}
+			}
+		}
+		return util, true
+	}
+	switch windows := quota["windows"].(type) {
+	case []any:
+		for _, item := range windows {
+			if w, ok := item.(map[string]any); ok {
+				if util, found := checkWindow(w); found {
+					return util, true
+				}
+			}
+		}
+	case []map[string]any:
+		for _, w := range windows {
+			if util, found := checkWindow(w); found {
+				return util, true
+			}
+		}
+	}
+	if direct, ok := quota["five_hour"].(map[string]any); ok && direct != nil {
+		if util, ok := ToFloat64(direct["utilization"]); ok {
+			return util, true
+		}
+	}
+	return 0, false
+}
+
+func isLoginCandidate(a *CellAccount) bool {
+	return a != nil && a.IsToolGateway() && a.AuthMode() != "env"
+}
+
+func hasLoginCandidate(rows []CellAccount) bool {
+	for i := range rows {
+		if isLoginCandidate(&rows[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func idleTier(act ActivitySnapshot) int {
+	if act.ActiveHolds == 0 && act.Recent2hDistinctUsers == 0 {
+		return 0
+	}
+	if act.ActiveHolds == 0 {
+		return 1
+	}
+	return 2
+}
+
+func ecosystemMatchRank(reqEco ClientEcosystem, cellEco RecentEcosystem, hasCellEco bool) int {
+	if reqEco.OS == ClientOSUnknown && reqEco.Surface == ClientSurfaceAPI {
+		return 0
+	}
+	if !hasCellEco {
+		return 0
+	}
+	if reqEco.OS != ClientOSUnknown {
+		if cellEco.LastClientOS == reqEco.OS && cellEco.LastClientSurface == reqEco.Surface {
+			return 0
+		}
+		if cellEco.LastClientOS == reqEco.OS {
+			return 1
+		}
+		if cellEco.LastClientOS == ClientOSUnknown {
+			return 2
+		}
+		return 3
+	}
+	if cellEco.LastClientSurface == reqEco.Surface {
+		return 0
+	}
+	if cellEco.LastClientSurface == ClientSurfaceAPI {
+		return 1
+	}
+	return 2
+}
+
+func orderCandidatesWithAffinity(rows []CellAccount, preferredIDs []int64) []CellAccount {
+	if len(preferredIDs) == 0 || len(rows) <= 1 {
+		return rows
+	}
+	rank := make(map[int64]int, len(preferredIDs))
+	for i, id := range preferredIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := rank[id]; !exists {
+			rank[id] = i
+		}
+	}
+	if len(rank) == 0 {
+		return rows
+	}
+	preferred := make([]CellAccount, 0, len(rank))
+	others := make([]CellAccount, 0, len(rows))
+	for _, row := range rows {
+		if _, ok := rank[row.ID]; ok {
+			preferred = append(preferred, row)
+		} else {
+			others = append(others, row)
+		}
+	}
+	if len(preferred) == 0 {
+		return rows
+	}
+	sort.SliceStable(preferred, func(i, j int) bool {
+		return rank[preferred[i].ID] < rank[preferred[j].ID]
+	})
+	ordered := make([]CellAccount, 0, len(rows))
+	ordered = append(ordered, preferred...)
+	ordered = append(ordered, others...)
+	return ordered
+}
+
+// OrderCandidates deterministically orders Cell candidates by Priority, tenant history affinity,
+// idle tier, client ecosystem match, five_hour utilization, recent distinct users, active holds, and ID.
+func OrderCandidates(
+	rows []CellAccount,
+	preferredIDs []int64,
+	activity map[int64]ActivitySnapshot,
+	ecoLookup func(int64) (RecentEcosystem, bool),
+	reqEco ClientEcosystem,
+	now time.Time,
+) []CellAccount {
+	if len(rows) <= 1 {
+		return rows
+	}
+	ordered := make([]CellAccount, len(rows))
+	copy(ordered, rows)
+
+	// Key 1: strictly bucket by Account.Priority ascending (stable within tier).
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].Priority < ordered[j].Priority
+	})
+
+	if !hasLoginCandidate(ordered) {
+		return orderCandidatesWithAffinity(ordered, preferredIDs)
+	}
+
+	affinityRank := make(map[int64]int, len(preferredIDs))
+	for i, id := range preferredIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := affinityRank[id]; !exists {
+			affinityRank[id] = i
+		}
+	}
+
+	type loginSortKey struct {
+		idleTier    int
+		ecoRank     int
+		fiveHrUtil  float64
+		recentUsers int
+		activeHolds int
+		accountID   int64
+	}
+	buildKey := func(a *CellAccount) loginSortKey {
+		var act ActivitySnapshot
+		if activity != nil {
+			act = activity[a.ID]
+		}
+		var cellEco RecentEcosystem
+		var hasEco bool
+		if ecoLookup != nil {
+			cellEco, hasEco = ecoLookup(a.ID)
+		}
+		return loginSortKey{
+			idleTier:    idleTier(act),
+			ecoRank:     ecosystemMatchRank(reqEco, cellEco, hasEco),
+			fiveHrUtil:  a.FiveHourUtilization(now),
+			recentUsers: act.Recent2hDistinctUsers,
+			activeHolds: act.ActiveHolds,
+			accountID:   a.ID,
+		}
+	}
+
+	for start := 0; start < len(ordered); {
+		prio := ordered[start].Priority
+		end := start + 1
+		for end < len(ordered) && ordered[end].Priority == prio {
+			end++
+		}
+		tier := ordered[start:end]
+		if len(tier) > 1 {
+			preferred := make([]CellAccount, 0, len(tier))
+			others := make([]CellAccount, 0, len(tier))
+			for i := range tier {
+				if _, ok := affinityRank[tier[i].ID]; ok {
+					preferred = append(preferred, tier[i])
+				} else {
+					others = append(others, tier[i])
+				}
+			}
+			if len(preferred) > 1 {
+				sort.SliceStable(preferred, func(i, j int) bool {
+					return affinityRank[preferred[i].ID] < affinityRank[preferred[j].ID]
+				})
+			}
+
+			loginSlots := make([]int, 0, len(others))
+			loginAccounts := make([]CellAccount, 0, len(others))
+			loginKeys := make([]loginSortKey, 0, len(others))
+			for idx := range others {
+				if isLoginCandidate(&others[idx]) {
+					loginSlots = append(loginSlots, idx)
+					loginAccounts = append(loginAccounts, others[idx])
+					loginKeys = append(loginKeys, buildKey(&others[idx]))
+				}
+			}
+			if len(loginAccounts) > 1 {
+				orderIdx := make([]int, len(loginAccounts))
+				for i := range orderIdx {
+					orderIdx[i] = i
+				}
+				sort.SliceStable(orderIdx, func(i, j int) bool {
+					ka, kb := loginKeys[orderIdx[i]], loginKeys[orderIdx[j]]
+					if ka.idleTier != kb.idleTier {
+						return ka.idleTier < kb.idleTier
+					}
+					if ka.ecoRank != kb.ecoRank {
+						return ka.ecoRank < kb.ecoRank
+					}
+					if ka.fiveHrUtil != kb.fiveHrUtil {
+						return ka.fiveHrUtil < kb.fiveHrUtil
+					}
+					if ka.recentUsers != kb.recentUsers {
+						return ka.recentUsers < kb.recentUsers
+					}
+					if ka.activeHolds != kb.activeHolds {
+						return ka.activeHolds < kb.activeHolds
+					}
+					return ka.accountID < kb.accountID
+				})
+				for pos, slot := range loginSlots {
+					others[slot] = loginAccounts[orderIdx[pos]]
+				}
+			}
+			copy(tier[:len(preferred)], preferred)
+			copy(tier[len(preferred):], others)
+		}
+		start = end
+	}
+	return ordered
+}

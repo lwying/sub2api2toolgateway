@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -102,8 +102,6 @@ func TestCellRouterRoutesHeaderlessStatelessSideRequestsAndFailsClosedOtherwise(
 					Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
 				}, nil
 			})
-			pins := &sideRequestPin{}
-			f.handler.gatewayService.SetCellPins(pins)
 
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
@@ -124,9 +122,9 @@ func TestCellRouterRoutesHeaderlessStatelessSideRequestsAndFailsClosedOtherwise(
 			if tc.wantStatus == http.StatusOK {
 				require.Equal(t, 1, calls)
 				require.True(t, strings.HasPrefix(forwardedSessionID, "agw-side-"), "expected synthetic session id, got %q", forwardedSessionID)
-				require.Zero(t, pins.boundAccount)
-				require.Equal(t, 1, pins.finishes)
-				require.Zero(t, pins.toolWaits)
+				require.Zero(t, f.ledger.TotalBindings())
+				require.Zero(t, f.ledger.TotalActiveHolds())
+				require.Zero(t, f.ledger.TotalActivePosts())
 			} else {
 				require.Zero(t, calls)
 				require.Contains(t, w.Body.String(), "invalid_request_error")
@@ -135,17 +133,20 @@ func TestCellRouterRoutesHeaderlessStatelessSideRequestsAndFailsClosedOtherwise(
 	}
 }
 
-type provisionalThenBoundPin struct {
-	recordingCellPinStore
+type provisionalThenBoundLedger struct {
+	*cellgateway.MemCellLedgerAdapter
 	busyRemaining atomic.Int32
 	resolvedID    int64
 }
 
-func (p *provisionalThenBoundPin) Lookup(_ context.Context, _ service.CellSessionKey) (int64, error) {
+func (p *provisionalThenBoundLedger) LookupSession(ctx context.Context, key cellgateway.SessionKey) (int64, error) {
 	if p.busyRemaining.Add(-1) >= 0 {
-		return 0, service.ErrCellBusy
+		return 0, cellgateway.ErrCellBusy
 	}
-	return p.resolvedID, nil
+	if p.resolvedID > 0 {
+		p.SeedSessionBinding(key.Group, key.User, key.ID, p.resolvedID)
+	}
+	return p.MemCellLedgerAdapter.LookupSession(ctx, key)
 }
 
 func TestCellRouterCountTokensWaitsForSameSessionProvisionalHold(t *testing.T) {
@@ -160,9 +161,10 @@ func TestCellRouterCountTokensWaitsForSameSessionProvisionalHold(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"input_tokens":42}`)),
 			}, nil
 		})
-		pins := &provisionalThenBoundPin{resolvedID: 911}
-		pins.busyRemaining.Store(2)
-		f.handler.gatewayService.SetCellPins(pins)
+		wrapped := &provisionalThenBoundLedger{MemCellLedgerAdapter: f.ledger, resolvedID: 911}
+		wrapped.busyRemaining.Store(2)
+		f.handler.gatewayService.SetCellLedger(wrapped)
+		f.handler.SetCellGateway(cellgateway.New(f.handler.cfg, wrapped, nil))
 
 		w := f.post("/v1/messages/count_tokens", cellRequest)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -176,9 +178,10 @@ func TestCellRouterCountTokensWaitsForSameSessionProvisionalHold(t *testing.T) {
 			calls++
 			return nil, nil
 		})
-		pins := &provisionalThenBoundPin{resolvedID: 0}
-		pins.busyRemaining.Store(1)
-		f.handler.gatewayService.SetCellPins(pins)
+		wrapped := &provisionalThenBoundLedger{MemCellLedgerAdapter: f.ledger, resolvedID: 0}
+		wrapped.busyRemaining.Store(1)
+		f.handler.gatewayService.SetCellLedger(wrapped)
+		f.handler.SetCellGateway(cellgateway.New(f.handler.cfg, wrapped, nil))
 
 		historyBody := `{"model":"claude-sonnet-4.5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"prior"},{"role":"user","content":"next"}]}`
 		w := f.post("/v1/messages/count_tokens", historyBody)

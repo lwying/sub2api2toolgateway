@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -76,188 +77,88 @@ func (c *rshT09ConcurrencyCache) GetAccountWaitingCount(context.Context, int64) 
 func (c *rshT09ConcurrencyCache) IncrementWaitCount(context.Context, int64, int) (bool, error) {
 	return true, nil
 }
-func (c *rshT09ConcurrencyCache) DecrementWaitCount(context.Context, int64) error     { return nil }
-func (c *rshT09ConcurrencyCache) GetUserConcurrency(context.Context, int64) (int, error) { return 0, nil }
-
-type rshT09Hold struct {
-	accountID     int64
-	freshHold     bool
-	acceptedOrder int64
-	terminalSeen  bool
-	toolWait      bool
+func (c *rshT09ConcurrencyCache) DecrementWaitCount(context.Context, int64) error { return nil }
+func (c *rshT09ConcurrencyCache) GetUserConcurrency(context.Context, int64) (int, error) {
+	return 0, nil
 }
 
-type rshT09Post struct {
-	accountID int64
-	sessionID string
-	ordinal   int64
-	accepted  bool
+type rshT09CellLedger struct {
+	*cellgateway.MemCellLedgerAdapter
+	groupID    int64
+	userID     int64
+	beginCalls atomic.Int64
 }
 
-type rshT09Waiter struct{}
-
-func (rshT09Waiter) First(context.Context) (bool, error) { return true, nil }
-func (rshT09Waiter) Wait(context.Context) error          { return nil }
-func (rshT09Waiter) Close()                              {}
-
-type rshT09CellPinStore struct {
-	mu         sync.Mutex
-	cellIDs    []int64
-	nextOrd    int64
-	beginCalls int
-	holds      map[string]*rshT09Hold
-	posts      map[string]*rshT09Post
-	bindings   map[string]int64
-}
-
-func newRSHT09CellPinStore(ids ...int64) *rshT09CellPinStore {
-	return &rshT09CellPinStore{
-		cellIDs:  ids,
-		holds:    make(map[string]*rshT09Hold),
-		posts:    make(map[string]*rshT09Post),
-		bindings: make(map[string]int64),
+func newRSHT09CellLedger(t *testing.T, group *service.Group, accounts []service.Account) *rshT09CellLedger {
+	t.Helper()
+	mem := cellgateway.NewMemCellLedgerAdapter()
+	gid := int64(9801)
+	if group != nil && group.ID > 0 {
+		gid = group.ID
+		mem.PutGroup(cellgateway.MemGroup{
+			ID:       group.ID,
+			Name:     group.Name,
+			Platform: group.Platform,
+		})
 	}
-}
-
-func (s *rshT09CellPinStore) seedBoundIdle(sessionID string, accountID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.bindings[sessionID] = accountID
-}
-
-func (s *rshT09CellPinStore) seedBoundActiveParent(sessionID string, accountID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.bindings[sessionID] = accountID
-	s.holds[sessionID] = &rshT09Hold{
-		accountID:     accountID,
-		freshHold:     false,
-		acceptedOrder: 1,
-		toolWait:      true,
-	}
-}
-
-func (s *rshT09CellPinStore) GroupMode(context.Context, int64, string) (service.CellGroupMode, error) {
-	return service.CellGroupDedicated, nil
-}
-
-func (s *rshT09CellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]int64(nil), s.cellIDs...), nil
-}
-
-func (s *rshT09CellPinStore) Lookup(_ context.Context, k service.CellSessionKey) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bindings[k.ID], nil
-}
-
-func (s *rshT09CellPinStore) Admitted(context.Context, int64, [32]byte) (bool, error) {
-	return true, nil
-}
-
-func (s *rshT09CellPinStore) Join(context.Context, int64, int) (service.CellWaiter, error) {
-	return rshT09Waiter{}, nil
-}
-
-func (s *rshT09CellPinStore) Wake(context.Context, int64) error  { return nil }
-func (s *rshT09CellPinStore) Prune(context.Context) error { return nil }
-
-func (s *rshT09CellPinStore) Begin(_ context.Context, p *service.CellPost, _ bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.beginCalls++
-	if p.CountOnly {
-		return nil
-	}
-	s.nextOrd++
-	h, exists := s.holds[p.Key.ID]
-	if !exists {
-		h = &rshT09Hold{accountID: p.Account, freshHold: true}
-		s.holds[p.Key.ID] = h
-		p.CreatedHold = true
-	}
-	s.posts[p.Fence] = &rshT09Post{
-		accountID: p.Account,
-		sessionID: p.Key.ID,
-		ordinal:   s.nextOrd,
-	}
-	return nil
-}
-
-func (s *rshT09CellPinStore) Accept(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if p.CountOnly {
-		return nil
-	}
-	if !p.SideRequest {
-		s.bindings[p.Key.ID] = p.Account
-	}
-	post, ok := s.posts[p.Fence]
-	if !ok {
-		return nil
-	}
-	post.accepted = true
-	if h, ok := s.holds[p.Key.ID]; ok && post.ordinal > h.acceptedOrder {
-		h.acceptedOrder = post.ordinal
-		h.freshHold = false
-	}
-	return nil
-}
-
-func (s *rshT09CellPinStore) Finish(_ context.Context, p service.CellPost, rejected bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	post, ok := s.posts[p.Fence]
-	if !ok {
-		return nil
-	}
-	delete(s.posts, p.Fence)
-	h, ok := s.holds[p.Key.ID]
-	if !ok {
-		return nil
-	}
-	if !rejected && post.ordinal == h.acceptedOrder {
-		h.terminalSeen = true
-	}
-	hasRemaining := false
-	for _, other := range s.posts {
-		if other.accountID == h.accountID && other.sessionID == p.Key.ID {
-			hasRemaining = true
-			break
+	for _, a := range accounts {
+		gids := append([]int64(nil), a.GroupIDs...)
+		if len(gids) == 0 {
+			for _, ag := range a.AccountGroups {
+				if ag.GroupID > 0 {
+					gids = append(gids, ag.GroupID)
+				}
+			}
+		}
+		if len(gids) == 0 {
+			gids = []int64{gid}
+		}
+		ca := cellgateway.CellAccount{
+			ID:          a.ID,
+			Name:        a.Name,
+			Platform:    a.Platform,
+			Type:        a.Type,
+			Status:      a.Status,
+			Schedulable: a.Schedulable,
+			Concurrency: a.Concurrency,
+			Priority:    a.Priority,
+			GroupIDs:    gids,
+			Credentials: a.Credentials,
+			Extra:       a.Extra,
+		}
+		mem.PutAccount(ca)
+		mem.BindAccountGroups(ca.ID, gids)
+		if ca.IsToolGateway() {
+			_, err := mem.AdmitCell(context.Background(), ca.ID)
+			require.NoError(t, err)
 		}
 	}
-	if (h.terminalSeen || (h.acceptedOrder == 0 && h.freshHold)) && !hasRemaining {
-		delete(s.holds, p.Key.ID)
+	return &rshT09CellLedger{
+		MemCellLedgerAdapter: mem,
+		groupID:              gid,
+		userID:               8802,
 	}
-	return nil
 }
 
-func (s *rshT09CellPinStore) Retain(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.posts, p.Fence)
-	return nil
+func (s *rshT09CellLedger) SelectAndLease(
+	ctx context.Context,
+	req cellgateway.LeaseRequest,
+	fn func(ctx context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error),
+) error {
+	s.beginCalls.Add(1)
+	return s.MemCellLedgerAdapter.SelectAndLease(ctx, req, fn)
 }
 
-func (s *rshT09CellPinStore) ToolWait(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if post, ok := s.posts[p.Fence]; ok {
-		delete(s.posts, p.Fence)
-		if h, ok := s.holds[p.Key.ID]; ok && h.acceptedOrder == post.ordinal {
-			h.toolWait = true
-		}
-	}
-	return nil
+func (s *rshT09CellLedger) seedBoundIdle(sessionID string, accountID int64) {
+	s.SeedSessionBinding(s.groupID, s.userID, sessionID, accountID)
 }
 
-func (s *rshT09CellPinStore) activeCounts() (begins, holds, posts, bindings int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.beginCalls, len(s.holds), len(s.posts), len(s.bindings)
+func (s *rshT09CellLedger) seedBoundActiveParent(sessionID string, accountID int64) {
+	s.SeedActiveParentHold(s.groupID, s.userID, sessionID, accountID, true)
+}
+
+func (s *rshT09CellLedger) activeCounts() (begins, holds, posts, bindings int) {
+	return int(s.beginCalls.Load()), s.TotalActiveHolds(), s.TotalActivePosts(), s.TotalBindings()
 }
 
 type rshT09UpstreamFunc func(req *http.Request, body []byte, accountID int64) (*http.Response, error)
@@ -327,7 +228,7 @@ const rshT09ValidCustomerKey = "sk-customer-valid-rsh-t09"
 type rshT09Harness struct {
 	router   *gin.Engine
 	gw       *service.GatewayService
-	pins     *rshT09CellPinStore
+	pins     *rshT09CellLedger
 	slots    *rshT09ConcurrencyCache
 	upstream *rshT09Upstream
 }
@@ -396,16 +297,10 @@ func newRSHT09Harness(t *testing.T, group *service.Group, accounts []service.Acc
 		compositeResolver, nil, nil,
 	)
 
-	var pins *rshT09CellPinStore
+	var pins *rshT09CellLedger
 	if dedicatedPins {
-		cellIDs := make([]int64, 0, len(accounts))
-		for _, a := range accounts {
-			if a.IsToolGateway() {
-				cellIDs = append(cellIDs, a.ID)
-			}
-		}
-		pins = newRSHT09CellPinStore(cellIDs...)
-		gw.SetCellPins(pins)
+		pins = newRSHT09CellLedger(t, group, accounts)
+		gw.SetCellLedger(pins)
 	}
 
 	openAIGateway := service.NewOpenAIGatewayService(
@@ -524,10 +419,10 @@ func TestRSHT09_C1_AllModeToolGatewaySonnet46Retirement(t *testing.T) {
 			name:     "explicit_model_mapping_with_allowlist",
 			authMode: "env",
 			mapping: map[string]any{
-				"claude-sonnet-4-6":     "claude-sonnet-4-6",
-				"claude-sonnet-4.6":     "claude-sonnet-4-6",
-				"legacy-sonnet-46-map":  "claude-sonnet-4-6",
-				"claude-sonnet-5-5":     "claude-sonnet-5-5",
+				"claude-sonnet-4-6":    "claude-sonnet-4-6",
+				"claude-sonnet-4.6":    "claude-sonnet-4-6",
+				"legacy-sonnet-46-map": "claude-sonnet-4-6",
+				"claude-sonnet-5-5":    "claude-sonnet-5-5",
 			},
 			allowlist: []string{"claude-sonnet-4-6", "claude-sonnet-5-5", "legacy-sonnet-46-map"},
 		},
@@ -604,7 +499,7 @@ func TestRSHT09_C1_AllModeToolGatewaySonnet46Retirement(t *testing.T) {
 					require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 					require.Empty(t, hReq.upstream.snapshot(), "retired model must never reach Cell")
 					begins, holds, posts, bindings := hReq.pins.activeCounts()
-					require.Zero(t, begins, "retired model must be rejected before CellPinStore.Begin")
+					require.Zero(t, begins, "retired model must be rejected before SelectAndLease")
 					require.Zero(t, holds)
 					require.Zero(t, posts)
 					require.Zero(t, bindings)
@@ -1009,16 +904,16 @@ func TestRSHT09_C3_MessagesSubpathAuthHeaderSanitizationAndFailover(t *testing.T
 			RateMultiplier: 1,
 		}
 		nonTG := service.Account{
-			ID:          929,
-			Name:        "ordinary-anthropic-key",
-			Platform:    service.PlatformAnthropic,
-			Type:        service.AccountTypeAPIKey,
-			Status:      service.StatusActive,
-			Schedulable: true,
-			Concurrency: 4,
-			Credentials: map[string]any{"api_key": "sk-ant-api03-dummy", "base_url": "https://api.anthropic.com"},
-			Extra:       map[string]any{"anthropic_passthrough": true},
-			GroupIDs:    []int64{nonTGGroup.ID},
+			ID:            929,
+			Name:          "ordinary-anthropic-key",
+			Platform:      service.PlatformAnthropic,
+			Type:          service.AccountTypeAPIKey,
+			Status:        service.StatusActive,
+			Schedulable:   true,
+			Concurrency:   4,
+			Credentials:   map[string]any{"api_key": "sk-ant-api03-dummy", "base_url": "https://api.anthropic.com"},
+			Extra:         map[string]any{"anthropic_passthrough": true},
+			GroupIDs:      []int64{nonTGGroup.ID},
 			AccountGroups: []service.AccountGroup{{AccountID: 929, GroupID: nonTGGroup.ID}},
 		}
 		h := newRSHT09Harness(t, nonTGGroup, []service.Account{nonTG}, false, nil)

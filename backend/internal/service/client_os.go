@@ -19,7 +19,7 @@ const (
 
 // ErrClientOSNotAllowed is returned when a request's detected operating system
 // is not permitted by the target group's AllowedClientOS allowlist.
-var ErrClientOSNotAllowed = errors.New("Your operating system is not permitted for this group")
+var ErrClientOSNotAllowed = errors.New("Your operating system is not permitted for this group") //nolint:staticcheck // user-facing Anthropic permission_error message
 
 const (
 	maxClientOSBodyHeadInspectBytes = 64 * 1024
@@ -265,7 +265,7 @@ func scanPlatformHintBytes(buf []byte) string {
 		}
 		if i > 0 && isClientOSASCIILetter(buf[i-1]) {
 			// Allow JSON-escaped whitespace immediately before "Platform:" (e.g. \nPlatform:, \r\nPlatform:, \tPlatform:).
-			if !(i >= 2 && buf[i-2] == '\\' && (buf[i-1] == 'n' || buf[i-1] == 'r' || buf[i-1] == 't')) {
+			if i < 2 || buf[i-2] != '\\' || (buf[i-1] != 'n' && buf[i-1] != 'r' && buf[i-1] != 't') {
 				continue
 			}
 		}

@@ -262,7 +262,9 @@ func TestAccountHandlerListAndGetByIDCellAdmitted(t *testing.T) {
 
 			byID := make(map[int64]map[string]any, 3)
 			for _, item := range payload.Data.Items {
-				byID[int64(item["id"].(float64))] = item
+				idVal, ok := item["id"].(float64)
+				require.True(t, ok)
+				byID[int64(idVal)] = item
 			}
 			val101, has101 := byID[101]["cell_admitted"]
 			require.True(t, has101)
@@ -447,7 +449,9 @@ func TestAccountHandlerToolGatewayCurrentConcurrencyUsesRunHoldsNotRedis(t *test
 
 			byID := make(map[int64]map[string]any, 3)
 			for _, item := range payload.Data.Items {
-				byID[int64(item["id"].(float64))] = item
+				idVal, ok := item["id"].(float64)
+				require.True(t, ok)
+				byID[int64(idVal)] = item
 			}
 			require.Equal(t, float64(1), byID[101]["current_concurrency"], "ToolGateway current_concurrency must reflect active run holds (1 <= 3), never Redis 17")
 			require.Equal(t, float64(0), byID[102]["current_concurrency"], "ToolGateway current_concurrency must reflect active run holds (0), never Redis 9")

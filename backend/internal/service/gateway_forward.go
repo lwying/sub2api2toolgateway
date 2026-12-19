@@ -167,7 +167,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}()
 	beginUpstreamResponseModelObservation(c)
 	if account.IsToolGateway() {
-		return s.forwardCellMessages(ctx, c, account, parsed, startTime)
+		if c != nil {
+			StripOutboundAGWHeaders(c.Writer.Header())
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    "api_error",
+					"message": ErrCellUnavailable.Error(),
+				},
+			})
+		}
+		return nil, ErrCellResponseWritten
 	}
 
 	// Web Search 模拟：纯 web_search 请求时，直接调用搜索 API 构造响应

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -16,21 +15,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// shouldFallbackCellCountTokensLocally reports whether a ToolGateway Cell's
-// count_tokens response indicates that the Cell is a subscription ("login" or
-// default non-"env") Cell without a count_tokens endpoint/key (404/503) and
-// should fall back to local Anthropic token estimation. Never swallows env-mode
-// 503s (real upstream outage with Retry-After), 401 cell_key refusals, or 400s.
-func shouldFallbackCellCountTokensLocally(account *Account, statusCode int) bool {
-	if account == nil || !account.IsToolGateway() {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(account.GetExtraString("auth_mode")), "env") {
-		return false
-	}
-	return statusCode == http.StatusServiceUnavailable || statusCode == http.StatusNotFound
-}
-
 // ForwardCountTokens 转发 count_tokens 请求到上游 API
 // 特点：不记录使用量、仅支持非流式响应
 func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) error {
@@ -39,45 +23,11 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return fmt.Errorf("parse request: empty request")
 	}
 	if account.IsToolGateway() {
-		if err := ValidateToolGatewayAccountRequest(account, parsed.Body.Bytes(), parsed.Model); err != nil {
-			_ = s.finishCellPost(ctx, parsed.CellRoute, true)
-			stripAGWHeaders(c.Writer.Header())
-			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return err
+		if c != nil && c.Writer != nil {
+			StripOutboundAGWHeaders(c.Writer.Header())
 		}
-		if err := s.validateCellDispatch(parsed, account, c.Request.Header, true); err != nil {
-			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
-			return err
-		}
-		accepted := false
-		if parsed.CellRoute != nil && parsed.CellRoute.post.New {
-			// Counting cannot start a Run, so every exit settles this reservation.
-			defer func() { _ = s.finishCellPost(ctx, parsed.CellRoute, !accepted) }()
-		}
-		resp, err := s.requestCell(ctx, c, account, parsed.Body.Bytes(), "/v1/messages/count_tokens", parsed.CellRoute)
-		if err == nil {
-			defer func() { _ = resp.Body.Close() }()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if err = s.acceptCellPost(ctx, parsed.CellRoute); err == nil {
-					accepted = true
-				}
-			}
-			if err == nil && shouldFallbackCellCountTokensLocally(account, resp.StatusCode) {
-				if estimated, estErr := estimateAnthropicCountTokensLocally(parsed.Body.Bytes()); estErr == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-					stripAGWHeaders(c.Writer.Header())
-					c.JSON(http.StatusOK, gin.H{"input_tokens": estimated})
-					return nil
-				}
-			}
-			if err == nil {
-				err = s.writeCellJSON(ctx, c, account, resp)
-			}
-		}
-		if err != nil && !c.Writer.Written() {
-			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Node Ingress request failed")
-		}
-		return err
+		s.countTokensError(c, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error())
+		return ErrCellUnavailable
 	}
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。

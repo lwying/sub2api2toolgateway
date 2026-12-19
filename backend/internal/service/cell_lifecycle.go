@@ -46,10 +46,6 @@ func (a *Account) CellAdmitsWithGroupLatch(p CellPost, now time.Time, wasGroupSt
 		(p.PenetratesHardCooldown || (a.CellNodeSchedulable() && !a.CellHardCooldown(p.Model, now)))
 }
 
-func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
-	return a.cellAdmitsPostWithLatch(p, now, false)
-}
-
 func (a *Account) cellAdmitsPostWithLatch(p CellPost, now time.Time, wasGroupSticky bool) bool {
 	if !a.IsToolGateway() || !a.IsActive() || !a.Schedulable || a.CellRouteAuthFailed() ||
 		(a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt)) {

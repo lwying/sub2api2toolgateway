@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -38,18 +39,25 @@ func TestCellCompatibilityAdaptersNeverDispatch(t *testing.T) {
 }
 
 func TestToolGatewayRefusesExpiredProxy(t *testing.T) {
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+	c.Request.Header.Set(claudeCodeSessionHeader, "sess-expired-proxy")
 	a := newAnthropicAPIKeyAccountForTest()
-	a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "test"}
+	a.Schedulable = true
+	a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "test", "auth_mode": "env"}
 	id := int64(11)
 	a.ProxyFallbackOriginID = &id
 	a.ProxyID = nil
 	u := &anthropicHTTPUpstreamRecorder{err: errors.New("unexpected dial")}
+	ledger := newServiceTestMemLedger(t, nil, a)
 	svc := &GatewayService{cfg: &config.Config{}, httpUpstream: u}
-	_, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Body: NewRequestBodyRef([]byte(`{}`))})
+	wireServiceTestTurnstile(svc, ledger, a)
+	handled, _, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", false, false, 0)
+	require.True(t, handled)
 	require.Error(t, err)
 	require.Nil(t, u.lastReq, "must reject before network I/O")
+	require.Zero(t, ledger.TotalActiveHolds(), "pre-send proxy error must roll back provisional hold")
 }
 
 func TestToolGatewayUnknownResponseIsTerminal(t *testing.T) {
@@ -59,15 +67,33 @@ func TestToolGatewayUnknownResponseIsTerminal(t *testing.T) {
 		err  error
 	}{{"lost response", nil, &url.Error{Op: "Post", URL: "https://node.example/v1/messages?tag=private-marker", Err: errors.New("connection reset by peer")}}, {"truncated JSON", &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"bad"`))}, nil}} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/messages?tag=private-marker", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "sess-unknown-"+strings.ReplaceAll(tc.name, " ", "-"))
 			a := newAnthropicAPIKeyAccountForTest()
-			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "test"}
-			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: tc.resp, err: tc.err}}
-			_, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Body: NewRequestBodyRef([]byte(`{"model":"test"}`))})
+			a.ID = 911
+			a.Priority = 1
+			a.Schedulable = true
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "test-a", "auth_mode": "env"}
+			b := newAnthropicAPIKeyAccountForTest()
+			b.ID = 912
+			b.Priority = 2
+			b.Schedulable = true
+			b.Credentials["api_key"] = "cell-b-key"
+			b.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "test-b", "auth_mode": "env"}
+
+			u := &anthropicHTTPUpstreamRecorder{resp: tc.resp, err: tc.err}
+			ledger := newServiceTestMemLedger(t, nil, a, b)
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: u}
+			wireServiceTestTurnstile(svc, ledger, a, b)
+
+			body := []byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`)
+			handled, _, _, err := runServiceTurnstile(context.Background(), svc, c, nil, body, "claude-sonnet-5-5", false, false, 1)
+			require.True(t, handled)
 			require.Error(t, err)
-			var replay *UpstreamFailoverError
-			require.False(t, errors.As(err, &replay), "Cell acceptance is unknown; the handler must not resend")
+			require.NotEqual(t, "cell-b-key", u.lastReq.Header.Get("X-Api-Key"), "Cell acceptance is unknown; Turnstile must never replay onto sibling Cell B")
+			require.Equal(t, 1, ledger.TotalActiveHolds(), "fenced hold must remain in ledger on ambiguous outcome")
 			require.NotContains(t, err.Error(), "private-marker")
 			require.NotContains(t, c.GetString("ops_upstream_error_message"), "private-marker")
 		})
@@ -79,8 +105,10 @@ func TestToolGatewayBillsAbortedStreamAndMultiHopBillableUsage(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		c.Request.Header.Set(claudeCodeSessionHeader, "sess-223607")
 		a := newAnthropicAPIKeyAccountForTest()
-		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+		a.Schedulable = true
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03", "auth_mode": "env"}
 
 		sseBody := strings.Join([]string{
 			`event: message_start`,
@@ -98,28 +126,32 @@ func TestToolGatewayBillsAbortedStreamAndMultiHopBillableUsage(t *testing.T) {
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(strings.NewReader(sseBody)),
 		}
+		ledger := newServiceTestMemLedger(t, nil, a)
 		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
-		res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
-			Model:  "claude-sonnet-5-5",
-			Stream: true,
-			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
-		})
+		wireServiceTestTurnstile(svc, ledger, a)
+
+		handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", true, false, 0)
+		require.True(t, handled)
 		require.Error(t, err)
-		require.NotNil(t, res, "aborted Cell stream that emitted agw-billable-usage must return billable ForwardResult")
+		require.NotNil(t, res, "aborted Cell stream that emitted agw-billable-usage must return billable BillingReceipt")
 		require.Equal(t, 4, res.Usage.InputTokens)
 		require.Equal(t, 1115, res.Usage.OutputTokens)
 		require.Equal(t, 0, res.Usage.CacheReadInputTokens)
 		require.Equal(t, 126686, res.Usage.CacheCreationInputTokens)
 		require.NotContains(t, rec.Body.String(), "agw-billable-usage", "internal billing comment must not leak to client")
-		require.True(t, c.GetBool(CellStreamErrorWrittenKey), "Cell SSE error must mark stream error already written")
+		require.NotContains(t, rec.Body.String(), "Upstream request failed", "Cell SSE error must suppress duplicate fallback error frame")
+		_, hasStreamErr := GetOpsStreamError(c)
+		require.True(t, hasStreamErr)
 	})
 
 	t.Run("22_36_17 non-streaming JSON with X-AGW-Billable-Usage bills multi-hop sum while keeping single-hop context usage", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		c.Request.Header.Set(claudeCodeSessionHeader, "sess-223617")
 		a := newAnthropicAPIKeyAccountForTest()
-		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"}
+		a.Schedulable = true
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03", "auth_mode": "env"}
 
 		jsonBody := `{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":1327,"cache_read_input_tokens":128131,"cache_creation_input_tokens":32984}}`
 		resp := &http.Response{
@@ -130,12 +162,12 @@ func TestToolGatewayBillsAbortedStreamAndMultiHopBillableUsage(t *testing.T) {
 			},
 			Body: io.NopCloser(strings.NewReader(jsonBody)),
 		}
+		ledger := newServiceTestMemLedger(t, nil, a)
 		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
-		res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
-			Model:  "claude-sonnet-5-5",
-			Stream: false,
-			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":false}`)),
-		})
+		wireServiceTestTurnstile(svc, ledger, a)
+
+		handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":false,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", false, false, 0)
+		require.True(t, handled)
 		require.NoError(t, err)
 		require.NotNil(t, res)
 		require.Equal(t, 8, res.Usage.InputTokens)
@@ -148,10 +180,10 @@ func TestToolGatewayBillsAbortedStreamAndMultiHopBillableUsage(t *testing.T) {
 }
 
 func TestIsCellToollessSideRequest(t *testing.T) {
-	require.True(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":"Generate a short title"}]}`)))
-	require.True(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title"}]}`)))
-	require.False(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read file"}]}`)))
-	require.False(t, isCellToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)))
+	require.True(t, cellgateway.IsToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":"Generate a short title"}]}`)))
+	require.True(t, cellgateway.IsToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"title"}]}`)))
+	require.False(t, cellgateway.IsToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read file"}]}`)))
+	require.False(t, cellgateway.IsToollessSideRequest([]byte(`{"model":"claude-sonnet-5-5","tools":[],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)))
 }
 
 func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
@@ -159,8 +191,10 @@ func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		c.Request.Header.Set(claudeCodeSessionHeader, "sess-1820")
 		a := newAnthropicAPIKeyAccountForTest()
-		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01"}
+		a.Schedulable = true
+		a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env"}
 
 		sseBody := strings.Join([]string{
 			`: agw-billable-usage {"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11554}}`,
@@ -181,12 +215,12 @@ func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(strings.NewReader(sseBody)),
 		}
+		ledger := newServiceTestMemLedger(t, nil, a)
 		svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: resp}}
-		res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{
-			Model:  "claude-sonnet-5-5",
-			Stream: true,
-			Body:   NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`)),
-		})
+		wireServiceTestTurnstile(svc, ledger, a)
+
+		handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", true, false, 0)
+		require.True(t, handled)
 		require.NoError(t, err)
 		require.NotNil(t, res)
 		require.Equal(t, 11554, res.Usage.CacheCreationInputTokens)
@@ -218,12 +252,12 @@ func TestToolGatewayBills1hCacheCreationFromAGWBillableUsage(t *testing.T) {
 	})
 
 	t.Run("non-streaming header preserves 5m and 1h cache_creation split and rejects negative split", func(t *testing.T) {
-		parsed := parseAGWBillableUsage(`{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":554,"ephemeral_1h_input_tokens":11000}}`)
+		parsed := cellgateway.ParseBillableUsage(`{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554,"cache_creation":{"ephemeral_5m_input_tokens":554,"ephemeral_1h_input_tokens":11000}}`)
 		require.NotNil(t, parsed)
 		require.Equal(t, 554, parsed.CacheCreation5mTokens)
 		require.Equal(t, 11000, parsed.CacheCreation1hTokens)
 
-		require.Nil(t, parseAGWBillableUsage(`{"input_tokens":4,"output_tokens":1,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":-1}}`))
+		require.Nil(t, cellgateway.ParseBillableUsage(`{"input_tokens":4,"output_tokens":1,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":-1}}`))
 	})
 }
 
@@ -245,8 +279,10 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "sess-ttl-s")
 			a := newAnthropicAPIKeyAccountForTest()
-			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+			a.Schedulable = true
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
 
 			sseBody := strings.Join([]string{
 				`: agw-billable-usage ` + billableJSON,
@@ -262,12 +298,15 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 				``,
 				``,
 			}, "\n")
+			ledger := newServiceTestMemLedger(t, nil, a)
 			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 				Body:       io.NopCloser(strings.NewReader(sseBody)),
 			}}}
-			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: true, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`))})
+			wireServiceTestTurnstile(svc, ledger, a)
+			handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", true, false, 0)
+			require.True(t, handled)
 			require.NoError(t, err)
 			require.NotNil(t, res)
 			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
@@ -278,15 +317,20 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "sess-ttl-ns")
 			a := newAnthropicAPIKeyAccountForTest()
-			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+			a.Schedulable = true
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
 
+			ledger := newServiceTestMemLedger(t, nil, a)
 			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Agw-Billable-Usage": []string{billableJSON}},
 				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ns","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":492,"cache_read_input_tokens":50724,"cache_creation_input_tokens":11554}}`)),
 			}}}
-			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: false, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":false}`))})
+			wireServiceTestTurnstile(svc, ledger, a)
+			handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":false,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", false, false, 0)
+			require.True(t, handled)
 			require.NoError(t, err)
 			require.NotNil(t, res)
 			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
@@ -297,16 +341,22 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "sess-ttl-409")
 			a := newAnthropicAPIKeyAccountForTest()
-			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+			a.Schedulable = true
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
 
+			ledger := newServiceTestMemLedger(t, nil, a)
 			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusConflict,
 				Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Agw-Billable-Usage": []string{billableJSON}},
 				Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"turn_interrupted"}}`)),
 			}}}
-			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: false, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":false}`))})
-			require.ErrorIs(t, err, ErrCellResponseWritten)
+			wireServiceTestTurnstile(svc, ledger, a)
+			handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":false,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", false, false, 0)
+			require.True(t, handled)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusConflict, rec.Code)
 			require.NotNil(t, res)
 			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
 			require.Equal(t, tc.want1h, res.Usage.CacheCreation1hTokens)
@@ -316,8 +366,10 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, "sess-ttl-abort")
 			a := newAnthropicAPIKeyAccountForTest()
-			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
+			a.Schedulable = true
+			a.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01", "auth_mode": "env", "cache_ttl_override_enabled": tc.enabled, "cache_ttl_override_target": tc.target}
 
 			sseBody := strings.Join([]string{
 				`event: message_start`,
@@ -330,12 +382,15 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 				``,
 				``,
 			}, "\n")
+			ledger := newServiceTestMemLedger(t, nil, a)
 			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 				Body:       io.NopCloser(strings.NewReader(sseBody)),
 			}}}
-			res, err := svc.Forward(context.Background(), c, a, &ParsedRequest{Model: "claude-sonnet-5-5", Stream: true, Body: NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","stream":true}`))})
+			wireServiceTestTurnstile(svc, ledger, a)
+			handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", true, false, 0)
+			require.True(t, handled)
 			require.Error(t, err)
 			require.NotNil(t, res)
 			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)

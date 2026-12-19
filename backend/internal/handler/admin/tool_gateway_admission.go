@@ -47,7 +47,7 @@ func (h *AccountHandler) enrichToolGatewayCellAdmissions(ctx context.Context, it
 		if a == nil || a.CellAccountProjection == nil {
 			continue
 		}
-		a.CellAccountProjection.CellAdmitted = admittedMap[a.ID]
+		a.CellAdmitted = admittedMap[a.ID]
 	}
 }
 

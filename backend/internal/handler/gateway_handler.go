@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
@@ -64,6 +65,7 @@ type GatewayHandler struct {
 	// openAIHandler 供账号池委派 OpenAI 网关链时复用其 cyber 会话封禁与事后记录
 	// （cyber_policy 只在该链标记，见 composite_pool_attempt_policy.go）。
 	openAIHandler *OpenAIGatewayHandler
+	cellGateway   cellgateway.Turnstile
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -140,6 +142,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
+		return
+	}
+	if _, err := h.Preflight(c); err != nil {
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
 		return
 	}
 	reqLog := requestLogger(
@@ -329,12 +335,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	defer inflightRelease()
 
-	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, reqModel, false)
-	if !ok {
+	if handled, receipt, cellAccount, cellErr := h.handleCellMessagesSegment(
+		c, apiKey, subject, cellBody, parsedReq, reqModel, reqStream, isClaudeCodeClient, streamStarted, subpathSuffix,
+	); handled {
+		if receipt != nil {
+			h.submitCellBillingReceipt(c, apiKey, subject, subscription, receipt, cellAccount, cellBody, parsedReq, reqModel, pricingAt, channelMapping)
+		}
+		if cellErr != nil && !errors.Is(cellErr, context.Canceled) {
+			reqLog.Warn("gateway.cell_segment_error", zap.Error(cellErr))
+		}
 		return
-	}
-	if cellRoute != nil {
-		defer func() { h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute) }()
 	}
 
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
@@ -364,9 +374,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		platform = apiKey.Group.Platform
 	}
 	sessionKey := sessionHash
-	if cellRoute != nil {
-		sessionKey = ""
-	} // durable binding replaces all soft-sticky reads/writes
 	if platform == service.PlatformGemini && sessionHash != "" {
 		sessionKey = "gemini:" + sessionHash
 	}
@@ -460,10 +467,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if account.IsInterceptWarmupEnabled() {
 				interceptType := detectInterceptType(body, reqModel, parsedReq.MaxTokens, isClaudeCodeClient)
 				if interceptType != InterceptTypeNone {
-					if cellRoute != nil {
-						h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
-						cellRoute = nil
-					} else if selection.Acquired && selection.ReleaseFunc != nil {
+					if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
 					if reqStream {
@@ -772,21 +776,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Bool("has_bound_session", hasBoundSession),
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
-			var selection *service.AccountSelectionResult
-			if cellRoute != nil {
-				selection = cellRoute.Selection
-			} else {
-				// 池请求把业务限制 deny 过的平台按 deniedPlatforms 整平台 mask 后重选
-				//（候选池 immutable，mask 只叠加在当前请求 ctx 之上）；无 deny 时
-				// 返回原 ctx，非池请求不经此分支，选号 ctx 与原行为一致。
-				selectCtx := c.Request.Context()
-				if isPoolRequest {
-					if maskedCtx, ok := compositePoolSelectionRetryContext(selectCtx, poolDenials); ok {
-						selectCtx = maskedCtx
-					}
+			// 池请求把业务限制 deny 过的平台按 deniedPlatforms 整平台 mask 后重选
+			//（候选池 immutable，mask 只叠加在当前请求 ctx 之上）；无 deny 时
+			// 返回原 ctx，非池请求不经此分支，选号 ctx 与原行为一致。
+			selectCtx := c.Request.Context()
+			if isPoolRequest {
+				if maskedCtx, ok := compositePoolSelectionRetryContext(selectCtx, poolDenials); ok {
+					selectCtx = maskedCtx
 				}
-				selection, err = h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			}
+			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
@@ -948,10 +947,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if account.IsInterceptWarmupEnabled() {
 				interceptType := detectInterceptType(body, reqModel, parsedReq.MaxTokens, isClaudeCodeClient)
 				if interceptType != InterceptTypeNone {
-					if cellRoute != nil {
-						h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
-						cellRoute = nil
-					} else if selection.Acquired && selection.ReleaseFunc != nil {
+					if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
 					if reqStream {
@@ -1018,10 +1014,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 终检与准入后绑定使用选号结果携带的门（见 responses 同名注释）。
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
-			if cellRoute != nil && (vetoed || !cellRoute.Admits(latest)) {
-				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
-				return // deferred release; never re-enter selection on a pinned request
-			}
 			if vetoed {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
@@ -1041,12 +1033,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			account = latest
 			selection.Account = latest
 			// 记录本请求注册过会话槽的账号（profit 准入后账号已定）
-			if cellRoute == nil {
-				sessionSlotAccounts[account.ID] = account
-			}
+			sessionSlotAccounts[account.ID] = account
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
-			if cellRoute == nil && (selection.ProfitGateActive() || !selection.Acquired) {
+			if selection.ProfitGateActive() || !selection.Acquired {
 				if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, currentAPIKey.GroupID, sessionKey, account.ID); err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}
@@ -1115,11 +1105,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			billingChannelMapping := resolveBillingChannelMappingForAttempt(currentAPIKey, schedAPIKey, channelMapping, attemptChannelMapping)
 			if account.IsToolGateway() {
-				attemptParsedReq.CellRoute = cellRoute
-				if err := attemptParsedReq.UseCellBody(cellBody); err != nil {
-					h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid Cell request body")
-					return
+				if queueRelease != nil {
+					queueRelease()
 				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
+				return
 			} else if isMessagesSubpath {
 				if queueRelease != nil {
 					queueRelease()
@@ -1270,13 +1263,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				sessionID := service.ExtractClientSessionID(c)
 				submit := h.submitUsageRecordTask
-				if account.IsToolGateway() {
-					sessionID = service.ClaudeCodeSessionIDFromHeader(c)
-					if cellRoute != nil {
-						sessionID = cellRoute.Key.ID
-					}
-					submit = h.submitMandatoryUsageRecordTask
-				}
 				channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
 				submit(c.Request.Context(), func(ctx context.Context) {
 					if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
@@ -1391,22 +1377,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
-					if cellRoute != nil && !failoverErr.CellFirstPostRefused {
-						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error(), streamStarted)
-						return
-					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
-						if cellRoute != nil {
-							h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
-							cellRoute, err = h.gatewayService.RouteCell(c.Request.Context(), currentAPIKey, c.Request.Header, cellBody, c.Request.URL.RawQuery, reqModel, false, fs.FailedAccountIDs)
-							if err != nil || cellRoute == nil {
-								h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
-								return
-							}
-							continue
-						}
 						// 本次尝试已确定性失败，立即释放该账号的会话注册
 						h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
 						delete(sessionSlotAccounts, account.ID)
@@ -1838,13 +1811,6 @@ func writeOpenAIModelsList(c *gin.Context, modelIDs []string) {
 	writeModelsListResponse(c, models)
 }
 
-// modelListingSource 汇总模型列表过滤的候选来源：账号映射键（availableModels）
-// 与平台默认列表（fallbackModels）。账号映射为空时回落默认列表；Anthropic
-// 平台两者取并集，其余平台以账号映射键为准。
-func modelListingSource(platform string, availableModels, fallbackModels []string) []string {
-	return modelListingSourceWithAuthority(platform, availableModels, fallbackModels, false)
-}
-
 func modelListingSourceWithAuthority(platform string, availableModels, fallbackModels []string, authoritative bool) []string {
 	if authoritative && availableModels != nil {
 		return availableModels
@@ -1950,6 +1916,9 @@ func mergeModelIDs(primary, secondary []string) []string {
 // GET /antigravity/models
 // 分组级模型白名单开启时按白名单过滤。
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
+	if !h.AllowOtherMessagesPlatform(c) {
+		return
+	}
 	models := antigravity.DefaultModels()
 	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
 		filtered := make([]antigravity.ClaudeModel, 0, len(models))
@@ -2460,9 +2429,6 @@ func gatewayForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForw
 	if err == nil || c == nil || c.Writer == nil {
 		return false
 	}
-	if c.GetBool(service.CellStreamErrorWrittenKey) {
-		return true
-	}
 	if c.Writer.Size() == writerSizeBeforeForward {
 		return false
 	}
@@ -2548,9 +2514,13 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		return
 	}
 
-	_, ok = middleware2.GetAuthSubjectFromContext(c)
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
+		return
+	}
+	if _, err := h.Preflight(c); err != nil {
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
 		return
 	}
 	reqLog := requestLogger(
@@ -2633,6 +2603,13 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		return
 	}
 
+	if handled, cellErr := h.handleCellCountTokensSegment(c, apiKey, subject, cellBody, parsedReq.Model); handled {
+		if cellErr != nil && !errors.Is(cellErr, context.Canceled) {
+			reqLog.Warn("gateway.count_tokens_cell_segment_error", zap.Error(cellErr))
+		}
+		return
+	}
+
 	// 计算粘性会话 hash
 	parsedReq.SessionContext = &service.SessionContext{
 		ClientIP:  ip.GetClientIP(c),
@@ -2644,70 +2621,52 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	// 选择支持该模型的账号。池请求（B1：generic CountTokens 最小池化）选中纯
 	// OpenAI 族账号时该账号不可计数：跳过（记入排除集重选）而不是对
 	// /v1/messages/count_tokens 报 500；可计数账号与单目标请求按既有语义直接转发。
-	cellRoute, ok := h.selectCellRoute(c, apiKey, cellBody, parsedReq.Model, true)
-	if !ok {
-		return
-	}
 	var account *service.Account
-	if cellRoute != nil {
-		defer h.gatewayService.CloseCellRoute(c.Request.Context(), cellRoute)
-		account = cellRoute.Selection.Account
-	} else {
-		isPoolRequest := service.GenericCompositePoolActive(c.Request.Context())
-		var excludedAccountIDs map[int64]struct{}
-		for {
-			account, err = h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model, excludedAccountIDs)
-			if err != nil {
-				if handleClientOSSelectionError(c, err, h.errorResponse) {
-					return
-				}
-				reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
-				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-				}
-				h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
+	isPoolRequest := service.GenericCompositePoolActive(c.Request.Context())
+	var excludedAccountIDs map[int64]struct{}
+	for {
+		account, err = h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model, excludedAccountIDs)
+		if err != nil {
+			if handleClientOSSelectionError(c, err, h.errorResponse) {
 				return
 			}
-			if service.GenericCompositePoolCountableAccount(account) {
-				break
+			reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
+			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
+			if !cls.ModelNotFound {
+				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 			}
-			if !isPoolRequest {
-				// ClaudeCodeOnly 等跨组降级选到不可计数的外平台账号时，不得把其凭据送进
-				// Anthropic /v1/messages/count_tokens 链路。
-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
-				h.errorResponse(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported for this platform")
-				return
-			}
-			reqLog.Info("gateway.count_tokens_pool_skip_uncountable_account",
-				zap.Int64("account_id", account.ID),
-				zap.String("account_platform", account.Platform),
-			)
-			// 选号链可能已为该账号注册会话槽：排除前释放，再用排除集重选。
-			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
-			if excludedAccountIDs == nil {
-				excludedAccountIDs = make(map[int64]struct{})
-			}
-			excludedAccountIDs[account.ID] = struct{}{}
+			h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
+			return
 		}
+		if service.GenericCompositePoolCountableAccount(account) {
+			break
+		}
+		if !isPoolRequest {
+			// ClaudeCodeOnly 等跨组降级选到不可计数的外平台账号时，不得把其凭据送进
+			// Anthropic /v1/messages/count_tokens 链路。
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+			h.errorResponse(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported for this platform")
+			return
+		}
+		reqLog.Info("gateway.count_tokens_pool_skip_uncountable_account",
+			zap.Int64("account_id", account.ID),
+			zap.String("account_platform", account.Platform),
+		)
+		// 选号链可能已为该账号注册会话槽：排除前释放，再用排除集重选。
+		h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+		if excludedAccountIDs == nil {
+			excludedAccountIDs = make(map[int64]struct{})
+		}
+		excludedAccountIDs[account.ID] = struct{}{}
 	}
 	setOpsSelectedAccount(c, account.ID, account.Platform)
 
-	if account.IsToolGateway() {
-		parsedReq.CellRoute = cellRoute
-		if err := parsedReq.UseCellBody(cellBody); err != nil {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid Cell request body")
-			return
-		}
-	}
 	// 转发请求（不记录使用量）
 	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
 		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		// 错误响应已在 ForwardCountTokens 中处理
 		// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）
-		if cellRoute == nil {
-			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
-		}
+		h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 		return
 	}
 }

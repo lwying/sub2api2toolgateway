@@ -9,9 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -280,44 +281,7 @@ func TestToolGatewayModels_MaxExtraUsageAndMixedEnvCatalog(t *testing.T) {
 	})
 }
 
-type affinityCellPinStore struct {
-	recordingCellPinStore
-	mu          sync.Mutex
-	cellIDs     []int64
-	affinityIDs []int64
-	boundByKey  map[string]int64
-}
-
-func (s *affinityCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
-	return s.cellIDs, nil
-}
-
-func (s *affinityCellPinStore) TenantAffinityCells(context.Context, int64, int64) ([]int64, error) {
-	return s.affinityIDs, nil
-}
-
-func (s *affinityCellPinStore) Lookup(_ context.Context, k service.CellSessionKey) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.boundByKey != nil {
-		if id, ok := s.boundByKey[k.ID]; ok {
-			return id, nil
-		}
-	}
-	return 0, nil
-}
-
-func (s *affinityCellPinStore) Accept(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.boundByKey == nil {
-		s.boundByKey = map[string]int64{}
-	}
-	s.boundByKey[p.Key.ID] = p.Account
-	return s.recordingCellPinStore.Accept(context.Background(), p)
-}
-
-func newCellRoutingTestHandler(t *testing.T, group *service.Group, accounts []*service.Account, pins service.CellPinStore, reply func(*http.Request) (*http.Response, error)) (*GatewayHandler, *service.APIKey) {
+func newCellRoutingTestHandler(t *testing.T, group *service.Group, accounts []*service.Account, ledger cellgateway.CellLedgerPort, reply func(*http.Request) (*http.Response, error)) (*GatewayHandler, *service.APIKey) {
 	t.Helper()
 	cfg := &config.Config{}
 	snap := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
@@ -329,8 +293,8 @@ func newCellRoutingTestHandler(t *testing.T, group *service.Group, accounts []*s
 		cfg, snap, slots, service.NewBillingService(cfg, nil), nil, nil, nil,
 		nodeIngressStub{reply}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
-	if pins != nil {
-		gw.SetCellPins(pins)
+	if ledger != nil {
+		gw.SetCellLedger(ledger)
 	}
 	cache := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(cache.Stop)
@@ -383,11 +347,10 @@ func TestToolGatewayMessages_MixedGroupSkipsProForFableEvenWithPriorityAndAffini
 	for _, model := range []string{"claude-fable-5-2", "claude-fable-5-2[1m]"} {
 		t.Run(model, func(t *testing.T) {
 			var hitKeys []string
-			pins := &affinityCellPinStore{
-				cellIDs:     []int64{proCell.ID, maxCell.ID},
-				affinityIDs: []int64{proCell.ID}, // Strong tenant affinity toward Pro must still be skipped!
-			}
-			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell, &maxCell}, pins, func(r *http.Request) (*http.Response, error) {
+			ledger := newAdmittedMemLedger(t, group, &proCell, &maxCell)
+			// Strong tenant affinity toward Pro must still be skipped when requesting Fable!
+			ledger.SeedSessionBinding(group.ID, 9601, "prior-pro-affinity", proCell.ID)
+			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell, &maxCell}, ledger, func(r *http.Request) (*http.Response, error) {
 				hitKeys = append(hitKeys, r.Header.Get("X-Api-Key"))
 				return &http.Response{
 					StatusCode: http.StatusOK,
@@ -415,8 +378,8 @@ func TestToolGatewayMessages_PureProRejectsFableMythosAndAdmitsBackgroundHaiku45
 	for _, rejected := range []string{"claude-fable-5-2", "claude-fable-5-2[1m]", "claude-mythos-5-2"} {
 		t.Run("reject "+rejected, func(t *testing.T) {
 			upstreamCalls := 0
-			pins := &affinityCellPinStore{cellIDs: []int64{proCell.ID}}
-			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, pins, func(*http.Request) (*http.Response, error) {
+			ledger := newAdmittedMemLedger(t, group, &proCell)
+			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, ledger, func(*http.Request) (*http.Response, error) {
 				upstreamCalls++
 				return &http.Response{
 					StatusCode: http.StatusOK,
@@ -434,8 +397,8 @@ func TestToolGatewayMessages_PureProRejectsFableMythosAndAdmitsBackgroundHaiku45
 	for _, haiku := range []string{"claude-haiku-4-5-20251001", "claude-haiku-4-5"} {
 		t.Run("admit implicit background "+haiku, func(t *testing.T) {
 			upstreamCalls := 0
-			pins := &affinityCellPinStore{cellIDs: []int64{proCell.ID}}
-			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, pins, func(*http.Request) (*http.Response, error) {
+			ledger := newAdmittedMemLedger(t, group, &proCell)
+			h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, ledger, func(*http.Request) (*http.Response, error) {
 				upstreamCalls++
 				return &http.Response{
 					StatusCode: http.StatusOK,
@@ -461,11 +424,9 @@ func TestToolGatewayMessages_BoundCellContinuationNotCutOffBySubscriptionCatalog
 	}, nil, group.ID)
 
 	upstreamCalls := 0
-	pins := &affinityCellPinStore{
-		cellIDs:    []int64{proCell.ID},
-		boundByKey: map[string]int64{"sess-existing-fable": proCell.ID},
-	}
-	h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, pins, func(*http.Request) (*http.Response, error) {
+	ledger := newAdmittedMemLedger(t, group, &proCell)
+	ledger.SeedSessionBinding(group.ID, 9601, "sess-existing-fable", proCell.ID)
+	h, key := newCellRoutingTestHandler(t, group, []*service.Account{&proCell}, ledger, func(*http.Request) (*http.Response, error) {
 		upstreamCalls++
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -550,16 +511,18 @@ func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t
 	})
 }
 
-type beginCountingCellPinStore struct {
-	affinityCellPinStore
-	beginCalls int
+type leaseCountingCellLedger struct {
+	*cellgateway.MemCellLedgerAdapter
+	leaseCalls atomic.Int32
 }
 
-func (s *beginCountingCellPinStore) Begin(ctx context.Context, p *service.CellPost, allowNew bool) error {
-	s.mu.Lock()
-	s.beginCalls++
-	s.mu.Unlock()
-	return s.affinityCellPinStore.Begin(ctx, p, allowNew)
+func (l *leaseCountingCellLedger) SelectAndLease(
+	ctx context.Context,
+	req cellgateway.LeaseRequest,
+	fn func(ctx context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error),
+) error {
+	l.leaseCalls.Add(1)
+	return l.MemCellLedgerAdapter.SelectAndLease(ctx, req, fn)
 }
 
 func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *testing.T) {
@@ -573,10 +536,10 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 	runPost := func(t *testing.T, sess, body string) (*httptest.ResponseRecorder, int, int) {
 		t.Helper()
 		upstreamCalls := 0
-		pins := &beginCountingCellPinStore{
-			affinityCellPinStore: affinityCellPinStore{cellIDs: []int64{envCell.ID}},
+		ledger := &leaseCountingCellLedger{
+			MemCellLedgerAdapter: newAdmittedMemLedger(t, group, &envCell),
 		}
-		h, key := newCellRoutingTestHandler(t, group, []*service.Account{&envCell}, pins, func(*http.Request) (*http.Response, error) {
+		h, key := newCellRoutingTestHandler(t, group, []*service.Account{&envCell}, ledger, func(*http.Request) (*http.Response, error) {
 			upstreamCalls++
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -585,7 +548,7 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 			}, nil
 		})
 		w := postCellMessagesForCatalogTest(h, key, sess, body)
-		return w, pins.beginCalls, upstreamCalls
+		return w, int(ledger.leaseCalls.Load()), upstreamCalls
 	}
 
 	t.Run("B2 opus 4.6 enabled and adaptive budget_tokens return 400 with zero Cell lease or upstream call", func(t *testing.T) {
@@ -697,13 +660,9 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 
 		runLoginPost := func(t *testing.T, accounts []*service.Account, sess, body string) (*httptest.ResponseRecorder, []string) {
 			t.Helper()
-			ids := make([]int64, 0, len(accounts))
-			for _, acc := range accounts {
-				ids = append(ids, acc.ID)
-			}
 			var hitKeys []string
-			pins := &affinityCellPinStore{cellIDs: ids}
-			h, key := newCellRoutingTestHandler(t, loginGroup, accounts, pins, func(r *http.Request) (*http.Response, error) {
+			ledger := newAdmittedMemLedger(t, loginGroup, accounts...)
+			h, key := newCellRoutingTestHandler(t, loginGroup, accounts, ledger, func(r *http.Request) (*http.Response, error) {
 				hitKeys = append(hitKeys, r.Header.Get("X-Api-Key"))
 				return &http.Response{
 					StatusCode: http.StatusOK,

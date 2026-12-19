@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -34,8 +35,44 @@ var (
 	ErrCellBusy               = errors.New("all dedicated cells are busy")
 	ErrCellSessionOwner       = errors.New("conversation not resumable")
 	ErrInvalidCellSession     = errors.New("invalid conversation identifier")
+	ErrClientOSNotAllowed     = errors.New("client operating system is not permitted for this group")
+	ErrCellDialRefused        = errors.New("node_ingress_transport_error")
+	ErrCellPreSendRejected    = errors.New("cell_pre_send_rejected")
 	ErrIdempotencyKeyRequired = infraerrors.BadRequest("IDEMPOTENCY_KEY_REQUIRED", "idempotency key is required")
 )
+
+const defaultRetryAfterMaxSeconds = 300
+
+// CooldownError describes an active bound-Cell rate-limit or overload cooldown.
+type CooldownError struct {
+	State string
+	Until time.Time
+}
+
+func (e *CooldownError) Error() string { return ErrCellUnavailable.Error() }
+func (e *CooldownError) Unwrap() error { return ErrCellUnavailable }
+
+// RetryAfterSeconds converts time.Until(e.Until) into whole positive seconds capped by maxSeconds.
+func (e *CooldownError) RetryAfterSeconds(maxSeconds int) int {
+	if e == nil {
+		return 0
+	}
+	delay := time.Until(e.Until)
+	if delay <= 0 {
+		return 0
+	}
+	if maxSeconds <= 0 {
+		maxSeconds = defaultRetryAfterMaxSeconds
+	}
+	seconds := int(math.Ceil(delay.Seconds()))
+	if seconds < 1 {
+		seconds = 1
+	}
+	if seconds > maxSeconds {
+		seconds = maxSeconds
+	}
+	return seconds
+}
 
 // ContinuationSyncReasons lists transient/draining node sync states that suspend
 // fresh scheduling while still allowing an already admitted Cell to finish the
@@ -233,8 +270,15 @@ func ComputeTargetDigestHex(origin, cellID, apiKey string) string {
 
 // HardCooldown reports whether a is in hard cooldown for requestedModel at now.
 func (a *CellAccount) HardCooldown(requestedModel string, now time.Time) bool {
+	state, _ := a.HardCooldownDetail(requestedModel, now)
+	return state != ""
+}
+
+// HardCooldownDetail returns the active cooldown state ("rate_limited", "overloaded", "cooldown", etc.)
+// and recovery deadline for requestedModel at now, or ("", zero) when not cooling down.
+func (a *CellAccount) HardCooldownDetail(requestedModel string, now time.Time) (string, time.Time) {
 	if a == nil {
-		return false
+		return "", time.Time{}
 	}
 	health, _ := a.Extra["upstream_health"].(map[string]any)
 	models, _ := health["model_cooldowns"].(map[string]any)
@@ -242,16 +286,150 @@ func (a *CellAccount) HardCooldown(requestedModel string, now time.Time) bool {
 	family, _ := models[modelFamily(requestedModel)].(map[string]any)
 	for _, cd := range []map[string]any{health, model, family} {
 		if IsCooldownActive(cd, now) {
-			return true
+			raw, _ := cd["until"].(string)
+			until, _ := time.Parse(time.RFC3339Nano, raw)
+			state, _ := cd["state"].(string)
+			reason, _ := cd["reason_code"].(string)
+			if state == "cooldown" {
+				switch reason {
+				case "rate_limit", "rate_limited":
+					state = "rate_limited"
+				case "overloaded":
+					state = "overloaded"
+				}
+			}
+			return state, until
+		}
+	}
+	if mrl, ok := a.Extra["model_rate_limits"].(map[string]any); ok && len(mrl) > 0 {
+		for _, candidateKey := range a.modelRateLimitKeys(requestedModel) {
+			if entry, ok := mrl[candidateKey].(map[string]any); ok {
+				if raw, ok := entry["rate_limit_reset_at"].(string); ok && strings.TrimSpace(raw) != "" {
+					if resetAt, err := time.Parse(time.RFC3339, strings.TrimSpace(raw)); err == nil && now.Before(resetAt) {
+						return "rate_limited", resetAt
+					}
+					if resetAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw)); err == nil && now.Before(resetAt) {
+						return "rate_limited", resetAt
+					}
+				}
+			}
 		}
 	}
 	if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) {
-		return true
+		return "rate_limited", *a.RateLimitResetAt
 	}
 	if a.OverloadUntil != nil && now.Before(*a.OverloadUntil) {
-		return true
+		return "overloaded", *a.OverloadUntil
 	}
-	return false
+	return "", time.Time{}
+}
+
+func (a *CellAccount) modelRateLimitKeys(requestedModel string) []string {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" {
+		return nil
+	}
+	keys := []string{trimmed, strings.ToLower(trimmed)}
+	if mapped, ok := a.ResolveMappedModel(trimmed); ok && mapped != "" {
+		keys = append(keys, mapped, strings.ToLower(mapped))
+	}
+	if fam := modelFamily(trimmed); fam != "" {
+		keys = append(keys, fam)
+	}
+	return keys
+}
+
+// IsInterceptWarmupEnabled reports whether warmup/suggestion local interception is enabled in Credentials.
+func (a *CellAccount) IsInterceptWarmupEnabled() bool {
+	if a == nil || a.Credentials == nil {
+		return false
+	}
+	v, _ := a.Credentials["intercept_warmup_requests"].(bool)
+	return v
+}
+
+// IsNonResidentialTestLogin reports whether login-mode account carries non_residential_test=true.
+func (a *CellAccount) IsNonResidentialTestLogin() bool {
+	if a == nil || strings.EqualFold(strings.TrimSpace(a.ExtraString("auth_mode")), "env") {
+		return false
+	}
+	return ExtraBool(a.Extra, "non_residential_test")
+}
+
+// CacheTTLOverrideTarget returns ("5m"|"1h", true) when cache_ttl_override_enabled is set on Extra.
+func (a *CellAccount) CacheTTLOverrideTarget() (string, bool) {
+	if a == nil || !ExtraBool(a.Extra, "cache_ttl_override_enabled") {
+		return "", false
+	}
+	if strings.TrimSpace(a.ExtraString("cache_ttl_override_target")) == "1h" {
+		return "1h", true
+	}
+	return "5m", true
+}
+
+// ModelMapping extracts any configured model_mapping map from Credentials.
+func (a *CellAccount) ModelMapping() map[string]string {
+	if a == nil || a.Credentials == nil {
+		return nil
+	}
+	raw, ok := a.Credentials["model_mapping"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch m := raw.(type) {
+	case map[string]string:
+		if len(m) == 0 {
+			return nil
+		}
+		return m
+	case map[string]any:
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			if s, ok := v.(string); ok {
+				out[k] = s
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// ResolveMappedModel matches requestedModel against exact or prefix-wildcard model_mapping rules.
+func (a *CellAccount) ResolveMappedModel(requestedModel string) (string, bool) {
+	mapping := a.ModelMapping()
+	if len(mapping) == 0 {
+		return "", false
+	}
+	if mapped, ok := mapping[requestedModel]; ok {
+		return mapped, true
+	}
+	bestPrefixLen := -1
+	bestTarget := ""
+	bestPattern := ""
+	matched := false
+	for pattern, target := range mapping {
+		if !strings.HasSuffix(pattern, "*") {
+			continue
+		}
+		prefix := strings.TrimSuffix(pattern, "*")
+		if strings.HasPrefix(requestedModel, prefix) {
+			pLen := len(prefix)
+			if pLen > bestPrefixLen || (pLen == bestPrefixLen && pattern < bestPattern) {
+				bestPrefixLen = pLen
+				bestTarget = target
+				bestPattern = pattern
+				matched = true
+			}
+		}
+	}
+	if matched {
+		return bestTarget, true
+	}
+	return "", false
 }
 
 func modelFamily(model string) string {
@@ -499,18 +677,62 @@ type PreflightVerdict struct {
 	SuppressWaitHeartbeat bool
 }
 
+// UpstreamErrorEvent carries Gin-free observability metadata for Cell upstream HTTP/transport errors.
+type UpstreamErrorEvent struct {
+	AccountID   int64
+	AccountName string
+	Platform    string
+	StatusCode  int
+	Headers     http.Header
+	Body        []byte
+	RequestID   string
+	Kind        string
+	Message     string
+}
+
+// SegmentHooks bridges optional host policy, slot, transport, and telemetry callbacks without Gin/service coupling.
+type SegmentHooks struct {
+	ValidateGroupAndPlatform      func(ctx context.Context, groupID int64, model string) (context.Context, error)
+	GroupStickyPolicy             func(ctx context.Context, groupID int64) *StickyPolicy
+	ListCandidateAccounts         func(ctx context.Context, groupID int64, model string) ([]CellAccount, bool, error)
+	ResolveAuthoritativeAccount   func(ctx context.Context, accountID int64) (*CellAccount, bool, error)
+	IsAccountHostEligible         func(ctx context.Context, account *CellAccount, groupID int64, model string, isNew bool) bool
+	CheckAccountModeration        func(ctx context.Context, accountID int64) bool
+	TryInterceptWarmup            func(account *CellAccount) bool
+	AcquireAccountSlot            func(ctx context.Context, accountID int64, maxConcurrency int) (acquired bool, release func(), err error)
+	CheckProfitVeto               func(ctx context.Context, accountID int64) (vetoed bool, reason string)
+	DoIngress                     func(ctx context.Context, account *CellAccount, req *http.Request) (*http.Response, error)
+	EstimateCountTokens           func(body []byte) (int, error)
+	FilterResponseHeaders         func(dst, src http.Header)
+	OnAccountSelected             func(account *CellAccount)
+	OnUpstreamError               func(ev UpstreamErrorEvent)
+	OnStreamError                 func(errType, message string, statusCode int)
+	OnClientBusinessLimited       func(reason string)
+	OnRoutingCapacityLimited      func()
+	OnClientDisconnectedPreHeader func()
+	OnUpdateSessionWindow         func(ctx context.Context, accountID int64, headers http.Header)
+	OnStreamTimeout               func(ctx context.Context, accountID int64, model string)
+	OnModelNotFound               func(accountID int64, model string)
+}
+
 // SegmentRequest is the Gin-free data-plane segment envelope for Turnstile.HandleSegment.
 type SegmentRequest struct {
-	GroupID   *int64
-	UserID    int64
-	Path      string
-	RawQuery  string
-	Header    http.Header
-	Body      []byte
-	Model     string
-	Stream    bool
-	CountOnly bool
-	Response  http.ResponseWriter
+	GroupID            *int64
+	UserID             int64
+	Path               string
+	Subpath            string
+	RawQuery           string
+	ForceQuery         bool
+	ProtoMajor         int
+	Header             http.Header
+	Body               []byte
+	Model              string
+	Stream             bool
+	StreamStarted      bool
+	CountOnly          bool
+	MaxAccountSwitches int
+	Response           http.ResponseWriter
+	Hooks              SegmentHooks
 }
 
 // BillingUsage carries observed Anthropic token usage for mandatory Cell billing.
@@ -523,19 +745,33 @@ type BillingUsage struct {
 	CacheCreation1hTokens    int
 }
 
+// HasObservedTokens reports whether any billable token bucket is positive.
+func (u BillingUsage) HasObservedTokens() bool {
+	return u.InputTokens > 0 ||
+		u.OutputTokens > 0 ||
+		u.CacheReadInputTokens > 0 ||
+		u.CacheCreationInputTokens > 0 ||
+		u.CacheCreation5mTokens > 0 ||
+		u.CacheCreation1hTokens > 0
+}
+
 // BillingReceipt carries mandatory post-segment billing metadata (never ForceCacheBilling).
 type BillingReceipt struct {
-	AccountID        int64
-	RequestID        string
-	Model            string
-	UpstreamModel    string
-	ServiceTier      string
-	Stream           bool
-	ClientDisconnect bool
-	Duration         time.Duration
-	FirstTokenMs     *int
-	Usage            BillingUsage
-	UpstreamHeaders  http.Header
+	AccountID                     int64
+	SessionID                     string
+	RequestID                     string
+	Model                         string
+	UpstreamModel                 string
+	UpstreamResponseModel         string
+	UpstreamResponseModelConflict bool
+	UpstreamResponseServiceTier   string
+	ServiceTier                   string
+	Stream                        bool
+	ClientDisconnect              bool
+	Duration                      time.Duration
+	FirstTokenMs                  *int
+	Usage                         BillingUsage
+	UpstreamHeaders               http.Header
 }
 
 // SecretEncryptor seals and unseals Cell API keys at rest.

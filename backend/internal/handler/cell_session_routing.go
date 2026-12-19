@@ -1,60 +1,372 @@
 package handler
 
 import (
-	"errors"
+	"context"
 	"net/http"
-	"strconv"
+	"strings"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
+
+// SetCellGateway wires the Turnstile instance into GatewayHandler.
+func (h *GatewayHandler) SetCellGateway(cg cellgateway.Turnstile) {
+	if h == nil {
+		return
+	}
+	h.cellGateway = cg
+	if h.gatewayService != nil && cg != nil {
+		h.gatewayService.SetCellGateway(cg)
+	}
+}
+
+func (h *GatewayHandler) turnstile() cellgateway.Turnstile {
+	if h == nil {
+		return nil
+	}
+	if h.cellGateway != nil {
+		return h.cellGateway
+	}
+	if h.gatewayService != nil {
+		return h.gatewayService.CellGateway()
+	}
+	return nil
+}
+
+// Preflight evaluates GroupMode at most once per request and memoizes the
+// PreflightVerdict on c.Request.Context().
+func (h *GatewayHandler) Preflight(c *gin.Context) (cellgateway.PreflightVerdict, error) {
+	if c == nil || c.Request == nil {
+		return cellgateway.PreflightVerdict{Mode: cellgateway.GroupModeOrdinary}, nil
+	}
+	if cached, ok := cellgateway.PreflightFromContext(c.Request.Context()); ok {
+		return cached, nil
+	}
+	key, ok := middleware.GetAPIKeyFromContext(c)
+	if !ok || key == nil || key.GroupID == nil {
+		return cellgateway.PreflightVerdict{Mode: cellgateway.GroupModeOrdinary}, nil
+	}
+	cg := h.turnstile()
+	if cg == nil {
+		return cellgateway.PreflightVerdict{Mode: cellgateway.GroupModeOrdinary}, nil
+	}
+	verdict, err := cg.Preflight(c.Request.Context(), key.GroupID, c.GetHeader(cellgateway.ClaudeCodeSessionHeader))
+	if err != nil {
+		return cellgateway.PreflightVerdict{}, err
+	}
+	c.Request = c.Request.WithContext(cellgateway.WithPreflightVerdict(c.Request.Context(), verdict))
+	return verdict, nil
+}
+
+// isAllowedDedicatedCellRoute reports whether method + fullPath is permitted on a
+// Cell-dedicated group. Non-Messages inference protocols (Responses, ChatCompletions,
+// Gemini, Antigravity forced routes, SystemOne, Embeddings, Media, Voice, etc.)
+// fail closed with HTTP 503 before queuing or selection.
+func isAllowedDedicatedCellRoute(method, fullPath, rawPath string) bool {
+	path := fullPath
+	if path == "" {
+		path = rawPath
+	}
+	switch method {
+	case http.MethodPost:
+		return path == "/v1/messages" ||
+			path == "/v1/messages/*subpath" ||
+			strings.HasPrefix(rawPath, "/v1/messages/") ||
+			path == "/messages/count_tokens"
+	case http.MethodGet:
+		switch path {
+		case "/v1/models", "/v1/models/:model", "/models", "/models/:model", "/v1/usage", "/v1/sub2api/billing":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// PreflightMiddleware memoizes GroupMode once on c.Request.Context() prior to
+// routing/queuing and fails closed with 503 on non-Messages protocol routes
+// targeting Cell-dedicated groups.
+func (h *GatewayHandler) PreflightMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if h == nil || c == nil || c.Request == nil {
+			c.Next()
+			return
+		}
+		verdict, err := h.Preflight(c)
+		if err != nil {
+			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
+			c.Abort()
+			return
+		}
+		if verdict.Dedicated && !isAllowedDedicatedCellRoute(c.Request.Method, c.FullPath(), c.Request.URL.Path) {
+			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
 
 // AllowOtherMessagesPlatform is called before the public router dispatches to a
 // different protocol handler. A reconfigured pinned group must fail closed.
 func (h *GatewayHandler) AllowOtherMessagesPlatform(c *gin.Context) bool {
-	if h == nil || h.gatewayService == nil {
+	if h == nil {
 		return true
 	}
-	key, ok := middleware.GetAPIKeyFromContext(c)
-	if !ok || key == nil {
-		return true
-	}
-	dedicated, err := h.gatewayService.HasCellGroup(c.Request.Context(), key.GroupID, c.GetHeader("X-Claude-Code-Session-Id"))
-	if err != nil || dedicated {
+	verdict, err := h.Preflight(c)
+	if err != nil || verdict.Dedicated {
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
 		return false
 	}
 	return true
 }
 
-func (h *GatewayHandler) selectCellRoute(c *gin.Context, key *service.APIKey, body []byte, model string, count bool) (*service.CellRoute, bool) {
-	r, err := h.gatewayService.RouteCell(c.Request.Context(), key, c.Request.Header, body, c.Request.URL.RawQuery, model, count)
-	if err == nil {
-		return r, true
+func (h *GatewayHandler) handleCellMessagesSegment(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	subject middleware.AuthSubject,
+	cellBody []byte,
+	parsedReq *service.ParsedRequest,
+	reqModel string,
+	reqStream bool,
+	isClaudeCodeClient bool,
+	streamStarted bool,
+	subpathSuffix string,
+) (bool, *cellgateway.BillingReceipt, *service.Account, error) {
+	cg := h.turnstile()
+	if cg == nil || apiKey == nil || apiKey.GroupID == nil {
+		return false, nil, nil, nil
 	}
-	var cooldown *service.CellCooldownError
-	switch {
-	case errors.As(err, &cooldown):
-		if seconds := cooldown.RetryAfterSeconds(service.DownstreamRetryAfterMaxSeconds(h.cfg)); seconds > 0 {
-			c.Header("Retry-After", strconv.Itoa(seconds))
-		}
-		if cooldown.State == "overloaded" {
-			h.errorResponse(c, 529, "overloaded_error", err.Error())
-		} else {
-			h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", err.Error())
-		}
-	case errors.Is(err, service.ErrClientOSNotAllowed):
-		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
-		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ErrClientOSNotAllowed.Error())
-	case errors.Is(err, service.ErrInvalidCellSession):
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "An explicit valid conversation identifier is required")
-	case errors.Is(err, service.ErrCellSessionOwner):
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "conversation_not_resumable")
-	case errors.Is(err, service.ErrCellBusy):
-		h.errorResponse(c, http.StatusServiceUnavailable, "overloaded_error", service.ErrCellBusy.Error())
-	default:
-		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ErrCellUnavailable.Error())
+
+	var selectedAccount *service.Account
+	hooks := h.gatewayService.BuildCellSegmentHooks(c, apiKey, service.CellSegmentCallbacks{
+		CheckAccountModeration: func(_ context.Context, accountID int64) bool {
+			return rejectSelectedAccountIfModerated(c, accountID, nil, h.anthropicSecurityAuditError)
+		},
+		TryInterceptWarmup: func(account *service.Account) bool {
+			if account == nil || !account.IsInterceptWarmupEnabled() {
+				return false
+			}
+			interceptType := detectInterceptType(cellBody, reqModel, parsedReq.MaxTokens, isClaudeCodeClient)
+			if interceptType == InterceptTypeNone {
+				return false
+			}
+			if reqStream {
+				sendMockInterceptStream(c, reqModel, interceptType)
+			} else {
+				sendMockInterceptResponse(c, reqModel, interceptType)
+			}
+			return true
+		},
+		OnAccountSelected: func(account *service.Account) {
+			if account != nil {
+				setOpsSelectedAccount(c, account.ID, account.Platform)
+			}
+		},
+		OnClientDisconnectedPreHeader: func() {
+			failoverClientGone(c)
+		},
+		OnRoutingCapacityLimited: func() {
+			markOpsRoutingCapacityLimited(c)
+		},
+	}, &selectedAccount)
+
+	segReq := cellgateway.SegmentRequest{
+		GroupID:            apiKey.GroupID,
+		UserID:             apiKey.UserID,
+		Path:               c.Request.URL.Path,
+		Subpath:            subpathSuffix,
+		RawQuery:           c.Request.URL.RawQuery,
+		ForceQuery:         c.Request.URL.ForceQuery,
+		ProtoMajor:         c.Request.ProtoMajor,
+		Header:             c.Request.Header,
+		Body:               cellBody,
+		Model:              reqModel,
+		Stream:             reqStream,
+		StreamStarted:      streamStarted,
+		CountOnly:          false,
+		MaxAccountSwitches: h.maxAccountSwitches,
+		Response:           c.Writer,
+		Hooks:              hooks,
 	}
-	return nil, false
+	if segReq.UserID <= 0 && subject.UserID > 0 {
+		segReq.UserID = subject.UserID
+	}
+
+	handled, receipt, err := cg.HandleSegment(c.Request.Context(), segReq)
+	return handled, receipt, selectedAccount, err
+}
+
+func (h *GatewayHandler) handleCellCountTokensSegment(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	subject middleware.AuthSubject,
+	cellBody []byte,
+	reqModel string,
+) (bool, error) {
+	cg := h.turnstile()
+	if cg == nil || apiKey == nil || apiKey.GroupID == nil {
+		return false, nil
+	}
+
+	var selectedAccount *service.Account
+	hooks := h.gatewayService.BuildCellSegmentHooks(c, apiKey, service.CellSegmentCallbacks{
+		CheckAccountModeration: func(_ context.Context, accountID int64) bool {
+			return rejectSelectedAccountIfModerated(c, accountID, nil, h.anthropicSecurityAuditError)
+		},
+		OnAccountSelected: func(account *service.Account) {
+			if account != nil {
+				setOpsSelectedAccount(c, account.ID, account.Platform)
+			}
+		},
+		OnClientDisconnectedPreHeader: func() {
+			failoverClientGone(c)
+		},
+		OnRoutingCapacityLimited: func() {
+			markOpsRoutingCapacityLimited(c)
+		},
+	}, &selectedAccount)
+
+	segReq := cellgateway.SegmentRequest{
+		GroupID:    apiKey.GroupID,
+		UserID:     apiKey.UserID,
+		Path:       c.Request.URL.Path,
+		RawQuery:   c.Request.URL.RawQuery,
+		ForceQuery: c.Request.URL.ForceQuery,
+		ProtoMajor: c.Request.ProtoMajor,
+		Header:     c.Request.Header,
+		Body:       cellBody,
+		Model:      reqModel,
+		CountOnly:  true,
+		Response:   c.Writer,
+		Hooks:      hooks,
+	}
+	if segReq.UserID <= 0 && subject.UserID > 0 {
+		segReq.UserID = subject.UserID
+	}
+
+	handled, _, err := cg.HandleSegment(c.Request.Context(), segReq)
+	return handled, err
+}
+
+func (h *GatewayHandler) submitCellBillingReceipt(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	subject middleware.AuthSubject,
+	subscription *service.UserSubscription,
+	receipt *cellgateway.BillingReceipt,
+	selectedAccount *service.Account,
+	cellBody []byte,
+	parsedReq *service.ParsedRequest,
+	reqModel string,
+	pricingAt time.Time,
+	channelMapping service.ChannelMappingResult,
+) {
+	if h == nil || h.gatewayService == nil || receipt == nil || apiKey == nil {
+		return
+	}
+	account := h.gatewayService.ResolveCellBillingAccount(c.Request.Context(), receipt.AccountID, selectedAccount)
+	if account == nil {
+		account = &service.Account{
+			ID:       receipt.AccountID,
+			Platform: service.PlatformAnthropic,
+			Type:     service.AccountTypeAPIKey,
+			Extra:    map[string]any{"tool_gateway_mode": true},
+		}
+	}
+
+	var tierPtr *string
+	if receipt.ServiceTier != "" {
+		t := receipt.ServiceTier
+		tierPtr = &t
+	}
+	result := &service.ForwardResult{
+		RequestID:       receipt.RequestID,
+		UpstreamHeaders: receipt.UpstreamHeaders,
+		Usage: service.ClaudeUsage{
+			InputTokens:              receipt.Usage.InputTokens,
+			OutputTokens:             receipt.Usage.OutputTokens,
+			CacheReadInputTokens:     receipt.Usage.CacheReadInputTokens,
+			CacheCreationInputTokens: receipt.Usage.CacheCreationInputTokens,
+			CacheCreation5mTokens:    receipt.Usage.CacheCreation5mTokens,
+			CacheCreation1hTokens:    receipt.Usage.CacheCreation1hTokens,
+		},
+		Model:                         receipt.Model,
+		UpstreamModel:                 receipt.UpstreamModel,
+		UpstreamResponseModel:         receipt.UpstreamResponseModel,
+		UpstreamResponseModelConflict: receipt.UpstreamResponseModelConflict,
+		UpstreamResponseServiceTier:   receipt.UpstreamResponseServiceTier,
+		ServiceTier:                   tierPtr,
+		Stream:                        receipt.Stream,
+		Duration:                      receipt.Duration,
+		FirstTokenMs:                  receipt.FirstTokenMs,
+		ClientDisconnect:              receipt.ClientDisconnect,
+	}
+
+	if parsedReq != nil {
+		stampForwardRequestedReasoningEffort(result, service.NormalizeClaudeOutputEffort(parsedReq.OutputEffort))
+		if result.ReasoningEffort == nil {
+			result.ReasoningEffort = service.NormalizeClaudeOutputEffort(parsedReq.OutputEffort)
+		}
+		if result.ReasoningEffort == nil && parsedReq.ThinkingEnabled {
+			protocolModel := result.UpstreamModel
+			if protocolModel == "" {
+				protocolModel = result.Model
+			}
+			result.ReasoningEffort = service.DefaultEffortForThinkingEnabled(protocolModel)
+		}
+	}
+
+	userAgent := c.GetHeader("User-Agent")
+	clientIP := ip.GetClientIP(c)
+	requestPayloadHash := service.HashUsageRequestPayload(cellBody)
+	inboundEndpoint := GetInboundEndpoint(c)
+	upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+	quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
+	sessionID := receipt.SessionID
+	if sessionID == "" {
+		sessionID = service.ClaudeCodeSessionIDFromHeader(c)
+	}
+	channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
+
+	// Strictly ForceCacheBilling: false on all Cell BillingReceipts (zero 90% failover discount leak),
+	// and unconditionally submitted via submitMandatoryUsageRecordTask even when err != nil.
+	detachedParent := context.WithoutCancel(c.Request.Context())
+	h.submitMandatoryUsageRecordTask(detachedParent, func(ctx context.Context) {
+		if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
+			Result:             result,
+			QuotaPlatform:      quotaPlatform,
+			APIKey:             apiKey,
+			User:               apiKey.User,
+			Account:            account,
+			Subscription:       subscription,
+			PricingAt:          pricingAt,
+			InboundEndpoint:    inboundEndpoint,
+			UpstreamEndpoint:   upstreamEndpoint,
+			UserAgent:          userAgent,
+			IPAddress:          clientIP,
+			SessionID:          sessionID,
+			RequestPayloadHash: requestPayloadHash,
+			ForceCacheBilling:  false,
+			APIKeyService:      h.apiKeyService,
+			ChannelUsageFields: channelUsageFields,
+		}); err != nil {
+			logger.L().With(
+				zap.String("component", "handler.gateway.messages"),
+				zap.Int64("user_id", subject.UserID),
+				zap.Int64("api_key_id", apiKey.ID),
+				zap.Any("group_id", apiKey.GroupID),
+				zap.String("model", reqModel),
+				zap.Int64("account_id", account.ID),
+			).Error("gateway.record_usage_failed", zap.Error(err))
+		}
+	})
 }

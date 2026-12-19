@@ -40,12 +40,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 	t.Run("fresh create with fresh_empty_volume=true auto-admits", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		tx, err := db.BeginTx(t.Context(), nil)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
@@ -84,12 +84,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 	t.Run("fresh create with fresh_empty_volume=true reports admitted=false when conflict skips insert", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		tx, err := db.BeginTx(t.Context(), nil)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
@@ -126,12 +126,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 	t.Run("fresh create with fresh_empty_volume=false stays unadmitted", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		tx, err := db.BeginTx(t.Context(), nil)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
@@ -166,12 +166,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 	t.Run("update and key rotation with fresh_empty_volume=true NEVER auto-admits", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		tx, err := db.BeginTx(t.Context(), nil)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
@@ -209,12 +209,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 	t.Run("snapshot_only with fresh_empty_volume=true never creates or admits", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		tx, err := db.BeginTx(t.Context(), nil)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
@@ -242,7 +242,7 @@ func TestGetToolGatewayCellAdmissionMap(t *testing.T) {
 	t.Run("returns admitted account ids and deduplicates input", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectQuery("SELECT a\\.id\\s+FROM accounts a\\s+JOIN tool_gateway_cell_admissions c").
 			WithArgs(pq.Array([]int64{10, 20})).
@@ -259,7 +259,7 @@ func TestGetToolGatewayCellAdmissionMap(t *testing.T) {
 	t.Run("empty input skips database query", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		repo := &accountRepository{sql: db}
 		got, err := repo.GetToolGatewayCellAdmissionMap(t.Context(), nil)
@@ -282,7 +282,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 	t.Run("succeeds for plaintext account", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(101)).
@@ -316,7 +316,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 	t.Run("succeeds for sealed account", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(102)).
@@ -346,7 +346,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 	t.Run("idempotent when digest already matches", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(103)).
@@ -375,7 +375,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 	t.Run("updates digest after key rotation with already_admitted=false", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(104)).
@@ -404,7 +404,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 	t.Run("returns 409 Conflict when another account holds the same target_digest", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(105)).
@@ -432,7 +432,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 	t.Run("returns 404 when account does not exist", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(999)).
@@ -498,7 +498,7 @@ func TestAdmitToolGatewayCellRepository(t *testing.T) {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 
 			mock.ExpectBegin()
 			mock.ExpectQuery("SELECT\\s+a\\.platform").WithArgs(int64(200)).

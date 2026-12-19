@@ -25,7 +25,7 @@ func admitFixtureCell(t *testing.T, id int64) {
 func TestCellSessionPersistentWinner(t *testing.T) {
 	l := newCellRoutingLab(t)
 	ctx := context.Background()
-	s := NewCellPinStore(integrationDB, integrationRedis)
+	s := newCellPinStore(integrationDB, integrationRedis)
 	k := service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()}
 	cacheKey := pinKey(k)
 	// Race two different physical cells for one session. No durable owner or

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -173,7 +174,7 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 		},
 		{
 			name:         "unbound fresh session does not infer auxiliary for 2.1.345 classifier",
-			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]},{"role":"assistant","content":"<block>"}]}`,
+			body:         `{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]}]}`,
 			fresh:        true,
 			wantClassHdr: "",
 			wantFinished: 1,
@@ -266,30 +267,33 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 	}
 
 	t.Run("isCellSubScopeRequest covers bound 2.1.345 auto classifier and rejects non-search tools", func(t *testing.T) {
-		boundRoute := &CellRoute{post: CellPost{Key: CellSessionKey{ID: "sess-bound-1"}, New: false}}
 		classifierBody := []byte(`{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":null,"system":"Safety classifier","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"<transcript>tool: Bash ls</transcript>"}]},{"role":"assistant","content":"<block>"}]}`)
-		require.True(t, isCellToollessSideRequest(classifierBody))
-		require.True(t, isCellSubScopeRequest(http.Header{}, classifierBody, boundRoute))
+		require.True(t, cellgateway.IsToollessSideRequest(classifierBody))
+		require.True(t, cellgateway.IsSubScopePayload(http.Header{}, classifierBody))
+		require.True(t, cellgateway.ShouldInferAuxiliaryClass(http.Header{}, classifierBody, false, false, false))
+		require.False(t, cellgateway.ShouldInferAuxiliaryClass(http.Header{}, classifierBody, true, false, false))
 
 		withToolsBody := []byte(`{"model":"claude-sonnet-5-5","max_tokens":2112,"stop_sequences":["</block>"],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"system":"Safety classifier","messages":[{"role":"user","content":"<transcript>tool: Read a.go</transcript>"},{"role":"assistant","content":"<block>"}]}`)
-		require.False(t, isCellToollessSideRequest(withToolsBody))
-		require.False(t, isCellSubScopeRequest(http.Header{}, withToolsBody, boundRoute))
+		require.False(t, cellgateway.IsToollessSideRequest(withToolsBody))
+		require.False(t, cellgateway.IsSubScopePayload(http.Header{}, withToolsBody))
 	})
 
 	t.Run("leading empty duplicate X-Claude-Code-Agent-Id does not bypass subagent guard", func(t *testing.T) {
 		h := http.Header{}
 		h.Add("X-Claude-Code-Agent-Id", "")
 		h.Add("X-Claude-Code-Agent-Id", "agent-dup-1")
-		route := &CellRoute{post: CellPost{Key: CellSessionKey{ID: "sess-bound-1"}, New: false}}
-		require.False(t, shouldInferCellAuxiliaryClass(h, []byte(modelCheckBody), route))
+		require.False(t, cellgateway.ShouldInferAuxiliaryClass(h, []byte(modelCheckBody), false, false, false))
 	})
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
+			const groupID int64 = 910
 			acct := newAnthropicAPIKeyAccountForTest()
 			acct.ID = 911
-			acct.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-02"}
+			acct.Schedulable = true
+			acct.Extra = map[string]any{"tool_gateway_mode": true, "cell_id": "cell-02", "auth_mode": "env"}
+			acct.AccountGroups = []AccountGroup{{AccountID: acct.ID, GroupID: groupID}}
 
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
@@ -302,7 +306,10 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 				c.Request.Header.Set("X-Claude-Code-Agent-Id", tc.agentHeader)
 			}
 
-			pins := &boundCellPinStoreStub{}
+			ledger := newServiceTestMemLedger(t, &Group{ID: groupID, Platform: PlatformAnthropic}, acct)
+			if !tc.fresh {
+				ledger.SeedActiveParentHold(groupID, 1, "sess-bound-1", acct.ID, false)
+			}
 			upstream := &anthropicHTTPUpstreamRecorder{
 				resp: &http.Response{
 					StatusCode: http.StatusOK,
@@ -310,26 +317,19 @@ func TestToolGatewayBoundHeaderlessAuxiliaryAndWebSearchClassification(t *testin
 					Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
 				},
 			}
-			svc := &GatewayService{cfg: &config.Config{}, cellPins: pins, httpUpstream: upstream}
-			p := &ParsedRequest{
-				Model:  "claude-sonnet-5",
-				Stream: false,
-				Body:   NewRequestBodyRef([]byte(tc.body)),
-				CellRoute: &CellRoute{post: CellPost{
-					Key:         CellSessionKey{ID: "sess-bound-1"},
-					Account:     acct.ID,
-					Target:      cellTarget(acct),
-					New:         tc.fresh,
-					SideRequest: tc.fresh,
-				}},
-			}
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			wireServiceTestTurnstile(svc, ledger, acct)
 
-			_, err := svc.Forward(ctx, c, acct, p)
+			key := &APIKey{ID: 1, UserID: 1, GroupID: new(groupID)}
+			handled, _, _, err := runServiceTurnstile(ctx, svc, c, key, []byte(tc.body), "claude-sonnet-5", false, false, 0)
+			require.True(t, handled)
 			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.NotNil(t, upstream.lastReq)
 			require.Equal(t, tc.wantClassHdr, upstream.lastReq.Header.Get("X-Claude-Code-Request-Class"))
-			require.Equal(t, tc.wantRetained, pins.retained)
-			require.Len(t, pins.finished, tc.wantFinished)
+			require.Equal(t, tc.wantRetained, ledger.TotalActiveHolds())
+			require.Equal(t, 1-tc.wantFinished, ledger.TotalActiveHolds())
+			require.Zero(t, ledger.TotalActivePosts())
 		})
 	}
 }

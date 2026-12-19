@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -31,9 +32,8 @@ const (
 	mainToolsBody = cellRequest
 )
 
-func newTwoCellFixture(t *testing.T, cellA func() (*http.Response, error)) (cellGatewayFixture, *statefulCellPinStore, *[]string) {
+func newTwoCellFixture(t *testing.T, cellA func() (*http.Response, error)) (cellGatewayFixture, *cellgateway.MemCellLedgerAdapter, *[]string) {
 	t.Helper()
-	pins := newStatefulCellPinStore(911, 912)
 	f := cellGateway(t, func(*http.Request) (*http.Response, error) { return nil, nil })
 	mk := func(id int64, name string, prio int) *service.Account {
 		return &service.Account{
@@ -69,8 +69,10 @@ func newTwoCellFixture(t *testing.T, cellA func() (*http.Response, error)) (cell
 		}},
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
-	f.handler.gatewayService.SetCellPins(pins)
-	return f, pins, seen
+	ledger := newAdmittedMemLedger(t, f.key.Group, a, b)
+	f.handler.gatewayService.SetCellLedger(ledger)
+	f.ledger = ledger
+	return f, ledger, seen
 }
 
 func postFresh(f cellGatewayFixture, body, session string) *httptest.ResponseRecorder {
@@ -108,15 +110,18 @@ func TestToolGatewayFreshSideRequestRefusedBeforeStartFailsOver(t *testing.T) {
 				name = "unbound_session_header"
 			}
 			t.Run(name+"/"+http.StatusText(status), func(t *testing.T) {
-				f, pins, seen := newTwoCellFixture(t, cellAResp(status, map[string]string{"X-AGW-Segment-Outcome": "refused_before_start", "X-AGW-Operation-Id": "op-cell-a"}))
+				f, ledger, seen := newTwoCellFixture(t, cellAResp(status, map[string]string{"X-AGW-Segment-Outcome": "refused_before_start", "X-AGW-Operation-Id": "op-cell-a"}))
 				w := postFresh(f, sideTitleBody, session)
 				require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 				require.Contains(t, w.Body.String(), "ok from cell-b")
 				require.Equal(t, []string{"key-cell-a", "key-cell-b"}, *seen)
-				require.Empty(t, pins.holds, "no leaked provisional/side holds")
-				require.Empty(t, pins.posts, "no leaked run_posts")
-				for _, acct := range pins.bindings {
-					require.NotEqual(t, int64(911), acct, "refused Cell must never be pinned")
+				require.Zero(t, ledger.TotalActiveHolds(), "no leaked provisional/side holds")
+				require.Zero(t, ledger.TotalActivePosts(), "no leaked run_posts")
+				if session != "" {
+					acct, hasBind := ledger.InspectBinding(910, session)
+					if hasBind {
+						require.NotEqual(t, int64(911), acct, "refused Cell must never be pinned")
+					}
 				}
 				require.Empty(t, w.Header().Get("X-AGW-Segment-Outcome"))
 				require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
@@ -134,18 +139,23 @@ func TestToolGatewayBoundSideRequestRefusedBeforeStartNeverHops(t *testing.T) {
 			name = "active_parent_run"
 		}
 		t.Run(name, func(t *testing.T) {
-			f, pins, seen := newTwoCellFixture(t, cellAResp(http.StatusServiceUnavailable, map[string]string{"X-AGW-Segment-Outcome": "refused_before_start"}))
+			f, ledger, seen := newTwoCellFixture(t, cellAResp(http.StatusServiceUnavailable, map[string]string{"X-AGW-Segment-Outcome": "refused_before_start"}))
 			if activeParent {
-				pins.seedBoundActiveParent("pinned-parent", 911)
+				ledger.SeedActiveParentHold(910, f.key.UserID, "pinned-parent", 911, false)
 			} else {
-				pins.seedBoundIdle("pinned-parent", 911)
+				ledger.SeedSessionBinding(910, f.key.UserID, "pinned-parent", 911)
 			}
 			w := postFresh(f, sideTitleBody, "pinned-parent")
 			require.Equal(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
 			require.Equal(t, []string{"key-cell-a"}, *seen, "hard-pinned session must never be dispatched to a sibling Cell")
-			require.Equal(t, int64(911), pins.bindings["pinned-parent"])
+			boundID, ok := ledger.InspectBinding(910, "pinned-parent")
+			require.True(t, ok)
+			require.Equal(t, int64(911), boundID)
 			if activeParent {
-				require.Contains(t, pins.holds, "pinned-parent", "parent run hold must survive a refused side request")
+				exists, provisional, _, _, terminalSeen, _ := ledger.InspectHoldView(911, "pinned-parent")
+				require.True(t, exists, "parent run hold must survive a refused side request")
+				require.False(t, provisional)
+				require.False(t, terminalSeen)
 			}
 		})
 	}
@@ -169,16 +179,16 @@ func TestToolGatewayAmbiguousOutcomeStaysFailClosedWithProvisionalHold(t *testin
 	for _, tc := range cases {
 		for bodyName, body := range bodies {
 			t.Run(tc.name+"/"+bodyName, func(t *testing.T) {
-				f, pins, seen := newTwoCellFixture(t, cellAResp(tc.status, tc.hdr))
-				w := postFresh(f, body, "ambiguous-"+tc.name+"-"+bodyName)
+				f, ledger, seen := newTwoCellFixture(t, cellAResp(tc.status, tc.hdr))
+				sid := "ambiguous-" + tc.name + "-" + bodyName
+				w := postFresh(f, body, sid)
 				require.GreaterOrEqual(t, w.Code, 500, "body=%s", w.Body.String())
 				require.Equal(t, []string{"key-cell-a"}, *seen, "ambiguous outcome must not be replayed on a sibling Cell")
 				if bodyName == "main_with_tools" {
-					require.Len(t, pins.holds, 1, "provisional hold stays until the Cell outcome is known")
-					for _, h := range pins.holds {
-						require.True(t, h.provisional)
-						require.Equal(t, int64(911), h.accountID)
-					}
+					require.Equal(t, 1, ledger.TotalActiveHolds(), "provisional hold stays until the Cell outcome is known")
+					exists, provisional, _, _, _, _ := ledger.InspectHoldView(911, sid)
+					require.True(t, exists)
+					require.True(t, provisional)
 				}
 			})
 		}
@@ -193,27 +203,27 @@ func TestToolGatewayIngressDialFailureFailsOverAndMidFlightTransportErrorDoesNot
 	readReset := &url.Error{Op: "Post", URL: "https://node.example:8443/v1/messages", Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}
 	for _, body := range []string{mainToolsBody, sideTitleBody} {
 		t.Run("dial_refused_fails_over", func(t *testing.T) {
-			f, pins, seen := newTwoCellFixture(t, func() (*http.Response, error) { return nil, dial })
+			f, ledger, seen := newTwoCellFixture(t, func() (*http.Response, error) { return nil, dial })
 			w := postFresh(f, body, "dial-failover-"+strings.TrimSpace(body[:20]))
 			require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 			require.Contains(t, w.Body.String(), "ok from cell-b")
 			require.Equal(t, []string{"key-cell-a", "key-cell-b"}, *seen)
-			require.Empty(t, pins.holds)
-			require.Empty(t, pins.posts)
+			require.Zero(t, ledger.TotalActiveHolds())
+			require.Zero(t, ledger.TotalActivePosts())
 		})
 		t.Run("read_reset_stays_fail_closed", func(t *testing.T) {
-			f, pins, seen := newTwoCellFixture(t, func() (*http.Response, error) { return nil, readReset })
+			f, ledger, seen := newTwoCellFixture(t, func() (*http.Response, error) { return nil, readReset })
 			w := postFresh(f, body, "reset-closed-"+strings.TrimSpace(body[:20]))
 			require.GreaterOrEqual(t, w.Code, 500, "body=%s", w.Body.String())
 			require.Equal(t, []string{"key-cell-a"}, *seen)
-			require.Len(t, pins.holds, 1, "mid-flight transport error must keep the hold")
+			require.Equal(t, 1, ledger.TotalActiveHolds(), "mid-flight transport error must keep the hold")
 		})
 		t.Run("opaque_error_stays_fail_closed", func(t *testing.T) {
-			f, pins, seen := newTwoCellFixture(t, func() (*http.Response, error) { return nil, errors.New("connection reset by peer") })
+			f, ledger, seen := newTwoCellFixture(t, func() (*http.Response, error) { return nil, errors.New("connection reset by peer") })
 			w := postFresh(f, body, "opaque-closed-"+strings.TrimSpace(body[:20]))
 			require.GreaterOrEqual(t, w.Code, 500, "body=%s", w.Body.String())
 			require.Equal(t, []string{"key-cell-a"}, *seen)
-			require.Len(t, pins.holds, 1)
+			require.Equal(t, 1, ledger.TotalActiveHolds())
 		})
 	}
 }

@@ -56,8 +56,22 @@ func RegisterGatewayRoutes(
 	compositeTarget := compositeTargetPlatformMiddleware(compositeResolver)
 	compositeGeminiTarget := compositeGeminiTargetPlatformMiddleware(compositeResolver)
 
-	// 未分组 Key 拦截中间件（按协议格式区分错误响应）
-	requireGroupAnthropic := middleware.RequireGroupAssignment(settingService, middleware.AnthropicErrorWriter)
+	// 路由层记忆化 Preflight：在路由与排队前缓存一次 GroupMode，并对 Cell 专属分组的非 Messages 路由 503 Fail-Closed。
+	var cellPreflight gin.HandlerFunc = func(c *gin.Context) { c.Next() }
+	if h != nil && h.Gateway != nil {
+		cellPreflight = h.Gateway.PreflightMiddleware()
+	}
+
+	// 未分组 Key 拦截中间件（按协议格式区分错误响应）；已分组 Key 直接进入记忆化 cellPreflight。
+	baseRequireGroupAnthropic := middleware.RequireGroupAssignment(settingService, middleware.AnthropicErrorWriter)
+	requireGroupAnthropic := func(c *gin.Context) {
+		apiKey, ok := middleware.GetAPIKeyFromContext(c)
+		if ok && apiKey != nil && apiKey.GroupID != nil {
+			cellPreflight(c)
+			return
+		}
+		baseRequireGroupAnthropic(c)
+	}
 	requireGroupGoogle := middleware.RequireGroupAssignment(settingService, middleware.GoogleErrorWriter)
 
 	// 分组级客户端操作系统白名单准入：在 apiKeyAuth 之后、模型白名单与合成路由之前，
@@ -437,6 +451,7 @@ func RegisterGatewayRoutes(
 	gemini.Use(rejectConflictingFields)
 	gemini.Use(compositeGeminiTarget)
 	gemini.Use(requireGroupGoogle)
+	gemini.Use(cellPreflight)
 	{
 		gemini.GET("/models", h.Gateway.GeminiV1BetaListModels)
 		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
@@ -605,6 +620,7 @@ func RegisterGatewayRoutes(
 	antigravityV1Beta.Use(groupModelAllowlist)
 	antigravityV1Beta.Use(rejectConflictingFields)
 	antigravityV1Beta.Use(requireGroupGoogle)
+	antigravityV1Beta.Use(cellPreflight)
 	{
 		antigravityV1Beta.GET("/models", h.Gateway.GeminiV1BetaListModels)
 		antigravityV1Beta.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)

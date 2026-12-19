@@ -5,6 +5,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -37,6 +39,69 @@ type cellGatewayFixture struct {
 	usage   *openAIWSUsageHandlerUsageLogRepoStub
 	charges *compatStreamUsageBillingRepo
 	account *service.Account
+	ledger  *cellgateway.MemCellLedgerAdapter
+}
+
+func toCellGatewayAccountForTest(a *service.Account, defaultGroupID int64) cellgateway.CellAccount {
+	if a == nil {
+		return cellgateway.CellAccount{}
+	}
+	var gids []int64
+	gids = append(gids, a.GroupIDs...)
+	for _, ag := range a.AccountGroups {
+		if ag.GroupID > 0 {
+			gids = append(gids, ag.GroupID)
+		}
+	}
+	if len(gids) == 0 && defaultGroupID > 0 {
+		gids = []int64{defaultGroupID}
+	}
+	return cellgateway.CellAccount{
+		ID:                     a.ID,
+		Name:                   a.Name,
+		Platform:               a.Platform,
+		Type:                   a.Type,
+		Status:                 a.Status,
+		Schedulable:            a.Schedulable,
+		Concurrency:            a.Concurrency,
+		Priority:               a.Priority,
+		AutoPauseOnExpired:     a.AutoPauseOnExpired,
+		ExpiresAt:              a.ExpiresAt,
+		RateLimitResetAt:       a.RateLimitResetAt,
+		OverloadUntil:          a.OverloadUntil,
+		TempUnschedulableUntil: a.TempUnschedulableUntil,
+		GroupIDs:               gids,
+		Credentials:            a.Credentials,
+		Extra:                  a.Extra,
+	}
+}
+
+func newAdmittedMemLedger(t *testing.T, group *service.Group, accounts ...*service.Account) *cellgateway.MemCellLedgerAdapter {
+	t.Helper()
+	ledger := cellgateway.NewMemCellLedgerAdapter()
+	var gid int64
+	if group != nil {
+		gid = group.ID
+		ledger.PutGroup(cellgateway.MemGroup{
+			ID:          group.ID,
+			Name:        group.Name,
+			Description: group.Description,
+			Platform:    group.Platform,
+		})
+	}
+	for _, acc := range accounts {
+		if acc == nil {
+			continue
+		}
+		ca := toCellGatewayAccountForTest(acc, gid)
+		ledger.PutAccount(ca)
+		ledger.BindAccountGroups(ca.ID, ca.GroupIDs)
+		if ca.IsToolGateway() {
+			_, err := ledger.AdmitCell(context.Background(), ca.ID)
+			require.NoError(t, err)
+		}
+	}
+	return ledger
 }
 
 func cellGateway(t *testing.T, reply func(*http.Request) (*http.Response, error)) cellGatewayFixture {
@@ -49,11 +114,33 @@ func cellGateway(t *testing.T, reply func(*http.Request) (*http.Response, error)
 	charges := &compatStreamUsageBillingRepo{}
 	slots := service.NewConcurrencyService(&fakeConcurrencyCache{})
 	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, charges, nil, nil, nil, &stickyWritebackCache{}, cfg, snap, slots, service.NewBillingService(cfg, nil), nil, nil, nil, nodeIngressStub{reply}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ledger := newAdmittedMemLedger(t, group, account)
+	gw.SetCellLedger(ledger)
 	cache := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(cache.Stop)
-	return cellGatewayFixture{&GatewayHandler{gatewayService: gw, billingCacheService: cache, cfg: cfg, maxAccountSwitches: 1, concurrencyHelper: NewConcurrencyHelper(slots, SSEPingFormatClaude, 0)}, &service.APIKey{ID: 912, UserID: 913, GroupID: &group.ID, Group: group, User: &service.User{ID: 913, Balance: 100}}, usage, charges, account}
+	return cellGatewayFixture{
+		handler: &GatewayHandler{gatewayService: gw, billingCacheService: cache, cfg: cfg, maxAccountSwitches: 1, concurrencyHelper: NewConcurrencyHelper(slots, SSEPingFormatClaude, 0)},
+		key:     &service.APIKey{ID: 912, UserID: 913, GroupID: &group.ID, Group: group, User: &service.User{ID: 913, Balance: 100}},
+		usage:   usage,
+		charges: charges,
+		account: account,
+		ledger:  ledger,
+	}
 }
+
+func (f cellGatewayFixture) syncAccount() {
+	if f.ledger == nil || f.account == nil {
+		return
+	}
+	var gid int64
+	if f.key != nil && f.key.Group != nil {
+		gid = f.key.Group.ID
+	}
+	f.ledger.SyncAccountState(toCellGatewayAccountForTest(f.account, gid))
+}
+
 func (f cellGatewayFixture) post(path, body string) *httptest.ResponseRecorder {
+	f.syncAccount()
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", path, strings.NewReader(body))
@@ -92,7 +179,8 @@ func TestCellBoundCooldownHTTPStatus(t *testing.T) {
 				health["until"] = time.Now().Add(time.Hour).Format(time.RFC3339Nano)
 			}
 			fixture.account.Extra["upstream_health"] = health
-			fixture.handler.gatewayService.SetCellPins(&recordingCellPinStore{boundAccount: fixture.account.ID})
+			fixture.syncAccount()
+			fixture.ledger.SeedSessionBinding(fixture.key.Group.ID, fixture.key.UserID, "s3-session", fixture.account.ID)
 			response := fixture.post("/v1/messages", cellRequest)
 			require.Equal(t, tt.status, response.Code)
 			require.Contains(t, response.Body.String(), `"type":"`+tt.errorType+`"`)
@@ -164,7 +252,11 @@ func TestToolGatewayExpectedResponses(t *testing.T) {
 			f := cellGateway(t, func(r *http.Request) (*http.Response, error) {
 				calls++
 				require.Equal(t, tc.path, r.URL.Path)
-				return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/json"}, "X-Agw-Operation-Id": {"op-error"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
+				hdr := http.Header{"Content-Type": {"application/json"}, "X-Agw-Operation-Id": {"op-error"}}
+				if tc.path == "/v1/messages" {
+					hdr.Set("X-AGW-Segment-Outcome", "refused_before_start")
+				}
+				return &http.Response{StatusCode: tc.status, Header: hdr, Body: io.NopCloser(strings.NewReader(payload))}, nil
 			})
 			if tc.path == "/v1/messages/count_tokens" {
 				f.account.Extra["auth_mode"] = "env"
@@ -264,57 +356,7 @@ func TestToolGatewayWireContract(t *testing.T) {
 	require.Equal(t, "req_op-1", w.Header().Get("x-request-id"))
 }
 
-type recordingCellPinStore struct {
-	boundAccount int64
-	toolWaits    int
-	retains      int
-	finishes     int
-}
-
-func (s *recordingCellPinStore) Admitted(context.Context, int64, [32]byte) (bool, error) {
-	return true, nil
-}
-func (s *recordingCellPinStore) Begin(context.Context, *service.CellPost, bool) error { return nil }
-func (s *recordingCellPinStore) Accept(_ context.Context, p service.CellPost) error {
-	s.boundAccount = p.Account
-	return nil
-}
-func (s *recordingCellPinStore) Finish(context.Context, service.CellPost, bool) error {
-	s.finishes++
-	return nil
-}
-func (s *recordingCellPinStore) ToolWait(context.Context, service.CellPost) error {
-	s.toolWaits++
-	return nil
-}
-func (s *recordingCellPinStore) Retain(context.Context, service.CellPost) error {
-	s.retains++
-	return nil
-}
-
-func (s *recordingCellPinStore) Join(context.Context, int64, int) (service.CellWaiter, error) {
-	return immediateCellWaiter{}, nil
-}
-func (s *recordingCellPinStore) Wake(context.Context, int64) error { return nil }
-func (s *recordingCellPinStore) Lookup(context.Context, service.CellSessionKey) (int64, error) {
-	return s.boundAccount, nil
-}
-func (s *recordingCellPinStore) GroupMode(context.Context, int64, string) (service.CellGroupMode, error) {
-	return service.CellGroupDedicated, nil
-}
-func (s *recordingCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
-	return []int64{911}, nil
-}
-func (s *recordingCellPinStore) Prune(context.Context) error { return nil }
-
-type immediateCellWaiter struct{}
-
-func (immediateCellWaiter) First(context.Context) (bool, error) { return true, nil }
-func (immediateCellWaiter) Wait(context.Context) error          { return nil }
-func (immediateCellWaiter) Close()                              {}
-
 func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
-	pins := &recordingCellPinStore{}
 	f := cellGateway(t, func(*http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: 200,
@@ -346,7 +388,8 @@ func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
 		}},
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
-	f.handler.gatewayService.SetCellPins(pins)
+	ledger := newAdmittedMemLedger(t, f.key.Group, account)
+	f.handler.gatewayService.SetCellLedger(ledger)
 
 	sendWithHeaders := func(hdr http.Header, body string) int {
 		w := httptest.NewRecorder()
@@ -359,8 +402,10 @@ func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
 		return w.Code
 	}
 
+	// Seed an active non-terminal parent hold on Cell 911.
+	ledger.SeedActiveParentHold(910, f.key.UserID, "s3-session", 911, false)
+
 	// 1. Subagent end_turn retains the parent session hold.
-	pins.boundAccount = 911
 	code := sendWithHeaders(http.Header{
 		"Content-Type":                {"application/json"},
 		"X-Claude-Code-Session-Id":    {"s3-session"},
@@ -368,8 +413,12 @@ func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
 		"X-Claude-Code-Request-Class": {"subagent"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
-	require.Equal(t, 1, pins.retains)
-	require.Equal(t, 0, pins.finishes)
+	exists, provisional, _, _, terminalSeen, toolWait := ledger.InspectHoldView(911, "s3-session")
+	require.True(t, exists)
+	require.False(t, provisional)
+	require.False(t, terminalSeen)
+	require.False(t, toolWait)
+	require.Zero(t, ledger.TotalActivePosts())
 
 	// 2. Bound in-turn auxiliary (WebFetch/WebSearch) end_turn retains the hold.
 	code = sendWithHeaders(http.Header{
@@ -378,18 +427,20 @@ func TestToolGatewaySubscopeTerminalRetainsParentHold(t *testing.T) {
 		"X-Claude-Code-Request-Class": {"auxiliary"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
-	require.Equal(t, 2, pins.retains)
-	require.Equal(t, 0, pins.finishes)
+	exists, _, _, _, terminalSeen, toolWait = ledger.InspectHoldView(911, "s3-session")
+	require.True(t, exists)
+	require.False(t, terminalSeen)
+	require.False(t, toolWait)
+	require.Zero(t, ledger.TotalActivePosts())
 
-	// 3. Main session end_turn calls Finish to release the session hold.
+	// 3. Main session end_turn finishes and releases the session hold.
 	code = sendWithHeaders(http.Header{
 		"Content-Type":             {"application/json"},
 		"X-Claude-Code-Session-Id": {"s3-session"},
 	}, cellRequest)
 	require.Equal(t, 200, code)
-	require.Equal(t, 2, pins.retains)
-	require.Equal(t, 1, pins.finishes)
-	require.Zero(t, pins.toolWaits)
+	require.Zero(t, ledger.TotalActiveHolds())
+	require.Zero(t, ledger.TotalActivePosts())
 }
 
 func TestToolGatewayHandlerBillsAbortedStreamNon2xxAndSkipsReplayDoubleCharge(t *testing.T) {
@@ -496,8 +547,6 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 				Body: io.NopCloser(strings.NewReader(`{"id":"msg_side_499","type":"message","role":"assistant","model":"claude-sonnet-4.5","content":[{"type":"text","text":"title"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":241,"cache_read_input_tokens":3525,"cache_creation_input_tokens":3220}}`)),
 			}, nil
 		})
-		pins := &recordingCellPinStore{}
-		f.handler.gatewayService.SetCellPins(pins)
 
 		reqCtx, cancelReq := context.WithCancel(context.Background())
 		w := httptest.NewRecorder()
@@ -530,7 +579,8 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 		require.Equal(t, 3525, row.CacheReadTokens)
 		require.Equal(t, 3220, row.CacheCreationTokens)
 		require.Len(t, f.charges.commands, 1)
-		require.Equal(t, 1, pins.finishes, "stateless hold must be released once drained")
+		require.Zero(t, f.ledger.TotalActiveHolds(), "stateless hold must be released once drained")
+		require.Zero(t, f.ledger.TotalActivePosts(), "stateless post must be released once drained")
 	})
 
 	t.Run("streaming request drains after pre-header client 499 and bills agw-billable-usage", func(t *testing.T) {
@@ -562,8 +612,6 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(sse)),
 			}, nil
 		})
-		pins := &recordingCellPinStore{}
-		f.handler.gatewayService.SetCellPins(pins)
 
 		reqCtx, cancelReq := context.WithCancel(context.Background())
 		w := httptest.NewRecorder()
@@ -594,7 +642,8 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 		require.Equal(t, 865, row.OutputTokens)
 		require.Equal(t, 8810, row.CacheReadTokens)
 		require.Equal(t, 7979, row.CacheCreationTokens)
-		require.Equal(t, 1, pins.finishes)
+		require.Zero(t, f.ledger.TotalActiveHolds())
+		require.Zero(t, f.ledger.TotalActivePosts())
 	})
 
 	t.Run("non-2xx Cell error with X-AGW-Billable-Usage after client 499 still bills without writing response", func(t *testing.T) {
@@ -653,8 +702,6 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 			t.Fatal("must not call Cell when client context is already canceled before dispatch")
 			return nil, nil
 		})
-		pins := &recordingCellPinStore{}
-		f.handler.gatewayService.SetCellPins(pins)
 
 		reqCtx, cancelReq := context.WithCancel(context.Background())
 		cancelReq()
@@ -671,35 +718,7 @@ func TestToolGatewayClientDisconnectPreHeaderDrainsAndBills(t *testing.T) {
 	})
 }
 
-type failoverCellPinStore struct {
-	recordingCellPinStore
-	cellIDs        []int64
-	acceptedByAcct map[int64]int
-	finishedByAcct map[int64][]bool
-}
-
-func (s *failoverCellPinStore) Accept(ctx context.Context, p service.CellPost) error {
-	if s.acceptedByAcct == nil {
-		s.acceptedByAcct = map[int64]int{}
-	}
-	s.acceptedByAcct[p.Account]++
-	return s.recordingCellPinStore.Accept(ctx, p)
-}
-
-func (s *failoverCellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
-	if s.finishedByAcct == nil {
-		s.finishedByAcct = map[int64][]bool{}
-	}
-	s.finishedByAcct[p.Account] = append(s.finishedByAcct[p.Account], rejected)
-	return s.recordingCellPinStore.Finish(ctx, p, rejected)
-}
-
-func (s *failoverCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
-	return s.cellIDs, nil
-}
-
 func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testing.T) {
-	pins := &failoverCellPinStore{cellIDs: []int64{911, 912}}
 	f := cellGateway(t, func(*http.Request) (*http.Response, error) {
 		return nil, nil
 	})
@@ -753,7 +772,8 @@ func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testin
 		}},
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
-	f.handler.gatewayService.SetCellPins(pins)
+	ledger := newAdmittedMemLedger(t, f.key.Group, cellA, cellB)
+	f.handler.gatewayService.SetCellLedger(ledger)
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -771,91 +791,17 @@ func TestToolGatewayFreshFirstTurnTerminalErrorFailsOverToHealthyCellB(t *testin
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	require.Contains(t, w.Body.String(), "ok from cell-b")
 	require.Equal(t, []string{"key-cell-a", "key-cell-b"}, seenKeys)
-	// Cell A: provisional hold released with rejected=true, NEVER accepted/dead-pinned.
-	require.Zero(t, pins.acceptedByAcct[911])
-	require.Equal(t, []bool{true}, pins.finishedByAcct[911])
-	// Cell B: accepted, pinned, and cleanly finished after end_turn.
-	require.Equal(t, 1, pins.acceptedByAcct[912])
-	require.Equal(t, []bool{false}, pins.finishedByAcct[912])
-	require.Equal(t, int64(912), pins.boundAccount)
+	// Cell A: provisional hold settled before bind and NEVER dead-pinned; Cell B: accepted, pinned, and cleanly finished after end_turn.
+	boundID, ok := ledger.InspectBinding(910, "fresh-failover-session")
+	require.True(t, ok)
+	require.Equal(t, int64(912), boundID)
+	require.Zero(t, ledger.TotalActiveHolds())
+	require.Zero(t, ledger.TotalActivePosts())
 	// Internal Cell headers must never leak to end clients.
 	require.Empty(t, w.Header().Get("X-AGW-Segment-Outcome"))
 	require.Empty(t, w.Header().Get("X-AGW-Turn-Terminal"))
 	require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
 	require.Equal(t, "req_op-cell-b", w.Header().Get("x-request-id"))
-}
-
-type schedulingContractPinStore struct {
-	statefulCellPinStore
-	recentUsersByAcct map[int64]map[int64]struct{} // accountID -> set of userIDs in 2h window
-	affinityByUser    map[int64][]int64            // userID -> preferred accountIDs
-	busyAccounts      map[int64]bool
-}
-
-func newSchedulingContractPinStore(cellIDs ...int64) *schedulingContractPinStore {
-	return &schedulingContractPinStore{
-		statefulCellPinStore: *newStatefulCellPinStore(cellIDs...),
-		recentUsersByAcct:    make(map[int64]map[int64]struct{}),
-		affinityByUser:       make(map[int64][]int64),
-		busyAccounts:         make(map[int64]bool),
-	}
-}
-
-func (s *schedulingContractPinStore) Begin(ctx context.Context, post *service.CellPost, bound bool) error {
-	s.mu.Lock()
-	busy := !bound && s.busyAccounts[post.Account]
-	s.mu.Unlock()
-	if busy {
-		return service.ErrCellBusy
-	}
-	return s.statefulCellPinStore.Begin(ctx, post, bound)
-}
-
-func (s *schedulingContractPinStore) Accept(ctx context.Context, p service.CellPost) error {
-	if err := s.statefulCellPinStore.Accept(ctx, p); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.recentUsersByAcct[p.Account] == nil {
-		s.recentUsersByAcct[p.Account] = make(map[int64]struct{})
-	}
-	s.recentUsersByAcct[p.Account][p.Key.User] = struct{}{}
-	// Prepend/dedup tenant affinity so most recent binding leads.
-	prev := s.affinityByUser[p.Key.User]
-	next := []int64{p.Account}
-	for _, id := range prev {
-		if id != p.Account {
-			next = append(next, id)
-		}
-	}
-	s.affinityByUser[p.Key.User] = next
-	return nil
-}
-
-func (s *schedulingContractPinStore) TenantAffinityCells(_ context.Context, _, userID int64) ([]int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]int64(nil), s.affinityByUser[userID]...), nil
-}
-
-func (s *schedulingContractPinStore) CellActivitySnapshots(_ context.Context, _ int64, accountIDs []int64) (map[int64]service.CellActivitySnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[int64]service.CellActivitySnapshot, len(accountIDs))
-	for _, id := range accountIDs {
-		var holds int
-		for _, h := range s.holds {
-			if h.accountID == id && !h.terminalSeen {
-				holds++
-			}
-		}
-		out[id] = service.CellActivitySnapshot{
-			ActiveHolds:           holds,
-			Recent2hDistinctUsers: len(s.recentUsersByAcct[id]),
-		}
-	}
-	return out, nil
 }
 
 func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testing.T) {
@@ -929,18 +875,24 @@ func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testi
 		return w
 	}
 
+	seedMaxMainSessionsBusy := func(ledger *cellgateway.MemCellLedgerAdapter, groupID, accountID int64) {
+		for k := 0; k < 4; k++ {
+			ledger.SeedActiveParentHold(groupID, 8000+accountID*10+int64(k), fmt.Sprintf("busy-hold-%d-%d", accountID, k), accountID, false)
+		}
+	}
+
 	group := &service.Group{ID: 950, Name: "toolgateway-login-prod", Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
 
 	winDesktopBody := `{ "model":"claude-sonnet-5-5", "max_tokens":64, "system":[{"type":"text","text":"# Environment\n - Primary working directory: C:\\Users\\dev\\workspace\n - Platform: win32"}], "tools":[{"name":"mcp__ccd_turn__update_plan","input_schema":{"type":"object"}},{"name":"Read","input_schema":{"type":"object"}}], "messages":[{"role":"user","content":"windows desktop task"}] }` + "\n"
-	macCLIBody := `{ "model":"claude-sonnet-5-5", "max_tokens":64, "messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /Users/alice/app\n</system-reminder>\nmac cli task"}] }` + "\n"
+	macCLIBody := `{ "model":"claude-sonnet-5-5", "max_tokens":64, "tools":[{"name":"Read","input_schema":{"type":"object"}}], "messages":[{"role":"user","content":"<system-reminder>\nPrimary working directory: /Users/alice/app\n</system-reminder>\nmac cli task"}] }` + "\n"
 
 	t.Run("AC1+AC2+AC5: pure idle priority, tenant soft affinity, OS/surface affinity, graceful fallback, and exact wire SHA-256 passthrough", func(t *testing.T) {
 		cellA := makeLoginAccount(951, 1, "cell-a", nil)
 		cellB := makeLoginAccount(952, 1, "cell-b", nil)
-		pins := newSchedulingContractPinStore(cellA.ID, cellB.ID)
+		ledger := newAdmittedMemLedger(t, group, cellA, cellB)
 		var hitKeys []string
 		var wireHashes [][32]byte
-		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellA, cellB}, pins, okReply(&hitKeys, &wireHashes))
+		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellA, cellB}, ledger, okReply(&hitKeys, &wireHashes))
 
 		// 1. User 1 (Windows Desktop) takes Cell A (lowest ID among two pure-idle Priority=1 Cells).
 		w := postAsUser(h, group, 1, "u1-sess-1", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
@@ -971,9 +923,7 @@ func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testi
 		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "Windows Desktop request must prefer Windows Desktop Cell A")
 
 		// 6. When Cell B is at max_main_sessions (ErrCellBusy), brand-new User 5 (macOS) smoothly falls back to Cell A (200 OK, zero false rejection).
-		pins.mu.Lock()
-		pins.busyAccounts[cellB.ID] = true
-		pins.mu.Unlock()
+		seedMaxMainSessionsBusy(ledger, group.ID, cellB.ID)
 		w = postAsUser(h, group, 5, "u5-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "busy Cell B must gracefully fall back to Cell A with 200 OK")
@@ -1003,14 +953,14 @@ func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testi
 				},
 			},
 		})
-		pins := newSchedulingContractPinStore(cellHigh.ID, cellLow.ID, cellStandby.ID)
+		ledger := newAdmittedMemLedger(t, group, cellStandby, cellHigh, cellLow)
 		// Mark both Priority=1 cells as having 1 recent user while Standby (Priority=10) is pure idle (0 users).
-		pins.recentUsersByAcct[cellHigh.ID] = map[int64]struct{}{100: {}}
-		pins.recentUsersByAcct[cellLow.ID] = map[int64]struct{}{101: {}}
+		ledger.SeedSessionBinding(group.ID, 100, "u100-sess", cellHigh.ID)
+		ledger.SeedSessionBinding(group.ID, 101, "u101-sess", cellLow.ID)
 
 		var hitKeys []string
 		var wireHashes [][32]byte
-		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellStandby, cellHigh, cellLow}, pins, okReply(&hitKeys, &wireHashes))
+		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellStandby, cellHigh, cellLow}, ledger, okReply(&hitKeys, &wireHashes))
 
 		// New user must NOT jump to Priority=10 pure-idle standby; among Priority=1 peers, lower 5h utilization (15%) wins over 62%.
 		w := postAsUser(h, group, 200, "u200-sess-1", "", `{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"balance test"}]}`)
@@ -1018,17 +968,13 @@ func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testi
 		require.Equal(t, "key-cell-low-15", hitKeys[len(hitKeys)-1], "Priority=1 low-utilization Cell (15%) must beat 62% and must never skip to Priority=10 standby")
 
 		// Even if Priority=1 cellLow becomes busy, Priority=1 cellHigh (62%) STILL beats Priority=10 pure-idle standby!
-		pins.mu.Lock()
-		pins.busyAccounts[cellLow.ID] = true
-		pins.mu.Unlock()
+		seedMaxMainSessionsBusy(ledger, group.ID, cellLow.ID)
 		w = postAsUser(h, group, 201, "u201-sess-1", "", `{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"primary before standby"}]}`)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Equal(t, "key-cell-high-62", hitKeys[len(hitKeys)-1], "healthy Priority=1 Cell (62%) must still beat Priority=10 standby")
 
 		// Only when ALL Priority=1 cells are busy/Sticky-only does Priority=10 standby activate.
-		pins.mu.Lock()
-		pins.busyAccounts[cellHigh.ID] = true
-		pins.mu.Unlock()
+		seedMaxMainSessionsBusy(ledger, group.ID, cellHigh.ID)
 		w = postAsUser(h, group, 202, "u202-sess-1", "", `{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"activate standby"}]}`)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Equal(t, "key-cell-standby-0", hitKeys[len(hitKeys)-1], "Priority=10 standby must activate once all Priority=1 cells are unavailable")

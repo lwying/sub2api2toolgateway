@@ -4,6 +4,7 @@ package repository
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,15 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+func reconcileCellSubjectConflicts(
+	ctx context.Context,
+	tx *sql.Tx,
+	rawHashes []string,
+	result *service.ToolGatewaySyncResult,
+) ([]int64, error) {
+	return reconcileCellSubjectConflictsWithLocked(ctx, tx, rawHashes, nil, result)
+}
 
 func TestReconcileCellSubjectConflictsDualActiveBlocksBothAndLogsOpsWithoutEmail(t *testing.T) {
 	db, mock, err := sqlmock.New()

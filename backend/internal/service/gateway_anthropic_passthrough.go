@@ -265,30 +265,17 @@ func (s *GatewayService) finishAnthropicPassthrough(ctx context.Context, c *gin.
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
 			if partial := partialStreamUsageResult(c, resp, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
-				if account.IsToolGateway() {
-					if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
-						applyCacheTTLOverride(&partial.Usage, overrideTarget)
-					}
-				}
 				return partial, err
 			}
 			return nil, err
 		}
 		usage = streamResult.usage
-		if account.IsToolGateway() && usage != nil {
-			if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
-				applyCacheTTLOverride(usage, overrideTarget)
-			}
-		}
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {
 		usage, err = s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account)
 		if err != nil {
 			return nil, err
-		}
-		if account.IsToolGateway() && isClientContextCanceled(c) {
-			clientDisconnect = true
 		}
 	}
 	if usage == nil {
@@ -412,48 +399,37 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	preDisconnected := account.IsToolGateway() && isClientContextCanceled(c)
-	if !preDisconnected {
-		writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		if account.IsToolGateway() {
-			stripAGWHeaders(c.Writer.Header())
-			applyCellClientRequestID(c.Writer.Header(), resp.Header)
-		} else {
-			c.Writer.Header().Del(agwBillableUsageHeader)
-		}
+	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	c.Writer.Header().Del("X-AGW-Billable-Usage")
 
-		contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-		if contentType == "" {
-			contentType = "text/event-stream"
-		}
-		c.Header("Content-Type", contentType)
-		if c.Writer.Header().Get("Cache-Control") == "" {
-			c.Header("Cache-Control", "no-cache")
-		}
-		if c.Request != nil && c.Request.ProtoMajor >= 2 {
-			c.Writer.Header().Del("Connection")
-		} else if c.Writer.Header().Get("Connection") == "" {
-			c.Header("Connection", "keep-alive")
-		}
-		c.Header("X-Accel-Buffering", "no")
-		if v := resp.Header.Get("x-request-id"); v != "" {
-			c.Header("x-request-id", v)
-		}
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "text/event-stream"
+	}
+	c.Header("Content-Type", contentType)
+	if c.Writer.Header().Get("Cache-Control") == "" {
+		c.Header("Cache-Control", "no-cache")
+	}
+	if c.Request != nil && c.Request.ProtoMajor >= 2 {
+		c.Writer.Header().Del("Connection")
+	} else if c.Writer.Header().Get("Connection") == "" {
+		c.Header("Connection", "keep-alive")
+	}
+	c.Header("X-Accel-Buffering", "no")
+	if v := resp.Header.Get("x-request-id"); v != "" {
+		c.Header("x-request-id", v)
 	}
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
-	if !ok && !preDisconnected {
+	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
 
 	usage := &ClaudeUsage{}
-	var agwBillableUsage *ClaudeUsage
-	skipBlankAfterAGWComment := false
 	var firstTokenMs *int
-	clientDisconnected := preDisconnected
+	clientDisconnected := false
 	sawTerminalEvent := false
-	cellReason := ""
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -586,41 +562,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
-			if account.IsToolGateway() {
-				if after, ok := strings.CutPrefix(line, agwBillableUsageSSEPrefix); ok {
-					if parsed := s.normalizeAGWBillableUsage(ctx, account, parseAGWBillableUsage(after)); parsed != nil {
-						agwBillableUsage = parsed
-						*usage = *parsed
-					}
-					skipBlankAfterAGWComment = true
-					continue
-				}
-				if skipBlankAfterAGWComment && line == "" {
-					skipBlankAfterAGWComment = false
-					continue
-				}
-				skipBlankAfterAGWComment = false
-			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
-				if account.IsToolGateway() {
-					switch gjson.Get(trimmed, "type").String() {
-					case "message_delta":
-						if v := gjson.Get(trimmed, "delta.stop_reason"); v.Exists() {
-							cellReason = v.String()
-							c.Set(cellTerminalKey, false)
-						}
-					case "message_stop":
-						c.Set(cellTerminalKey, cellEndsTurn(cellReason))
-						c.Set(cellToolWaitKey, cellReason == "tool_use")
-					case "error":
-						c.Set(CellStreamErrorWrittenKey, true)
-						if isCellModelNotFoundBody([]byte(trimmed)) {
-							c.Set(cellStreamModelNotFoundKey, true)
-						}
-					}
-				}
 				if useNoopDeltaKeepalive {
 					switch gjson.Get(trimmed, "type").String() {
 					case "content_block_start":
@@ -658,16 +602,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				if agwBillableUsage == nil {
-					parseSSEUsagePassthrough(data, usage)
-				}
+				parseSSEUsagePassthrough(data, usage)
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") {
 					evName := strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
-					if account.IsToolGateway() && strings.EqualFold(evName, "error") {
-						c.Set(CellStreamErrorWrittenKey, true)
-					}
 					if anthropicStreamEventIsTerminal(evName, "") {
 						sawTerminalEvent = true
 					}
@@ -1000,12 +939,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	preDisconnected := account.IsToolGateway() && isClientContextCanceled(c)
-	onTooLarge := anthropicTooLargeError
-	if preDisconnected {
-		onTooLarge = nil
-	}
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, onTooLarge)
+	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -1018,19 +952,10 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		var raw json.RawMessage
 		if err := json.Unmarshal(body, &raw); err != nil {
-			if account.IsToolGateway() {
-				return nil, errors.New("invalid Node Ingress response")
-			}
 			return nil, invalidNonStreamingJSONFailoverError(ctx, s.rateLimitService, resp, account, body, err)
 		}
 	}
 
-	if account.IsToolGateway() {
-		message := gjson.GetBytes(body, "type").String() == "message"
-		reason := gjson.GetBytes(body, "stop_reason").String()
-		c.Set(cellTerminalKey, message && cellEndsTurn(reason))
-		c.Set(cellToolWaitKey, message && reason == "tool_use")
-	}
 	usage := parseClaudeUsageFromResponseBody(body)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)
@@ -1038,24 +963,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 			return nil, err
 		}
 	}
-	if account.IsToolGateway() {
-		if billable := s.parseAGWBillableUsageHeader(ctx, account, resp.Header); billable != nil {
-			usage = billable
-		} else if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
-			applyCacheTTLOverride(usage, overrideTarget)
-		}
-		if preDisconnected || isClientContextCanceled(c) {
-			return usage, nil
-		}
-	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	if account.IsToolGateway() {
-		stripAGWHeaders(c.Writer.Header())
-		applyCellClientRequestID(c.Writer.Header(), resp.Header)
-	} else {
-		c.Writer.Header().Del(agwBillableUsageHeader)
-	}
+	c.Writer.Header().Del("X-AGW-Billable-Usage")
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"

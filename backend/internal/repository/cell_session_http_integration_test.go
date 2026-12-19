@@ -90,9 +90,9 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	bc := service.NewBillingCacheService(NewBillingCache(integrationRedis), users, nil, nil, nil, nil, cfg, nil)
 	defer bc.Stop()
 	up := &cellHTTPRecorder{}
-	pins := NewCellPinStore(integrationDB, integrationRedis)
+	pins := newCellPinStore(integrationDB, integrationRedis)
 	gw := service.NewGatewayService(accounts, NewGroupRepository(cl, integrationDB), NewUsageLogRepository(cl, integrationDB), NewUsageBillingRepository(cl, integrationDB), users, nil, nil, nil, cfg, nil, slots, service.NewBillingService(cfg, nil), nil, bc, nil, up, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	gw.SetCellPins(pins)
+	gw.SetCellLedger(NewCellLedgerAdapter(cl, integrationDB, integrationRedis, nil))
 	h := handler.NewGatewayHandler(gw, nil, nil, nil, nil, slots, bc, nil, nil, nil, nil, nil, nil, cfg, nil)
 	ids := map[int64]int{}
 	for i := range 2 {

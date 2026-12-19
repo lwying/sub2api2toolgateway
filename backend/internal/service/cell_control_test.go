@@ -10,12 +10,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
+
+func parseCellControlOrigin(raw string) (*url.URL, error) {
+	return cellgateway.ParseControlOrigin(raw)
+}
 
 type memBackedAccountRepoStub struct {
 	AccountRepository

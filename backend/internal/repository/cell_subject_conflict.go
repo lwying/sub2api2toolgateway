@@ -122,7 +122,7 @@ func decodeCellSubjectRow(id int64, status string, schedulable, pausedOnExpiry b
 	}, nil
 }
 
-// reconcileCellSubjectConflicts enforces global cross-node uniqueness for
+// reconcileCellSubjectConflictsWithLocked enforces global cross-node uniqueness for
 // simultaneously active login Cells sharing a 64-hex subject_hash:
 //   - >= 2 distinct (node_id, cell_id) simultaneously active/schedulable login
 //     Cells -> mark all conflicting active accounts unschedulable and log
@@ -132,15 +132,6 @@ func decodeCellSubjectRow(id int64, status string, schedulable, pausedOnExpiry b
 //   - Auto-recovery: once conflict is resolved so only 1 distinct node-active
 //     slot remains among conflict-paused accounts, automatically clear the
 //     conflict marker and restore schedulability (unless paused on expiry).
-func reconcileCellSubjectConflicts(
-	ctx context.Context,
-	tx *sql.Tx,
-	rawHashes []string,
-	result *service.ToolGatewaySyncResult,
-) ([]int64, error) {
-	return reconcileCellSubjectConflictsWithLocked(ctx, tx, rawHashes, nil, result)
-}
-
 func reconcileCellSubjectConflictsWithLocked(
 	ctx context.Context,
 	tx *sql.Tx,

@@ -14,214 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
-
-// statefulCellPinStore faithfully models PostgreSQL tool_gateway_session_bindings,
-// tool_gateway_run_holds, and tool_gateway_run_posts semantics (matching
-// internal/repository/cell_run_hold.go) so handler-level tests verify zero
-// orphaned posts/holds, zero spurious 30d bindings, parent hold preservation,
-// and Finish-before-Wake ordering.
-type statefulCellHold struct {
-	accountID     int64
-	provisional   bool
-	acceptedOrder int64
-	freshHold     bool
-	terminalSeen  bool
-	toolWait      bool
-}
-
-type statefulCellPost struct {
-	fence     string
-	accountID int64
-	sessionID string
-	ordinal   int64
-	accepted  bool
-}
-
-type statefulCellPinStore struct {
-	mu          sync.Mutex
-	cellIDs     []int64
-	bindings    map[string]int64             // sessionID -> accountID
-	holds       map[string]*statefulCellHold // sessionID -> active hold
-	posts       map[string]*statefulCellPost // fence -> active post
-	nextOrdinal int64
-	events      []string
-	finishCalls []bool
-}
-
-func newStatefulCellPinStore(cellIDs ...int64) *statefulCellPinStore {
-	if len(cellIDs) == 0 {
-		cellIDs = []int64{911}
-	}
-	return &statefulCellPinStore{
-		cellIDs:  cellIDs,
-		bindings: make(map[string]int64),
-		holds:    make(map[string]*statefulCellHold),
-		posts:    make(map[string]*statefulCellPost),
-	}
-}
-
-func (s *statefulCellPinStore) seedBoundActiveParent(sessionID string, accountID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.bindings[sessionID] = accountID
-	s.holds[sessionID] = &statefulCellHold{
-		accountID:     accountID,
-		provisional:   false,
-		acceptedOrder: 1,
-		freshHold:     true,
-		terminalSeen:  false,
-	}
-}
-
-func (s *statefulCellPinStore) seedBoundIdle(sessionID string, accountID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.bindings[sessionID] = accountID
-}
-
-func (s *statefulCellPinStore) Admitted(context.Context, int64, [32]byte) (bool, error) {
-	return true, nil
-}
-
-func (s *statefulCellPinStore) Begin(_ context.Context, post *service.CellPost, bound bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sid := post.Key.ID
-	if bound && post.CountOnly {
-		return nil
-	}
-	if h, ok := s.holds[sid]; ok {
-		if !bound || h.provisional {
-			return service.ErrCellBusy
-		}
-		post.CreatedHold = false
-	} else {
-		s.holds[sid] = &statefulCellHold{
-			accountID:   post.Account,
-			provisional: !bound,
-			freshHold:   true,
-		}
-		post.CreatedHold = true
-	}
-	s.nextOrdinal++
-	s.posts[post.Fence] = &statefulCellPost{
-		fence:     post.Fence,
-		accountID: post.Account,
-		sessionID: sid,
-		ordinal:   s.nextOrdinal,
-	}
-	s.events = append(s.events, "begin")
-	return nil
-}
-
-func (s *statefulCellPinStore) Accept(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !p.CountOnly || p.New {
-		post, ok := s.posts[p.Fence]
-		if !ok {
-			return service.ErrCellUnavailable
-		}
-		h, ok := s.holds[p.Key.ID]
-		if !ok {
-			return service.ErrCellUnavailable
-		}
-		if !(p.SubScope && !p.CreatedHold) {
-			h.provisional = false
-			if post.ordinal >= h.acceptedOrder {
-				h.acceptedOrder = post.ordinal
-			}
-		}
-		post.accepted = true
-	}
-	if !(p.New && p.SideRequest) {
-		s.bindings[p.Key.ID] = p.Account
-	}
-	s.events = append(s.events, "accept")
-	return nil
-}
-
-func (s *statefulCellPinStore) Finish(_ context.Context, p service.CellPost, rejected bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.finishCalls = append(s.finishCalls, rejected)
-	s.events = append(s.events, fmt.Sprintf("finish:%t", rejected))
-	post, ok := s.posts[p.Fence]
-	if !ok {
-		return nil
-	}
-	delete(s.posts, p.Fence)
-	h, ok := s.holds[p.Key.ID]
-	if !ok {
-		return nil
-	}
-	if !rejected && post.ordinal == h.acceptedOrder {
-		h.terminalSeen = true
-	}
-	hasRemainingPosts := false
-	for _, other := range s.posts {
-		if other.accountID == h.accountID && other.sessionID == p.Key.ID {
-			hasRemainingPosts = true
-			break
-		}
-	}
-	if (h.terminalSeen || (h.acceptedOrder == 0 && h.freshHold)) && !hasRemainingPosts {
-		delete(s.holds, p.Key.ID)
-	}
-	return nil
-}
-
-func (s *statefulCellPinStore) ToolWait(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if post, ok := s.posts[p.Fence]; ok {
-		delete(s.posts, p.Fence)
-		if h, ok := s.holds[p.Key.ID]; ok && h.acceptedOrder == post.ordinal {
-			h.toolWait = true
-		}
-	}
-	return nil
-}
-
-func (s *statefulCellPinStore) Retain(_ context.Context, p service.CellPost) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.posts, p.Fence)
-	return nil
-}
-
-func (s *statefulCellPinStore) Join(context.Context, int64, int) (service.CellWaiter, error) {
-	return immediateCellWaiter{}, nil
-}
-
-func (s *statefulCellPinStore) Wake(context.Context, int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.events = append(s.events, "wake")
-	return nil
-}
-
-func (s *statefulCellPinStore) Lookup(_ context.Context, k service.CellSessionKey) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bindings[k.ID], nil
-}
-
-func (s *statefulCellPinStore) GroupMode(context.Context, int64, string) (service.CellGroupMode, error) {
-	return service.CellGroupDedicated, nil
-}
-
-func (s *statefulCellPinStore) CellIDs(context.Context, int64) ([]int64, error) {
-	return s.cellIDs, nil
-}
-
-func (s *statefulCellPinStore) Prune(context.Context) error { return nil }
 
 type trackingConcurrencyCache struct {
 	fakeConcurrencyCache
@@ -339,8 +138,7 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 				} else {
 					delete(f.account.Extra, "auth_mode")
 				}
-				pins := newStatefulCellPinStore(f.account.ID)
-				f.handler.gatewayService.SetCellPins(pins)
+				f.syncAccount()
 
 				w := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(w)
@@ -366,9 +164,9 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 				require.Empty(t, w.Header().Get("X-Should-Retry"))
 				require.Empty(t, c.GetString("ops_upstream_error_message"), "local fallback must not record ops upstream error")
 				require.Equal(t, 0, c.GetInt("ops_upstream_error_status_code"), "local fallback must not record ops upstream status")
-				require.Empty(t, pins.bindings, "count_tokens fallback must not create 30d sticky binding")
-				require.Empty(t, pins.posts, "provisional run_posts must be cleaned up")
-				require.Empty(t, pins.holds, "provisional run_holds must be cleaned up")
+				require.Zero(t, f.ledger.TotalBindings(), "count_tokens fallback must not create 30d sticky binding")
+				require.Zero(t, f.ledger.TotalActivePosts(), "provisional run_posts must be cleaned up")
+				require.Zero(t, f.ledger.TotalActiveHolds(), "provisional run_holds must be cleaned up")
 			})
 		}
 	})
@@ -409,6 +207,7 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 				}, nil
 			})
 			f.account.Extra["auth_mode"] = "login"
+			f.syncAccount()
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(countReqBody))
@@ -442,7 +241,7 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 	tools39 := build39ToolsJSON()
 
-	makeFixture := func(t *testing.T, interceptEnabled bool, upstreamCalls *int) (cellGatewayFixture, *statefulCellPinStore, *trackingConcurrencyCache) {
+	makeFixture := func(t *testing.T, interceptEnabled bool, upstreamCalls *int) (cellGatewayFixture, *cellgateway.MemCellLedgerAdapter, *trackingConcurrencyCache) {
 		t.Helper()
 		cfg := &config.Config{}
 		group := &service.Group{ID: 910, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
@@ -470,8 +269,8 @@ func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_upstream","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"real"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
 			}, nil
 		}}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-		pins := newStatefulCellPinStore(account.ID)
-		gw.SetCellPins(pins)
+		ledger := newAdmittedMemLedger(t, group, account)
+		gw.SetCellLedger(ledger)
 		cache := service.NewBillingCacheService(newHandlerInflightCache(100), nil, nil, nil, nil, nil, cfg, nil)
 		t.Cleanup(cache.Stop)
 		f := cellGatewayFixture{
@@ -487,8 +286,9 @@ func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 			usage:   usage,
 			charges: charges,
 			account: account,
+			ledger:  ledger,
 		}
-		return f, pins, concCache
+		return f, ledger, concCache
 	}
 
 	send := func(f cellGatewayFixture, sessionID, ua, body string) *httptest.ResponseRecorder {
@@ -571,7 +371,7 @@ func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 		for _, tc := range requestPayloads(stream) {
 			t.Run(mode+"/"+tc.name+"/fresh_session", func(t *testing.T) {
 				upstreamCalls := 0
-				f, pins, conc := makeFixture(t, true, &upstreamCalls)
+				f, ledger, conc := makeFixture(t, true, &upstreamCalls)
 
 				w := send(f, "fresh-sess-"+mode+"-"+tc.name, tc.ua, tc.freshBody)
 
@@ -579,34 +379,36 @@ func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 				require.Equal(t, 0, upstreamCalls, "Node Ingress must receive 0 requests on local intercept")
 				require.Contains(t, w.Body.String(), tc.wantSubstring)
 				require.Contains(t, w.Body.String(), tc.wantStopReason)
-				require.Empty(t, pins.bindings, "fresh intercepted session must never create 30d sticky binding")
-				require.Empty(t, pins.posts, "fresh intercepted session must leave 0 run_posts")
-				require.Empty(t, pins.holds, "fresh intercepted session must leave 0 run_holds")
-				require.Equal(t, []bool{true}, pins.finishCalls, "provisional CellRoute must be released with rejected=true exactly once")
-				require.Equal(t, []string{"begin", "finish:true", "wake"}, pins.events, "Finish(rejected=true) must complete before Wake")
-				require.Empty(t, conc.activeAccountSlots, "account concurrency slot must be released")
+				require.Zero(t, ledger.TotalBindings(), "fresh intercepted session must never create 30d sticky binding")
+				require.Zero(t, ledger.TotalActivePosts(), "fresh intercepted session must leave 0 run_posts")
+				require.Zero(t, ledger.TotalActiveHolds(), "fresh intercepted session must leave 0 run_holds")
+				require.Zero(t, conc.accountAcquires, "warmup intercept runs before concurrency slot acquisition")
+				require.Empty(t, conc.activeAccountSlots, "account concurrency slot must be clean")
 				require.Empty(t, conc.activeUserSlots, "user concurrency slot must be released")
 				require.Empty(t, f.usage.created, "local intercept must not record billable usage")
 			})
 
 			t.Run(mode+"/"+tc.name+"/bound_active_parent_hold_preserved", func(t *testing.T) {
 				upstreamCalls := 0
-				f, pins, conc := makeFixture(t, true, &upstreamCalls)
+				f, ledger, conc := makeFixture(t, true, &upstreamCalls)
 				const sid = "bound-active-parent"
-				pins.seedBoundActiveParent(sid, f.account.ID)
+				ledger.SeedActiveParentHold(910, f.key.UserID, sid, f.account.ID, false)
 
 				w := send(f, sid, tc.ua, tc.body)
 
 				require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 				require.Equal(t, 0, upstreamCalls, "Node Ingress must receive 0 requests on local intercept")
 				require.Contains(t, w.Body.String(), tc.wantSubstring)
-				require.Equal(t, f.account.ID, pins.bindings[sid], "existing session binding must remain intact")
-				require.Empty(t, pins.posts, "intercepted child request must leave 0 run_posts")
-				parentHold, exists := pins.holds[sid]
+				boundID, hasBind := ledger.InspectBinding(910, sid)
+				require.True(t, hasBind)
+				require.Equal(t, f.account.ID, boundID, "existing session binding must remain intact")
+				require.Zero(t, ledger.TotalActivePosts(), "intercepted child request must leave 0 run_posts")
+				exists, provisional, _, acceptedOrder, terminalSeen, _ := ledger.InspectHoldView(f.account.ID, sid)
 				require.True(t, exists, "active parent run_hold must NOT be deleted when child request is intercepted")
-				require.False(t, parentHold.terminalSeen, "parent run_hold must remain non-terminal")
-				require.Equal(t, int64(1), parentHold.acceptedOrder, "parent acceptedOrder must remain intact")
-				require.Equal(t, []bool{true}, pins.finishCalls, "child post must be finished with rejected=true exactly once")
+				require.False(t, provisional)
+				require.False(t, terminalSeen, "parent run_hold must remain non-terminal")
+				require.Equal(t, int64(1), acceptedOrder, "parent acceptedOrder must remain intact")
+				require.Zero(t, conc.accountAcquires)
 				require.Empty(t, conc.activeAccountSlots)
 				require.Empty(t, conc.activeUserSlots)
 			})
@@ -615,9 +417,9 @@ func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 
 	t.Run("five consecutive post-turn SUGGESTION MODE requests on bound idle session leave zero posts and zero holds", func(t *testing.T) {
 		upstreamCalls := 0
-		f, pins, conc := makeFixture(t, true, &upstreamCalls)
+		f, ledger, conc := makeFixture(t, true, &upstreamCalls)
 		const sid = "bound-idle-after-turn1"
-		pins.seedBoundIdle(sid, f.account.ID)
+		ledger.SeedSessionBinding(910, f.key.UserID, sid, f.account.ID)
 		body := fmt.Sprintf(`{"model":"claude-sonnet-5-5","max_tokens":128,"stream":false,"tools":%s,"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"world"},{"role":"user","content":[{"type":"text","text":"[SUGGESTION MODE: next prompt]"}]}]}`, tools39)
 
 		for i := 0; i < 5; i++ {
@@ -625,22 +427,25 @@ func TestToolGatewayInterceptWarmupAtomicCellRouteAndSlotRelease(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Code)
 		}
 		require.Equal(t, 0, upstreamCalls)
-		require.Empty(t, pins.posts)
-		require.Empty(t, pins.holds)
-		require.Len(t, pins.bindings, 1)
-		require.Equal(t, f.account.ID, pins.bindings[sid])
+		require.Zero(t, ledger.TotalActivePosts())
+		require.Zero(t, ledger.TotalActiveHolds())
+		require.Equal(t, 1, ledger.TotalBindings())
+		boundID, ok := ledger.InspectBinding(910, sid)
+		require.True(t, ok)
+		require.Equal(t, f.account.ID, boundID)
+		require.Zero(t, conc.accountAcquires)
 		require.Empty(t, conc.activeAccountSlots)
 		require.Empty(t, conc.activeUserSlots)
 	})
 
 	t.Run("disabled switch preserves 100% passthrough to Node Ingress", func(t *testing.T) {
 		upstreamCalls := 0
-		f, pins, _ := makeFixture(t, false, &upstreamCalls)
+		f, ledger, _ := makeFixture(t, false, &upstreamCalls)
 		w := send(f, "fresh-warmup-disabled", "", `{"model":"claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"Warmup"}]}]}`)
 		require.Equal(t, http.StatusOK, w.Code)
 		require.Equal(t, 1, upstreamCalls)
 		require.Contains(t, w.Body.String(), `"real"`)
-		require.Empty(t, pins.posts)
+		require.Zero(t, ledger.TotalActivePosts())
 	})
 }
 
@@ -797,6 +602,7 @@ func TestToolGatewayCacheTTLOverrideEndToEndRecordUsage(t *testing.T) {
 		})
 		f.account.Extra["cache_ttl_override_enabled"] = true
 		f.account.Extra["cache_ttl_override_target"] = "5m"
+		f.syncAccount()
 
 		reqCtx, cancelReq := context.WithCancel(context.Background())
 		w := httptest.NewRecorder()
