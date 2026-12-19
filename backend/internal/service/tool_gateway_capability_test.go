@@ -3,14 +3,26 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+const toolGatewayGoldenVectorsSHA256 = "99427ba857657b159a568038c1130c138ba3cb2c3f664da4d68d8f094df770cc"
+
+//go:embed tool_gateway_capability_golden.json
+var toolGatewayCapabilityGoldenJSON []byte
 
 func TestIsRetiredToolGatewayModel(t *testing.T) {
 	retired := []string{
@@ -101,11 +113,11 @@ func TestAnthropicMessagesSubpathSuffix(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	valid := map[string]string{
-		"/v1/messages/count_tokens":                   "/count_tokens",
-		"/v1/messages/evaluate_safeguards?beta=true":  "/evaluate_safeguards",
-		"/v1/messages/threads/thr_01/messages":        "/threads/thr_01/messages",
-		"/v1/messages/batches":                        "/batches",
-		"/v1/messages":                                "",
+		"/v1/messages/count_tokens":                  "/count_tokens",
+		"/v1/messages/evaluate_safeguards?beta=true": "/evaluate_safeguards",
+		"/v1/messages/threads/thr_01/messages":       "/threads/thr_01/messages",
+		"/v1/messages/batches":                       "/batches",
+		"/v1/messages":                               "",
 	}
 	for target, want := range valid {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -129,5 +141,116 @@ func TestAnthropicMessagesSubpathSuffix(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, target, nil)
 		_, ok := AnthropicMessagesSubpathSuffix(c)
 		require.False(t, ok, "expected invalid subpath for target=%s", target)
+	}
+}
+
+type toolGatewayGoldenSuite struct {
+	SchemaVersion int                     `json:"schema_version"`
+	Cases         []toolGatewayGoldenCase `json:"cases"`
+}
+
+type toolGatewayGoldenCase struct {
+	Name               string `json:"name"`
+	Model              string `json:"model"`
+	Effort             string `json:"effort"`
+	ThinkingType       string `json:"thinking_type"`
+	HasThinkingDisplay bool   `json:"has_thinking_display"`
+	HasBudgetTokens    bool   `json:"has_budget_tokens"`
+	HasBlockBinding    bool   `json:"has_block_binding"`
+	ExpectRetired      bool   `json:"expect_retired"`
+	ExpectAllow        bool   `json:"expect_allow"`
+}
+
+func TestToolGatewayCapabilitySpecAndGoldenSHA256Pin(t *testing.T) {
+	require.Equal(t, toolGatewayCapabilitySpecSHA256, toolGatewayCapSpecDigest)
+	sum := sha256.Sum256(toolGatewayCapabilityGoldenJSON)
+	require.Equal(t, toolGatewayGoldenVectorsSHA256, hex.EncodeToString(sum[:]))
+}
+
+func TestToolGatewaySharedGoldenCapabilityVectors(t *testing.T) {
+	var suite toolGatewayGoldenSuite
+	require.NoError(t, json.Unmarshal(toolGatewayCapabilityGoldenJSON, &suite))
+	require.Equal(t, 1, suite.SchemaVersion)
+	require.NotEmpty(t, suite.Cases)
+
+	for _, tc := range suite.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			require.Equal(t, tc.ExpectRetired, IsRetiredToolGatewayModel(tc.Model), "model=%s", tc.Model)
+
+			payload := map[string]any{
+				"model":      tc.Model,
+				"max_tokens": 32000,
+			}
+			if tc.Effort != "" {
+				payload["output_config"] = map[string]any{"effort": tc.Effort}
+			}
+			if tc.ThinkingType != "" {
+				thinking := map[string]any{"type": tc.ThinkingType}
+				if tc.HasThinkingDisplay {
+					thinking["display"] = "updates"
+				}
+				if tc.HasBudgetTokens {
+					thinking["budget_tokens"] = 8000
+				}
+				if tc.HasBlockBinding {
+					thinking["block_binding"] = "strict"
+				}
+				payload["thinking"] = thinking
+			}
+			raw, err := json.Marshal(payload)
+			require.NoError(t, err)
+			before := sha256.Sum256(raw)
+
+			valErr := ValidateToolGatewayRequest(raw, tc.Model)
+			require.Equal(t, before, sha256.Sum256(raw), "ValidateToolGatewayRequest must never mutate input bytes")
+			if tc.ExpectAllow {
+				require.NoError(t, valErr, "case=%s model=%s", tc.Name, tc.Model)
+			} else {
+				require.Error(t, valErr, "case=%s model=%s", tc.Name, tc.Model)
+			}
+		})
+	}
+}
+
+func TestToolGatewayCrossRepoCapabilitySpecByteEquality(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	require.NoError(t, err)
+	parent := filepath.Dir(repoRoot)
+	base := filepath.Base(repoRoot)
+
+	candidates := []string{
+		filepath.Join(parent, "agent-cli"),
+	}
+	if strings.HasSuffix(base, "-sub2api2toolgateway-main") {
+		candidates = append([]string{filepath.Join(parent, strings.TrimSuffix(base, "-sub2api2toolgateway-main")+"-agent-cli")}, candidates...)
+	}
+
+	var siblingRoot string
+	for _, dir := range candidates {
+		if info, statErr := os.Stat(filepath.Join(dir, "internal", "modelprofile", "capability_spec.json")); statErr == nil && !info.IsDir() {
+			siblingRoot = dir
+			break
+		}
+	}
+	if siblingRoot == "" {
+		return
+	}
+
+	pairs := [][2]string{
+		{
+			filepath.Join(repoRoot, "backend", "internal", "service", "tool_gateway_capability_spec.json"),
+			filepath.Join(siblingRoot, "internal", "modelprofile", "capability_spec.json"),
+		},
+		{
+			filepath.Join(repoRoot, "backend", "internal", "service", "tool_gateway_capability_golden.json"),
+			filepath.Join(siblingRoot, "internal", "modelprofile", "capability_golden.json"),
+		},
+	}
+	for _, pair := range pairs {
+		left, readErr := os.ReadFile(pair[0])
+		require.NoError(t, readErr)
+		right, readErr := os.ReadFile(pair[1])
+		require.NoError(t, readErr)
+		require.True(t, bytes.Equal(left, right), "cross-repo capability file drift between %s and %s", pair[0], pair[1])
 	}
 }

@@ -2,18 +2,76 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 )
 
+// toolGatewayCapabilitySpecSHA256 pins the exact SHA-256 digest of
+// tool_gateway_capability_spec.json, which is byte-identical to
+// agent-cli/internal/modelprofile/capability_spec.json.
+const toolGatewayCapabilitySpecSHA256 = "e36759a4f6cafdbe31bd221e2683590e1a7449f60a617d794b101f1588d967c9"
+
+//go:embed tool_gateway_capability_spec.json
+var toolGatewayCapabilitySpecJSON []byte
+
+type toolGatewayModelProfile struct {
+	AllowedEfforts               []string `json:"allowed_efforts"`
+	AllowedThinkingTypes         []string `json:"allowed_thinking_types"`
+	BetweenToolsForbiddenEfforts []string `json:"between_tools_forbidden_efforts,omitempty"`
+	ForbidThinkingDisplayTypes   []string `json:"forbid_thinking_display_types,omitempty"`
+	ForbidAdaptiveBudget         bool     `json:"forbid_adaptive_budget"`
+	AllowEnabledBudget           bool     `json:"allow_enabled_budget"`
+	Classifier                   bool     `json:"classifier,omitempty"`
+}
+
+type toolGatewayCapabilitySpec struct {
+	SchemaVersion            int                                `json:"schema_version"`
+	CaseFold                 bool                               `json:"case_fold"`
+	StripDateSuffix          bool                               `json:"strip_date_suffix"`
+	StripLongContextSuffixes []string                           `json:"strip_long_context_suffixes"`
+	RetiredPrefixes          []string                           `json:"retired_prefixes"`
+	DisabledForbiddenEfforts []string                           `json:"disabled_forbidden_efforts"`
+	ShortAliases             []string                           `json:"short_aliases"`
+	ShortAliasProfile        toolGatewayModelProfile            `json:"short_alias_profile"`
+	DottedAliases            map[string]string                  `json:"dotted_aliases"`
+	Models                   map[string]toolGatewayModelProfile `json:"models"`
+}
+
+var (
+	toolGatewayCapSpec       toolGatewayCapabilitySpec
+	toolGatewayShortAliasSet map[string]bool
+	toolGatewayCapSpecDigest string
+)
+
+func init() {
+	sum := sha256.Sum256(toolGatewayCapabilitySpecJSON)
+	toolGatewayCapSpecDigest = hex.EncodeToString(sum[:])
+	if toolGatewayCapSpecDigest != toolGatewayCapabilitySpecSHA256 {
+		panic(fmt.Sprintf("tool_gateway_capability_spec.json SHA-256 mismatch: got %s, want %s", toolGatewayCapSpecDigest, toolGatewayCapabilitySpecSHA256))
+	}
+	if err := json.Unmarshal(toolGatewayCapabilitySpecJSON, &toolGatewayCapSpec); err != nil {
+		panic(fmt.Sprintf("invalid tool_gateway_capability_spec.json: %v", err))
+	}
+	if toolGatewayCapSpec.SchemaVersion != 1 {
+		panic(fmt.Sprintf("unsupported tool_gateway_capability_spec.json schema_version %d", toolGatewayCapSpec.SchemaVersion))
+	}
+	toolGatewayShortAliasSet = make(map[string]bool, len(toolGatewayCapSpec.ShortAliases))
+	for _, alias := range toolGatewayCapSpec.ShortAliases {
+		toolGatewayShortAliasSet[strings.ToLower(strings.TrimSpace(alias))] = true
+	}
+}
+
 // ValidateToolGatewayRequest performs a strictly read-only capability and model
 // retirement preflight on raw ToolGateway request JSON bytes (aligned 1:1 with
-// Claude Code CLI 2.1.352 E-02 capability matrix and RSH-T09 C1/C4).
+// the cross-repo SHA-256-pinned model capability specification).
 //
 // Invariant (ADR-0008): this function NEVER mutates body or returns modified
 // bytes; all normalizations operate on local string copies only.
@@ -231,9 +289,14 @@ func (s *GatewayService) listToolGatewayCandidateAccountsForPrecheck(ctx context
 	return accounts
 }
 
-func normalizeToolGatewayCapabilityModel(model string) string {
-	base := normalizeClaudeCodeLongContextModel(strings.TrimSpace(model))
-	id := strings.ToLower(strings.TrimSpace(base))
+// stripToolGatewayExternalPrefixes removes provider-channel prefixes (us.,
+// anthropic., models/, provider/) before consulting the cross-repo JSON spec.
+func stripToolGatewayExternalPrefixes(raw string) string {
+	id := strings.TrimSpace(raw)
+	if toolGatewayCapSpec.CaseFold {
+		id = strings.ToLower(id)
+	}
+	id = stripToolGatewayLongContext(id)
 	id = strings.TrimPrefix(id, "models/")
 	if slash := strings.IndexByte(id, '/'); slash >= 0 {
 		id = strings.TrimPrefix(strings.TrimSpace(id[slash+1:]), "models/")
@@ -242,6 +305,42 @@ func normalizeToolGatewayCapabilityModel(model string) string {
 		id = strings.TrimPrefix(id, prefix)
 	}
 	id = strings.TrimPrefix(id, "anthropic.")
+	return strings.TrimSpace(id)
+}
+
+func stripToolGatewayLongContext(id string) string {
+	for {
+		changed := false
+		for _, suffix := range toolGatewayCapSpec.StripLongContextSuffixes {
+			if suffix == "" {
+				continue
+			}
+			if strings.HasSuffix(id, suffix) {
+				id = strings.TrimSpace(strings.TrimSuffix(id, suffix))
+				changed = true
+			}
+		}
+		if !changed {
+			return id
+		}
+	}
+}
+
+func stripToolGatewayDateSuffix(id string) string {
+	if !toolGatewayCapSpec.StripDateSuffix || len(id) <= 9 || id[len(id)-9] != '-' {
+		return id
+	}
+	suffix := id[len(id)-8:]
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return id
+		}
+	}
+	return id[:len(id)-9]
+}
+
+func normalizeToolGatewayCapabilityModel(model string) string {
+	id := stripToolGatewayExternalPrefixes(normalizeClaudeCodeLongContextModel(strings.TrimSpace(model)))
 	id = strings.TrimSuffix(id, "-thinking")
 	id = normalizeToolGatewayDottedModelAlias(id)
 	switch id {
@@ -261,23 +360,20 @@ func normalizeToolGatewayCapabilityModel(model string) string {
 	if mapped, ok := claude.ModelIDReverseOverrides[id]; ok {
 		id = mapped
 	}
-	if len(id) >= 9 && id[len(id)-9] == '-' {
-		digits := true
-		for _, r := range id[len(id)-8:] {
-			if !unicode.IsDigit(r) {
-				digits = false
-				break
-			}
-		}
-		if digits {
-			id = id[:len(id)-9]
-		}
-	}
+	id = stripToolGatewayDateSuffix(id)
+	id = normalizeToolGatewayDottedModelAlias(id)
 	return id
 }
 
-func matchesModelFamily(id, family string) bool {
-	return id == family || strings.HasPrefix(id, family+"-")
+func resolveToolGatewayModelProfile(normModel string) (toolGatewayModelProfile, bool) {
+	if profile, ok := toolGatewayCapSpec.Models[normModel]; ok {
+		return profile, true
+	}
+	if toolGatewayShortAliasSet[normModel] || normModel == "" || !strings.HasPrefix(normModel, "claude-") {
+		return toolGatewayCapSpec.ShortAliasProfile, true
+	}
+	// Unlisted claude-* models fail closed for both effort and thinking.
+	return toolGatewayModelProfile{}, false
 }
 
 func hasNonNullSubfield(obj gjson.Result, field string) bool {
@@ -292,101 +388,52 @@ func validateToolGatewayThinkingForModel(normModel, rawModel string, thinking gj
 		return fmt.Errorf("unsupported thinking.type %q", thinkingType)
 	}
 
-	// 1. Always-on adaptive-only 5.5 / Fable 5.x / Mythos 5.x families (E-02):
-	// thinking cannot be disabled, budget-enabled, or set to between_tools.
-	if matchesModelFamily(normModel, "claude-opus-5-5") ||
-		matchesModelFamily(normModel, "claude-haiku-5-5") ||
-		matchesModelFamily(normModel, "claude-fable-5") ||
-		matchesModelFamily(normModel, "claude-mythos-5") {
-		if thinkingType != "adaptive" {
-			return fmt.Errorf("thinking.type=%q is not supported on model %q; only thinking.type=\"adaptive\" is supported", thinkingType, rawModel)
-		}
-		if hasNonNullSubfield(thinking, "budget_tokens") {
+	profile, ok := resolveToolGatewayModelProfile(normModel)
+	if !ok {
+		return fmt.Errorf("thinking.type=%q is not supported on unlisted model %q", thinkingType, rawModel)
+	}
+	if !slices.Contains(profile.AllowedThinkingTypes, thinkingType) {
+		return fmt.Errorf("thinking.type=%q is not supported on model %q", thinkingType, rawModel)
+	}
+
+	switch thinkingType {
+	case "adaptive":
+		if profile.ForbidAdaptiveBudget && hasNonNullSubfield(thinking, "budget_tokens") {
 			return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"adaptive\" on model %q", rawModel)
 		}
-		return nil
-	}
-
-	// 2. claude-sonnet-5-5 (E-02): supports "adaptive" and "between_tools" (effort <= high only);
-	// rejects "disabled" and "enabled".
-	if matchesModelFamily(normModel, "claude-sonnet-5-5") {
-		switch thinkingType {
-		case "adaptive":
-			if hasNonNullSubfield(thinking, "budget_tokens") {
-				return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"adaptive\" on model %q", rawModel)
-			}
-			return nil
-		case "between_tools":
-			if effort == "xhigh" || effort == "max" {
-				return fmt.Errorf("thinking.type=\"between_tools\" cannot be combined with output_config.effort=%q on model %q", effort, rawModel)
-			}
-			if hasNonNullSubfield(thinking, "display") || hasNonNullSubfield(thinking, "budget_tokens") || hasNonNullSubfield(thinking, "block_binding") {
-				return fmt.Errorf("thinking.type=\"between_tools\" does not accept display, budget_tokens, or block_binding")
-			}
-			return nil
-		default:
-			return fmt.Errorf("thinking.type=%q is not supported on model %q", thinkingType, rawModel)
+	case "between_tools":
+		if effort != "" && slices.Contains(profile.BetweenToolsForbiddenEfforts, effort) {
+			return fmt.Errorf("thinking.type=\"between_tools\" cannot be combined with output_config.effort=%q on model %q", effort, rawModel)
 		}
-	}
-
-	// 3. Adaptive + disabled (at effort <= high) families without legacy budget_tokens "enabled":
-	// claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-sonnet-5.
-	if matchesModelFamily(normModel, "claude-opus-5") ||
-		matchesModelFamily(normModel, "claude-opus-4-8") ||
-		matchesModelFamily(normModel, "claude-opus-4-7") ||
-		matchesModelFamily(normModel, "claude-sonnet-5") {
-		switch thinkingType {
-		case "adaptive":
-			if hasNonNullSubfield(thinking, "budget_tokens") {
-				return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"adaptive\" on model %q", rawModel)
-			}
-			return nil
-		case "disabled":
-			if effort == "xhigh" || effort == "max" {
-				return fmt.Errorf("thinking.type=\"disabled\" cannot be combined with output_config.effort=%q on model %q", effort, rawModel)
-			}
-			return nil
-		default:
-			return fmt.Errorf("thinking.type=%q is not supported on model %q", thinkingType, rawModel)
+		if hasNonNullSubfield(thinking, "budget_tokens") || hasNonNullSubfield(thinking, "block_binding") {
+			return fmt.Errorf("thinking.type=\"between_tools\" does not accept display, budget_tokens, or block_binding")
 		}
-	}
-
-	// 4. claude-opus-4-6 / claude-mythos-preview: adaptive, enabled, or disabled (not with effort=max/xhigh).
-	if matchesModelFamily(normModel, "claude-opus-4-6") || matchesModelFamily(normModel, "claude-mythos-preview") {
-		if thinkingType == "between_tools" {
-			return fmt.Errorf("thinking.type=\"between_tools\" is only supported on claude-sonnet-5-5")
-		}
-		if thinkingType == "disabled" && (effort == "max" || effort == "xhigh") {
+	case "disabled":
+		if effort != "" && slices.Contains(toolGatewayCapSpec.DisabledForbiddenEfforts, effort) {
 			return fmt.Errorf("thinking.type=\"disabled\" cannot be combined with output_config.effort=%q on model %q", effort, rawModel)
 		}
-		return nil
-	}
-
-	// 5. 4.5 and older Claude families: no adaptive or between_tools.
-	if strings.HasPrefix(normModel, "claude-") {
-		if thinkingType == "adaptive" || thinkingType == "between_tools" {
-			return fmt.Errorf("thinking.type=%q is not supported on model %q", thinkingType, rawModel)
+		if hasNonNullSubfield(thinking, "budget_tokens") {
+			return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"disabled\" on model %q", rawModel)
 		}
-		return nil
+	case "enabled":
+		if !profile.AllowEnabledBudget {
+			return fmt.Errorf("thinking.type=\"enabled\" is not supported on model %q", rawModel)
+		}
 	}
 
-	// 6. Custom non-Claude aliases in env mode: between_tools remains Sonnet 5.5 exclusive.
-	if thinkingType == "between_tools" {
-		return fmt.Errorf("thinking.type=\"between_tools\" is only supported on claude-sonnet-5-5")
+	if hasNonNullSubfield(thinking, "display") && slices.Contains(profile.ForbidThinkingDisplayTypes, thinkingType) {
+		return fmt.Errorf("thinking.type=%q does not accept display on model %q", thinkingType, rawModel)
 	}
 	return nil
 }
 
 func validateToolGatewayEffortForModel(normModel, rawModel, effort string) error {
-	allowed := claude.EffortLevelsForModel(normModel)
-	if len(allowed) > 0 {
-		if !slices.Contains(allowed, effort) {
-			return fmt.Errorf("output_config.effort=%q is not supported on model %q", effort, rawModel)
-		}
-		return nil
+	profile, ok := resolveToolGatewayModelProfile(normModel)
+	if !ok {
+		return fmt.Errorf("output_config.effort is not supported on unlisted model %q", rawModel)
 	}
-	if strings.HasPrefix(normModel, "claude-") {
-		return fmt.Errorf("output_config.effort is not supported on model %q", rawModel)
+	if !slices.Contains(profile.AllowedEfforts, effort) {
+		return fmt.Errorf("output_config.effort=%q is not supported on model %q", effort, rawModel)
 	}
 	return nil
 }

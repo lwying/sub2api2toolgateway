@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "case_fold": true,
+  "strip_date_suffix": true,
+  "strip_long_context_suffixes": ["[1m]"],
+  "retired_prefixes": ["claude-sonnet-4-6", "claude-sonnet-4.6"],
+  "disabled_forbidden_efforts": ["xhigh", "max"],
+  "short_aliases": ["opus", "sonnet", "fable", "haiku"],
+  "short_alias_profile": {
+    "allowed_efforts": ["low", "medium", "high", "max"],
+    "allowed_thinking_types": ["adaptive", "disabled"],
+    "forbid_adaptive_budget": true,
+    "allow_enabled_budget": false
+  },
+  "dotted_aliases": {
+    "claude-opus-4.8": "claude-opus-4-8",
+    "claude-opus-5.5": "claude-opus-5-5",
+    "claude-sonnet-5.5": "claude-sonnet-5-5",
+    "claude-haiku-5.5": "claude-haiku-5-5",
+    "claude-fable-5.2": "claude-fable-5-2",
+    "claude-fable-5.1": "claude-fable-5-1"
+  },
+  "models": {
+    "claude-opus-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-opus-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-opus-4-8": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-opus-4-7": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-opus-4-6": {"allowed_efforts": ["low", "medium", "high", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-opus-4-5": {"allowed_efforts": ["low", "medium", "high"], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true},
+    "claude-sonnet-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "between_tools"], "between_tools_forbidden_efforts": ["xhigh", "max"], "forbid_thinking_display_types": ["between_tools"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-sonnet-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-sonnet-4-5": {"allowed_efforts": [], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true, "classifier": true},
+    "claude-haiku-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-haiku-4-5": {"allowed_efforts": [], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true},
+    "claude-fable-5-2": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-fable-5-1": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-fable-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
+    "claude-mythos-5-2": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false},
+    "claude-mythos-preview": {"allowed_efforts": ["low", "medium", "high", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false}
+  }
+}

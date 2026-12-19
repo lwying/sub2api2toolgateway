@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -483,12 +482,7 @@ func TestToolGatewayMessages_BoundCellContinuationNotCutOffBySubscriptionCatalog
 func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	t.Run("GET /v1/models omits claude-sonnet-4-6 at and after 2026-12-18T00:00:00Z", func(t *testing.T) {
-		restore := service.SetToolGatewayCatalogNowForTest(func() time.Time {
-			return time.Date(2026, time.December, 18, 0, 0, 0, 0, time.UTC)
-		})
-		defer restore()
-
+	t.Run("GET /v1/models permanently omits claude-sonnet-4-6 on ToolGateway", func(t *testing.T) {
 		const groupID int64 = 9508
 		proCell := newToolGatewayAccountForCatalogTest(11, 1, map[string]any{
 			"auth_mode":         "login",
@@ -553,5 +547,140 @@ func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t
 		require.Contains(t, ids, "claude-sonnet-5-5[1m]")
 		require.NotContains(t, ids, "claude-fable-5-2")
 		require.NotContains(t, ids, "claude-fable-5-2[1m]")
+	})
+}
+
+type beginCountingCellPinStore struct {
+	affinityCellPinStore
+	beginCalls int
+}
+
+func (s *beginCountingCellPinStore) Begin(ctx context.Context, p *service.CellPost, allowNew bool) error {
+	s.mu.Lock()
+	s.beginCalls++
+	s.mu.Unlock()
+	return s.affinityCellPinStore.Begin(ctx, p, allowNew)
+}
+
+func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 9620, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
+	envCell := newToolGatewayAccountForCatalogTest(9201, 1, map[string]any{
+		"cell_id":   "cell-env-b123",
+		"auth_mode": "env",
+	}, nil, group.ID)
+
+	runPost := func(t *testing.T, sess, body string) (*httptest.ResponseRecorder, int, int) {
+		t.Helper()
+		upstreamCalls := 0
+		pins := &beginCountingCellPinStore{
+			affinityCellPinStore: affinityCellPinStore{cellIDs: []int64{envCell.ID}},
+		}
+		h, key := newCellRoutingTestHandler(t, group, []*service.Account{&envCell}, pins, func(*http.Request) (*http.Response, error) {
+			upstreamCalls++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+			}, nil
+		})
+		w := postCellMessagesForCatalogTest(h, key, sess, body)
+		return w, pins.beginCalls, upstreamCalls
+	}
+
+	t.Run("B2 opus 4.6 enabled and adaptive budget_tokens return 400 with zero Cell lease or upstream call", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"enabled", `{"model":"claude-opus-4-6","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
+			{"dated_enabled", `{"model":"claude-opus-4-6-20260206","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
+			{"adaptive_budget", `{"model":"claude-opus-4-6","max_tokens":32000,"thinking":{"type":"adaptive","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
+			{"xhigh", `{"model":"claude-opus-4-6","max_tokens":32000,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+		} {
+			w, begins, upstream := runPost(t, "sess-b2-"+tc.name, tc.body)
+			require.Equal(t, http.StatusBadRequest, w.Code, "%s: body=%s", tc.name, w.Body.String())
+			require.Zero(t, begins, "%s: must allocate 0 Cell leases before rejection", tc.name)
+			require.Zero(t, upstream, "%s: must make 0 upstream calls", tc.name)
+		}
+		w, begins, upstream := runPost(t, "sess-b2-ok", `{"model":"claude-opus-4-6","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, 1, begins)
+		require.Equal(t, 1, upstream)
+	})
+
+	t.Run("B1 sonnet 5.5 between_tools rejects xhigh max display budget_tokens block_binding pre-selection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"xhigh", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"between_tools"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"dotted_xhigh", `{"model":"claude-sonnet-5.5","max_tokens":4096,"thinking":{"type":"between_tools"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"max", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"between_tools"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"display", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"between_tools","display":"updates"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"budget", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"between_tools","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`},
+			{"block_binding", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"between_tools","block_binding":"strict"},"messages":[{"role":"user","content":"hi"}]}`},
+		} {
+			w, begins, upstream := runPost(t, "sess-b1-"+tc.name, tc.body)
+			require.Equal(t, http.StatusBadRequest, w.Code, "%s: body=%s", tc.name, w.Body.String())
+			require.Zero(t, begins, "%s: must allocate 0 Cell leases", tc.name)
+			require.Zero(t, upstream, "%s: must make 0 upstream calls", tc.name)
+		}
+		w, _, upstream := runPost(t, "sess-b1-ok", `{"model":"claude-sonnet-5.5","max_tokens":4096,"thinking":{"type":"between_tools"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, 1, upstream)
+	})
+
+	t.Run("B3 opus-4-5 mythos unlisted claude fail-closed and retired sonnet-4-6", func(t *testing.T) {
+		rejects := []struct {
+			name string
+			body string
+		}{
+			{"opus45_max", `{"model":"claude-opus-4-5-20251101","max_tokens":4096,"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"opus45_adaptive", `{"model":"claude-opus-4-5","max_tokens":4096,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"sonnet45_effort", `{"model":"claude-sonnet-4-5-20250929","max_tokens":4096,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"mythos52_disabled", `{"model":"claude-mythos-5-2","max_tokens":4096,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"mythos_preview_enabled", `{"model":"claude-mythos-preview","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
+			{"mythos_preview_xhigh", `{"model":"claude-mythos-preview","max_tokens":4096,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unlisted_effort", `{"model":"claude-unknown-9","max_tokens":4096,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unlisted_disabled", `{"model":"claude-unknown-9","max_tokens":4096,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unlisted_enabled", `{"model":"claude-unknown-9","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unlisted_adaptive", `{"model":"claude-unknown-9","max_tokens":4096,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"retired_sonnet46", `{"model":"claude-sonnet-4-6","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`},
+		}
+		for _, tc := range rejects {
+			w, begins, upstream := runPost(t, "sess-b3-"+tc.name, tc.body)
+			require.Equal(t, http.StatusBadRequest, w.Code, "%s: body=%s", tc.name, w.Body.String())
+			require.Zero(t, begins, "%s: must allocate 0 Cell leases", tc.name)
+			require.Zero(t, upstream, "%s: must make 0 upstream calls", tc.name)
+		}
+
+		admits := []struct {
+			name string
+			body string
+		}{
+			{"opus45_high", `{"model":"claude-opus-4-5-20251101","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":8000},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"mythos52_xhigh", `{"model":"claude-mythos-5-2","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"mythos_preview_max", `{"model":"claude-mythos-preview","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"short_alias_sonnet", `{"model":"sonnet","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+		}
+		for _, tc := range admits {
+			w, _, upstream := runPost(t, "sess-b3-ok-"+tc.name, tc.body)
+			require.Equal(t, http.StatusOK, w.Code, "%s: body=%s", tc.name, w.Body.String())
+			require.Equal(t, 1, upstream, tc.name)
+		}
+	})
+
+	t.Run("US-15 ordinary non-ToolGateway channels preserve claude-sonnet-4-6 support", func(t *testing.T) {
+		normalOAuth := service.Account{
+			ID:          9299,
+			Platform:    service.PlatformAnthropic,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+		}
+		require.True(t, normalOAuth.IsModelSupported("claude-sonnet-4-6"))
+		require.Equal(t, []string{"low", "medium", "high", "max"}, claude.EffortLevelsForModel("claude-sonnet-4-6"))
+		require.Contains(t, claude.DefaultModelIDs(), "claude-sonnet-4-6")
 	})
 }

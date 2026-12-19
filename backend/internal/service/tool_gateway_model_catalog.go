@@ -3,40 +3,9 @@ package service
 import (
 	"sort"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
-
-// toolGatewaySonnet46Cutoff is the UTC retirement timestamp after which
-// claude-sonnet-4-6 is omitted from the ToolGateway subscription model catalog.
-var toolGatewaySonnet46Cutoff = time.Date(2026, time.December, 18, 0, 0, 0, 0, time.UTC)
-
-var toolGatewayCatalogNowPtr atomic.Pointer[func() time.Time]
-
-func toolGatewayCatalogNow() time.Time {
-	if fn := toolGatewayCatalogNowPtr.Load(); fn != nil && *fn != nil {
-		return (*fn)()
-	}
-	return time.Now()
-}
-
-// SetToolGatewayCatalogNowForTest overrides the clock used for time-gated
-// ToolGateway subscription catalog entries (such as the Sonnet 4.6 retirement
-// cutoff) and returns a restore function.
-func SetToolGatewayCatalogNowForTest(fn func() time.Time) func() {
-	var prev *func() time.Time
-	if fn == nil {
-		prev = toolGatewayCatalogNowPtr.Swap(nil)
-	} else {
-		f := fn
-		prev = toolGatewayCatalogNowPtr.Swap(&f)
-	}
-	return func() {
-		toolGatewayCatalogNowPtr.Store(prev)
-	}
-}
 
 var toolGatewayProBaseModelSet = map[string]struct{}{
 	"claude-opus-4-6":   {},
@@ -60,49 +29,32 @@ var toolGatewayImplicitBackgroundModelSet = map[string]struct{}{
 	"claude-haiku-4-5":          {},
 }
 
-// IsRetiredToolGatewayModel reports whether requestedModel targets the
-// retired Sonnet 4.6 family on ToolGateway accounts across all auth modes
-// (claude-sonnet-4-6, claude-sonnet-4.6, [1m] variants, and *-4-6-* / *-4.6-*).
+// IsRetiredToolGatewayModel reports whether requestedModel targets a retired
+// model family declared in tool_gateway_capability_spec.json on ToolGateway
+// accounts across all auth modes (e.g. claude-sonnet-4-6, claude-sonnet-4.6,
+// [1m] variants, and dated snapshots).
 func IsRetiredToolGatewayModel(requestedModel string) bool {
 	base := normalizeClaudeCodeLongContextModel(strings.TrimSpace(requestedModel))
-	id := strings.ToLower(strings.TrimSpace(base))
+	id := stripToolGatewayExternalPrefixes(base)
 	if id == "" {
 		return false
 	}
-	id = strings.TrimPrefix(id, "models/")
-	if slash := strings.IndexByte(id, '/'); slash >= 0 {
-		id = strings.TrimPrefix(strings.TrimSpace(id[slash+1:]), "models/")
+	for _, prefix := range toolGatewayCapSpec.RetiredPrefixes {
+		if id == prefix || strings.HasPrefix(id, prefix+"-") || strings.HasPrefix(id, prefix+".") {
+			return true
+		}
 	}
-	for _, prefix := range []string{"us.", "eu.", "apac.", "jp.", "au.", "us-gov.", "global."} {
-		id = strings.TrimPrefix(id, prefix)
-	}
-	id = strings.TrimPrefix(id, "anthropic.")
-	return id == "claude-sonnet-4-6" ||
-		id == "claude-sonnet-4.6" ||
-		strings.HasPrefix(id, "claude-sonnet-4-6-") ||
-		strings.HasPrefix(id, "claude-sonnet-4.6-")
+	return false
 }
 
 // normalizeToolGatewayDottedModelAlias maps Claude CLI 2.1.352 known dotted
-// model aliases to canonical hyphenated IDs for read-only catalog/capability
-// checks without mutating forwarded request bytes.
+// model aliases from tool_gateway_capability_spec.json to canonical hyphenated
+// IDs for read-only catalog/capability checks without mutating forwarded bytes.
 func normalizeToolGatewayDottedModelAlias(id string) string {
-	switch id {
-	case "claude-opus-4.8":
-		return "claude-opus-4-8"
-	case "claude-opus-5.5":
-		return "claude-opus-5-5"
-	case "claude-sonnet-5.5":
-		return "claude-sonnet-5-5"
-	case "claude-haiku-5.5":
-		return "claude-haiku-5-5"
-	case "claude-fable-5.2":
-		return "claude-fable-5-2"
-	case "claude-fable-5.1":
-		return "claude-fable-5-1"
-	default:
-		return id
+	if canonical, ok := toolGatewayCapSpec.DottedAliases[id]; ok {
+		return canonical
 	}
+	return id
 }
 
 func (a *Account) usesToolGatewaySubscriptionCatalog() bool {
@@ -157,7 +109,7 @@ func (a *Account) toolGatewaySupportsFable() bool {
 // toolGatewayListingModelIDs returns the authoritative public /v1/models
 // catalog for an unmapped ToolGateway account in claude.DefaultModels order.
 // Retired claude-sonnet-4-6 is omitted across all auth modes (login and env).
-func (a *Account) toolGatewayListingModelIDs(_ time.Time) []string {
+func (a *Account) toolGatewayListingModelIDs() []string {
 	if a == nil {
 		return nil
 	}
@@ -195,7 +147,7 @@ func (a *Account) toolGatewayListingModelIDs(_ time.Time) []string {
 // ToolGateway account can schedule requestedModel on POST /v1/messages,
 // /v1/messages/*, or /v1/messages/count_tokens. Retired claude-sonnet-4-6
 // variants are rejected across all auth modes (login and env).
-func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string, _ time.Time) bool {
+func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string) bool {
 	if a == nil {
 		return false
 	}

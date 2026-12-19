@@ -330,7 +330,7 @@ func TestUpdateAccountExtra_ImmediatelyInvalidatesModelsListCache(t *testing.T) 
 	require.Contains(t, after, "claude-fable-5-2")
 }
 
-func TestToolGatewayCatalog_Sonnet46CutoffInjectableClock(t *testing.T) {
+func TestToolGatewayCatalog_Sonnet46PermanentlyRetired(t *testing.T) {
 	groupID := int64(9704)
 	proCell := Account{
 		ID:          401,
@@ -360,23 +360,17 @@ func TestToolGatewayCatalog_Sonnet46CutoffInjectableClock(t *testing.T) {
 	}
 	svc := &GatewayService{accountRepo: repo}
 
-	// Across all timestamps and auth modes (RSH-T09), claude-sonnet-4-6 is permanently retired on ToolGateway.
-	for _, ts := range []time.Time{
-		time.Date(2026, time.December, 17, 23, 59, 59, 0, time.UTC),
-		time.Date(2026, time.December, 18, 0, 0, 0, 0, time.UTC),
-	} {
-		restore := SetToolGatewayCatalogNowForTest(func() time.Time { return ts })
-		models := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
-		restore()
-		require.NotContains(t, models, "claude-sonnet-4-6")
-		require.Len(t, models, 8)
-		for _, cell := range []Account{proCell, envCell} {
-			require.False(t, cell.IsModelSupported("claude-sonnet-4-6"))
-			require.False(t, cell.IsModelSupported("claude-sonnet-4.6"))
-			require.False(t, cell.IsModelSupported("claude-sonnet-4-6[1m]"))
-			require.False(t, cell.IsModelSupported("claude-sonnet-4-6-20260218"))
-			require.True(t, cell.IsModelSupported("claude-sonnet-5-5"))
-		}
+	// Across all auth modes, claude-sonnet-4-6 is permanently retired on ToolGateway
+	// without any clock cutoff scaffolding.
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
+	require.NotContains(t, models, "claude-sonnet-4-6")
+	require.Len(t, models, 8)
+	for _, cell := range []Account{proCell, envCell} {
+		require.False(t, cell.IsModelSupported("claude-sonnet-4-6"))
+		require.False(t, cell.IsModelSupported("claude-sonnet-4.6"))
+		require.False(t, cell.IsModelSupported("claude-sonnet-4-6[1m]"))
+		require.False(t, cell.IsModelSupported("claude-sonnet-4-6-20260218"))
+		require.True(t, cell.IsModelSupported("claude-sonnet-5-5"))
 	}
 }
 

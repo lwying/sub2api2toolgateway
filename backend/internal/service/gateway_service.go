@@ -1609,7 +1609,6 @@ func (s *GatewayService) GetAvailableModelsCatalog(ctx context.Context, groupID 
 	hasAnyMapping := false
 	hasToolGatewayCatalog := false
 	hasUnmappedAnthropicDefaults := false
-	catalogNow := toolGatewayCatalogNow()
 	cooldownNow := time.Now()
 
 	for _, acc := range accounts {
@@ -1654,7 +1653,7 @@ func (s *GatewayService) GetAvailableModelsCatalog(ctx context.Context, groupID 
 		} else if acc.IsToolGateway() {
 			hasToolGatewayCatalog = true
 			hasAnyMapping = true
-			for _, model := range acc.toolGatewayListingModelIDs(catalogNow) {
+			for _, model := range acc.toolGatewayListingModelIDs() {
 				if s.isCellModelNotFoundCooledDown(acc.ID, model, cooldownNow) {
 					continue
 				}
