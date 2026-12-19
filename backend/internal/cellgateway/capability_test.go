@@ -103,14 +103,12 @@ func TestCapabilitySpecAndGoldenVectors(t *testing.T) {
 	}
 }
 
-func TestCapabilitySpecInternalAndCrossRepoByteParity(t *testing.T) {
-	serviceSpec, err := os.ReadFile(filepath.Join("..", "service", "tool_gateway_capability_spec.json"))
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(CapabilitySpecBytes(), serviceSpec), "cellgateway capability_spec.json must match service copy byte-for-byte")
+func TestCapabilitySpecSingleAuthoritativeCopyAndCrossRepoByteParity(t *testing.T) {
+	_, specErr := os.Stat(filepath.Join("..", "service", "tool_gateway_capability_spec.json"))
+	require.True(t, os.IsNotExist(specErr), "duplicate internal/service/tool_gateway_capability_spec.json must not exist")
 
-	serviceGolden, err := os.ReadFile(filepath.Join("..", "service", "tool_gateway_capability_golden.json"))
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(capabilityGoldenJSON, serviceGolden), "cellgateway capability_golden.json must match service copy byte-for-byte")
+	_, goldenErr := os.Stat(filepath.Join("..", "service", "tool_gateway_capability_golden.json"))
+	require.True(t, os.IsNotExist(goldenErr), "duplicate internal/service/tool_gateway_capability_golden.json must not exist")
 
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	require.NoError(t, err)

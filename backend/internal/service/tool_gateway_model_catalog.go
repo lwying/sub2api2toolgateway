@@ -31,7 +31,7 @@ var toolGatewayImplicitBackgroundModelSet = map[string]struct{}{
 }
 
 // IsRetiredToolGatewayModel reports whether requestedModel targets a retired
-// model family declared in tool_gateway_capability_spec.json on ToolGateway
+// model family declared in internal/cellgateway/capability_spec.json on ToolGateway
 // accounts across all auth modes (e.g. claude-sonnet-4-6, claude-sonnet-4.6,
 // [1m] variants, and dated snapshots).
 func IsRetiredToolGatewayModel(requestedModel string) bool {
@@ -39,7 +39,7 @@ func IsRetiredToolGatewayModel(requestedModel string) bool {
 }
 
 // normalizeToolGatewayDottedModelAlias maps Claude CLI 2.1.352 known dotted
-// model aliases from tool_gateway_capability_spec.json to canonical hyphenated
+// model aliases from internal/cellgateway/capability_spec.json to canonical hyphenated
 // IDs for read-only catalog/capability checks without mutating forwarded bytes.
 func normalizeToolGatewayDottedModelAlias(id string) string {
 	return cellgateway.NormalizeDottedModelAlias(id)

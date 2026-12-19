@@ -22,7 +22,5 @@ backend/migrations/*.sql text eol=lf
 Dockerfile text eol=lf
 
 # Embedded cross-repo ToolGateway capability spec & golden vectors (pinned SHA-256)
-backend/internal/service/tool_gateway_capability_spec.json text eol=lf
-backend/internal/service/tool_gateway_capability_golden.json text eol=lf
 backend/internal/cellgateway/capability_spec.json text eol=lf
 backend/internal/cellgateway/capability_golden.json text eol=lf

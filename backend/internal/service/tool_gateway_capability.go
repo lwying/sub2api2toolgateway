@@ -2,33 +2,11 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	_ "embed"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 )
-
-// toolGatewayCapabilitySpecSHA256 pins the exact SHA-256 digest of
-// tool_gateway_capability_spec.json, which is byte-identical to
-// internal/cellgateway/capability_spec.json and
-// agent-cli/internal/modelprofile/capability_spec.json.
-const toolGatewayCapabilitySpecSHA256 = cellgateway.CapabilitySpecSHA256
-
-//go:embed tool_gateway_capability_spec.json
-var toolGatewayCapabilitySpecJSON []byte
-
-var toolGatewayCapSpecDigest string
-
-func init() {
-	sum := sha256.Sum256(toolGatewayCapabilitySpecJSON)
-	toolGatewayCapSpecDigest = hex.EncodeToString(sum[:])
-	if toolGatewayCapSpecDigest != toolGatewayCapabilitySpecSHA256 {
-		panic(fmt.Sprintf("tool_gateway_capability_spec.json SHA-256 mismatch: got %s, want %s", toolGatewayCapSpecDigest, toolGatewayCapabilitySpecSHA256))
-	}
-}
 
 // ValidateToolGatewayRequest performs a strictly read-only capability and model
 // retirement preflight on raw ToolGateway request JSON bytes via cellgateway.
