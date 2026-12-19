@@ -646,6 +646,17 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 			{"unlisted_disabled", `{"model":"claude-unknown-9","max_tokens":4096,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
 			{"unlisted_enabled", `{"model":"claude-unknown-9","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
 			{"unlisted_adaptive", `{"model":"claude-unknown-9","max_tokens":4096,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unverified_dotted_opus47_xhigh", `{"model":"claude-opus-4.7","max_tokens":4096,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unverified_dotted_opus46_adaptive", `{"model":"claude-opus-4.6","max_tokens":4096,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unverified_dotted_mythos52_adaptive", `{"model":"claude-mythos-5.2","max_tokens":4096,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"unverified_suffix_thinking", `{"model":"claude-opus-5-5-thinking","max_tokens":4096,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"adaptive_block_binding", `{"model":"claude-opus-4-6","max_tokens":4096,"thinking":{"type":"adaptive","block_binding":"strict"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"adaptive_unknown_field", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"adaptive","extra":1},"messages":[{"role":"user","content":"hi"}]}`},
+			{"adaptive_invalid_display", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"adaptive","display":"verbose"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"enabled_missing_budget", `{"model":"claude-haiku-4-5-20251001","max_tokens":32000,"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"enabled_budget_below_min", `{"model":"claude-haiku-4-5-20251001","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":1023},"messages":[{"role":"user","content":"hi"}]}`},
+			{"enabled_budget_ge_max_tokens", `{"model":"claude-haiku-4-5-20251001","max_tokens":8000,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
+			{"enabled_missing_max_tokens", `{"model":"claude-haiku-4-5-20251001","thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`},
 			{"retired_sonnet46", `{"model":"claude-sonnet-4-6","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`},
 		}
 		for _, tc := range rejects {
@@ -668,6 +679,81 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 			w, _, upstream := runPost(t, "sess-b3-ok-"+tc.name, tc.body)
 			require.Equal(t, http.StatusOK, w.Code, "%s: body=%s", tc.name, w.Body.String())
 			require.Equal(t, 1, upstream, tc.name)
+		}
+	})
+
+	t.Run("login-mode Pro and Max Cells admit dated -YYYYMMDD snapshots and tier-eligible short aliases", func(t *testing.T) {
+		loginGroup := &service.Group{ID: 9621, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, RateMultiplier: 1}
+		proCell := newToolGatewayAccountForCatalogTest(9211, 1, map[string]any{
+			"cell_id":           "cell-login-pro",
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, nil, loginGroup.ID)
+		maxCell := newToolGatewayAccountForCatalogTest(9212, 10, map[string]any{
+			"cell_id":           "cell-login-max",
+			"auth_mode":         "login",
+			"subscription_type": "max",
+		}, nil, loginGroup.ID)
+
+		runLoginPost := func(t *testing.T, accounts []*service.Account, sess, body string) (*httptest.ResponseRecorder, []string) {
+			t.Helper()
+			ids := make([]int64, 0, len(accounts))
+			for _, acc := range accounts {
+				ids = append(ids, acc.ID)
+			}
+			var hitKeys []string
+			pins := &affinityCellPinStore{cellIDs: ids}
+			h, key := newCellRoutingTestHandler(t, loginGroup, accounts, pins, func(r *http.Request) (*http.Response, error) {
+				hitKeys = append(hitKeys, r.Header.Get("X-Api-Key"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_login_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+				}, nil
+			})
+			w := postCellMessagesForCatalogTest(h, key, sess, body)
+			return w, hitKeys
+		}
+
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"pro_dated_sonnet55", `{"model":"claude-sonnet-5-5-20260928","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"pro_dated_opus46", `{"model":"claude-opus-4-6-20260206","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"pro_short_sonnet", `{"model":"sonnet","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"pro_short_opus", `{"model":"opus","max_tokens":4096,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"pro_short_haiku", `{"model":"haiku","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`},
+		} {
+			w, hits := runLoginPost(t, []*service.Account{&proCell}, "sess-login-"+tc.name, tc.body)
+			require.Equal(t, http.StatusOK, w.Code, "%s: body=%s", tc.name, w.Body.String())
+			require.Equal(t, []string{"cell-key-cell-login-pro"}, hits, tc.name)
+		}
+
+		// Pro-only login group rejects fable short alias and dated fable snapshot.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"pro_reject_short_fable", `{"model":"fable","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`},
+			{"pro_reject_dated_fable52", `{"model":"claude-fable-5-2-20261109","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`},
+		} {
+			w, hits := runLoginPost(t, []*service.Account{&proCell}, "sess-login-"+tc.name, tc.body)
+			require.NotEqual(t, http.StatusOK, w.Code, "%s: Pro must not serve fable", tc.name)
+			require.Empty(t, hits, tc.name)
+		}
+
+		// Mixed Pro + Max login group routes dated fable-5-2 and short alias fable to Max.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"max_short_fable", `{"model":"fable","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"max_dated_fable52", `{"model":"claude-fable-5-2-20261109","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
+		} {
+			w, hits := runLoginPost(t, []*service.Account{&proCell, &maxCell}, "sess-login-"+tc.name, tc.body)
+			require.Equal(t, http.StatusOK, w.Code, "%s: body=%s", tc.name, w.Body.String())
+			require.Equal(t, []string{"cell-key-cell-login-max"}, hits, tc.name)
 		}
 	})
 

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 )
 
@@ -129,7 +128,7 @@ func ValidateToolGatewayRequest(body []byte, model string) error {
 			return fmt.Errorf("thinking.type must be a string")
 		}
 		thinkingType := strings.ToLower(strings.TrimSpace(typeRes.String()))
-		if err := validateToolGatewayThinkingForModel(normModel, effectiveRawModel, thinking, thinkingType, effort); err != nil {
+		if err := validateToolGatewayThinkingForModel(normModel, effectiveRawModel, body, thinking, thinkingType, effort); err != nil {
 			return err
 		}
 	}
@@ -341,25 +340,7 @@ func stripToolGatewayDateSuffix(id string) string {
 
 func normalizeToolGatewayCapabilityModel(model string) string {
 	id := stripToolGatewayExternalPrefixes(normalizeClaudeCodeLongContextModel(strings.TrimSpace(model)))
-	id = strings.TrimSuffix(id, "-thinking")
 	id = normalizeToolGatewayDottedModelAlias(id)
-	switch id {
-	case "claude-opus-4.7":
-		id = "claude-opus-4-7"
-	case "claude-opus-4.6":
-		id = "claude-opus-4-6"
-	case "claude-opus-4.5":
-		id = "claude-opus-4-5"
-	case "claude-sonnet-4.5":
-		id = "claude-sonnet-4-5"
-	case "claude-haiku-4.5":
-		id = "claude-haiku-4-5"
-	case "claude-mythos-5.2":
-		id = "claude-mythos-5-2"
-	}
-	if mapped, ok := claude.ModelIDReverseOverrides[id]; ok {
-		id = mapped
-	}
 	id = stripToolGatewayDateSuffix(id)
 	id = normalizeToolGatewayDottedModelAlias(id)
 	return id
@@ -376,16 +357,50 @@ func resolveToolGatewayModelProfile(normModel string) (toolGatewayModelProfile, 
 	return toolGatewayModelProfile{}, false
 }
 
-func hasNonNullSubfield(obj gjson.Result, field string) bool {
-	v := obj.Get(field)
-	return v.Exists() && v.Type != gjson.Null
-}
+const (
+	toolGatewayMinThinkingBudgetTokens = 1024
+	toolGatewayMaxThinkingBudgetTokens = 128000
+	toolGatewayMaxOutputTokensCap      = 128000
+)
 
-func validateToolGatewayThinkingForModel(normModel, rawModel string, thinking gjson.Result, thinkingType, effort string) error {
+func validateToolGatewayThinkingForModel(normModel, rawModel string, body []byte, thinking gjson.Result, thinkingType, effort string) error {
 	switch thinkingType {
 	case "adaptive", "between_tools", "disabled", "enabled":
 	default:
 		return fmt.Errorf("unsupported thinking.type %q", thinkingType)
+	}
+
+	var badField string
+	thinking.ForEach(func(key, _ gjson.Result) bool {
+		switch key.String() {
+		case "type", "display":
+			return true
+		case "budget_tokens":
+			if thinkingType != "enabled" {
+				badField = key.String()
+				return false
+			}
+			return true
+		default:
+			badField = key.String()
+			return false
+		}
+	})
+	if badField != "" {
+		return fmt.Errorf("unsupported thinking field %q", badField)
+	}
+
+	hasDisplay := false
+	if displayRes := thinking.Get("display"); displayRes.Exists() && displayRes.Type != gjson.Null {
+		if displayRes.Type != gjson.String {
+			return fmt.Errorf("thinking.display must be a string")
+		}
+		switch displayRes.String() {
+		case "summarized", "omitted", "updates":
+			hasDisplay = true
+		default:
+			return fmt.Errorf("unsupported thinking.display %q", displayRes.String())
+		}
 	}
 
 	profile, ok := resolveToolGatewayModelProfile(normModel)
@@ -398,30 +413,51 @@ func validateToolGatewayThinkingForModel(normModel, rawModel string, thinking gj
 
 	switch thinkingType {
 	case "adaptive":
-		if profile.ForbidAdaptiveBudget && hasNonNullSubfield(thinking, "budget_tokens") {
-			return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"adaptive\" on model %q", rawModel)
+		if profile.ForbidAdaptiveBudget {
+			if budgetRes := thinking.Get("budget_tokens"); budgetRes.Exists() && budgetRes.Type != gjson.Null {
+				return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"adaptive\" on model %q", rawModel)
+			}
 		}
 	case "between_tools":
 		if effort != "" && slices.Contains(profile.BetweenToolsForbiddenEfforts, effort) {
 			return fmt.Errorf("thinking.type=\"between_tools\" cannot be combined with output_config.effort=%q on model %q", effort, rawModel)
 		}
-		if hasNonNullSubfield(thinking, "budget_tokens") || hasNonNullSubfield(thinking, "block_binding") {
-			return fmt.Errorf("thinking.type=\"between_tools\" does not accept display, budget_tokens, or block_binding")
-		}
 	case "disabled":
 		if effort != "" && slices.Contains(toolGatewayCapSpec.DisabledForbiddenEfforts, effort) {
 			return fmt.Errorf("thinking.type=\"disabled\" cannot be combined with output_config.effort=%q on model %q", effort, rawModel)
-		}
-		if hasNonNullSubfield(thinking, "budget_tokens") {
-			return fmt.Errorf("thinking.budget_tokens is not supported with thinking.type=\"disabled\" on model %q", rawModel)
 		}
 	case "enabled":
 		if !profile.AllowEnabledBudget {
 			return fmt.Errorf("thinking.type=\"enabled\" is not supported on model %q", rawModel)
 		}
+		budgetRes := thinking.Get("budget_tokens")
+		if !budgetRes.Exists() || budgetRes.Type == gjson.Null {
+			return fmt.Errorf("thinking.budget_tokens is required when thinking.type=\"enabled\"")
+		}
+		var budget int
+		if err := json.Unmarshal([]byte(budgetRes.Raw), &budget); err != nil {
+			return fmt.Errorf("thinking.budget_tokens must be an integer")
+		}
+		if budget < toolGatewayMinThinkingBudgetTokens || budget > toolGatewayMaxThinkingBudgetTokens {
+			return fmt.Errorf("thinking.budget_tokens=%d is outside the supported range %d..%d", budget, toolGatewayMinThinkingBudgetTokens, toolGatewayMaxThinkingBudgetTokens)
+		}
+		maxTokRes := gjson.GetBytes(body, "max_tokens")
+		if !maxTokRes.Exists() || maxTokRes.Type == gjson.Null {
+			return fmt.Errorf("max_tokens is required when thinking.type=\"enabled\"")
+		}
+		var maxTokens int
+		if err := json.Unmarshal([]byte(maxTokRes.Raw), &maxTokens); err != nil {
+			return fmt.Errorf("max_tokens must be an integer")
+		}
+		if maxTokens < 1 || maxTokens > toolGatewayMaxOutputTokensCap {
+			return fmt.Errorf("max_tokens=%d is outside the supported range 1..%d", maxTokens, toolGatewayMaxOutputTokensCap)
+		}
+		if budget >= maxTokens {
+			return fmt.Errorf("thinking.budget_tokens=%d must be less than max_tokens=%d", budget, maxTokens)
+		}
 	}
 
-	if hasNonNullSubfield(thinking, "display") && slices.Contains(profile.ForbidThinkingDisplayTypes, thinkingType) {
+	if hasDisplay && slices.Contains(profile.ForbidThinkingDisplayTypes, thinkingType) {
 		return fmt.Errorf("thinking.type=%q does not accept display on model %q", thinkingType, rawModel)
 	}
 	return nil

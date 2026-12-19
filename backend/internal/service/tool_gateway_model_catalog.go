@@ -167,15 +167,24 @@ func (a *Account) isToolGatewaySubscriptionModelSupported(requestedModel string)
 	if lowerBase == "" {
 		return false
 	}
+
+	includeFable := a.toolGatewaySupportsFable()
+	if toolGatewayShortAliasSet[lowerBase] {
+		if lowerBase == "fable" {
+			return includeFable
+		}
+		return true
+	}
+
 	dottedNormalized := normalizeToolGatewayDottedModelAlias(lowerBase)
-	candidates := [4]string{
+	dateStripped := normalizeToolGatewayDottedModelAlias(stripToolGatewayDateSuffix(dottedNormalized))
+	candidates := [5]string{
 		lowerBase,
 		dottedNormalized,
+		dateStripped,
 		strings.ToLower(claude.NormalizeModelID(dottedNormalized)),
 		strings.ToLower(claude.DenormalizeModelID(dottedNormalized)),
 	}
-
-	includeFable := a.toolGatewaySupportsFable()
 
 	for _, candidate := range candidates {
 		if candidate == "" || IsRetiredToolGatewayModel(candidate) {

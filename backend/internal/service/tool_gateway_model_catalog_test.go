@@ -88,13 +88,20 @@ func TestToolGatewayAccount_IsModelSupportedBySubscriptionTier(t *testing.T) {
 		},
 	}
 
-	// Pro: admits Pro models + implicit background Haiku 4.5, rejects Fable / Mythos / retired 4.5
+	// Pro: admits Pro models + dated snapshots + non-fable short aliases + implicit background Haiku 4.5, rejects Fable / Mythos / retired 4.5
 	require.True(t, proCell.IsModelSupported("claude-sonnet-5-5"))
 	require.True(t, proCell.IsModelSupported("claude-sonnet-5-5[1m]"))
+	require.True(t, proCell.IsModelSupported("claude-sonnet-5-5-20260928"))
+	require.True(t, proCell.IsModelSupported("claude-opus-4-6-20260206"))
+	require.True(t, proCell.IsModelSupported("sonnet"))
+	require.True(t, proCell.IsModelSupported("opus"))
+	require.True(t, proCell.IsModelSupported("haiku"))
+	require.False(t, proCell.IsModelSupported("fable"))
 	require.True(t, proCell.IsModelSupported("claude-haiku-4-5-20251001"))
 	require.True(t, proCell.IsModelSupported("claude-haiku-4-5"))
 	require.True(t, proCell.IsModelSupported("claude-haiku-4-5[1M]"))
 	require.False(t, proCell.IsModelSupported("claude-fable-5-2"))
+	require.False(t, proCell.IsModelSupported("claude-fable-5-2-20261109"))
 	require.False(t, proCell.IsModelSupported("claude-fable-5-2[1m]"))
 	require.False(t, proCell.IsModelSupported("claude-fable-5-1"))
 	require.False(t, proCell.IsModelSupported("claude-fable-5"))
@@ -108,12 +115,15 @@ func TestToolGatewayAccount_IsModelSupportedBySubscriptionTier(t *testing.T) {
 	require.False(t, unprobedLoginCell.IsModelSupported("claude-fable-5-2"))
 	require.True(t, unprobedLoginCell.IsModelSupported("claude-opus-5-5"))
 
-	// Max / Team (via quota_snapshot fallback) / Pro+extra_usage_enabled admit Fable, still reject Mythos & 4.5
+	// Max / Team (via quota_snapshot fallback) / Pro+extra_usage_enabled admit Fable (incl. dated/short alias), still reject Mythos & 4.5
 	for _, acct := range []*Account{maxCell, proExtraUsageCell, quotaSnapshotMaxCell} {
 		require.True(t, acct.IsModelSupported("claude-fable-5-2"))
+		require.True(t, acct.IsModelSupported("claude-fable-5-2-20261109"))
 		require.True(t, acct.IsModelSupported("claude-fable-5-2[1m]"))
 		require.True(t, acct.IsModelSupported("claude-fable-5-1"))
 		require.True(t, acct.IsModelSupported("claude-fable-5"))
+		require.True(t, acct.IsModelSupported("fable"))
+		require.True(t, acct.IsModelSupported("claude-sonnet-5-5-20260928"))
 		require.True(t, acct.IsModelSupported("claude-haiku-4-5-20251001"))
 		require.False(t, acct.IsModelSupported("claude-mythos-5-2"))
 		require.False(t, acct.IsModelSupported("claude-opus-4-5-20251101"))

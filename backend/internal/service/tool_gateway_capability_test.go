@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const toolGatewayGoldenVectorsSHA256 = "99427ba857657b159a568038c1130c138ba3cb2c3f664da4d68d8f094df770cc"
+const toolGatewayGoldenVectorsSHA256 = "257d76d59fd07d3420fdb5bf90119b78249e9ff058c321f5bb1e44d440d2277d"
 
 //go:embed tool_gateway_capability_golden.json
 var toolGatewayCapabilityGoldenJSON []byte
@@ -150,15 +150,20 @@ type toolGatewayGoldenSuite struct {
 }
 
 type toolGatewayGoldenCase struct {
-	Name               string `json:"name"`
-	Model              string `json:"model"`
-	Effort             string `json:"effort"`
-	ThinkingType       string `json:"thinking_type"`
-	HasThinkingDisplay bool   `json:"has_thinking_display"`
-	HasBudgetTokens    bool   `json:"has_budget_tokens"`
-	HasBlockBinding    bool   `json:"has_block_binding"`
-	ExpectRetired      bool   `json:"expect_retired"`
-	ExpectAllow        bool   `json:"expect_allow"`
+	Name                 string `json:"name"`
+	Model                string `json:"model"`
+	Effort               string `json:"effort"`
+	ThinkingType         string `json:"thinking_type"`
+	HasThinkingDisplay   bool   `json:"has_thinking_display"`
+	ThinkingDisplay      string `json:"thinking_display"`
+	HasBudgetTokens      bool   `json:"has_budget_tokens"`
+	BudgetTokens         *int   `json:"budget_tokens"`
+	MaxTokens            *int   `json:"max_tokens"`
+	OmitMaxTokens        bool   `json:"omit_max_tokens"`
+	HasBlockBinding      bool   `json:"has_block_binding"`
+	UnknownThinkingField bool   `json:"unknown_thinking_field"`
+	ExpectRetired        bool   `json:"expect_retired"`
+	ExpectAllow          bool   `json:"expect_allow"`
 }
 
 func TestToolGatewayCapabilitySpecAndGoldenSHA256Pin(t *testing.T) {
@@ -178,22 +183,35 @@ func TestToolGatewaySharedGoldenCapabilityVectors(t *testing.T) {
 			require.Equal(t, tc.ExpectRetired, IsRetiredToolGatewayModel(tc.Model), "model=%s", tc.Model)
 
 			payload := map[string]any{
-				"model":      tc.Model,
-				"max_tokens": 32000,
+				"model": tc.Model,
+			}
+			if !tc.OmitMaxTokens {
+				if tc.MaxTokens != nil {
+					payload["max_tokens"] = *tc.MaxTokens
+				} else {
+					payload["max_tokens"] = 32000
+				}
 			}
 			if tc.Effort != "" {
 				payload["output_config"] = map[string]any{"effort": tc.Effort}
 			}
 			if tc.ThinkingType != "" {
 				thinking := map[string]any{"type": tc.ThinkingType}
-				if tc.HasThinkingDisplay {
+				if tc.ThinkingDisplay != "" {
+					thinking["display"] = tc.ThinkingDisplay
+				} else if tc.HasThinkingDisplay {
 					thinking["display"] = "updates"
 				}
-				if tc.HasBudgetTokens {
+				if tc.BudgetTokens != nil {
+					thinking["budget_tokens"] = *tc.BudgetTokens
+				} else if tc.HasBudgetTokens {
 					thinking["budget_tokens"] = 8000
 				}
 				if tc.HasBlockBinding {
 					thinking["block_binding"] = "strict"
+				}
+				if tc.UnknownThinkingField {
+					thinking["extra"] = 1
 				}
 				payload["thinking"] = thinking
 			}
