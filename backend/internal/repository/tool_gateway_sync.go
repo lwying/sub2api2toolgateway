@@ -49,6 +49,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 	var (
 		result        *service.ToolGatewaySyncResult
 		reconciledIDs []int64
+		committed     bool
 	)
 	for attempt := 0; attempt < maxSyncAdvisoryAttempts; attempt++ {
 		tx, err := db.BeginTx(ctx, nil)
@@ -155,7 +156,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 				}
 			}
 		}
-		if missingAdvisoryLock && attempt < maxSyncAdvisoryAttempts-1 {
+		if missingAdvisoryLock {
 			_ = tx.Rollback()
 			continue
 		}
@@ -171,7 +172,11 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 		if err = tx.Commit(); err != nil {
 			return nil, err
 		}
+		committed = true
 		break
+	}
+	if !committed {
+		return nil, errors.New("ApplyToolGatewaySync exceeded bounded advisory lock retry limit")
 	}
 
 	syncedIDs := make(map[int64]struct{}, len(result.Items)+len(reconciledIDs))

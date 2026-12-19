@@ -1065,6 +1065,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	for _, key := range CellManagedExtraKeys {
 		delete(updates, key)
 	}
+	delete(updates, cellgateway.StickyOverrideSourceExtraKey)
 	if err := ValidateCellStickyExtraUpdates(updates); err != nil {
 		return err
 	}
@@ -1131,10 +1132,15 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	for _, key := range CellManagedExtraKeys {
 		delete(input.Extra, key)
 	}
+	delete(input.Extra, cellgateway.StickyOverrideSourceExtraKey)
 	if err := ValidateCellStickyExtraUpdates(input.Extra); err != nil {
 		return nil, err
 	}
-	cellgateway.StampAdminStickyOverridePatch(nil, input.Extra)
+	bulkTouchesSticky := touchesAdminStickyKeys(input.Extra)
+	bulkSetsSticky := hasNonNilAdminStickyKey(input.Extra)
+	if bulkTouchesSticky && bulkSetsSticky {
+		cellgateway.StampAdminStickyOverridePatch(nil, input.Extra)
+	}
 	delete(input.Credentials, "control_base_url")
 	delete(input.Credentials, "node_control_token")
 
@@ -1358,9 +1364,38 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 
+	var clearStickyOverrideSourceIDs []int64
+	if bulkTouchesSticky && !bulkSetsSticky {
+		for _, accountID := range input.AccountIDs {
+			var existingExtra map[string]any
+			if target := targetsByID[accountID]; target != nil {
+				existingExtra = target.Extra
+			}
+			probe := mergeMap(nil, input.Extra)
+			cellgateway.StampAdminStickyOverridePatch(existingExtra, probe)
+			if val, exists := probe[cellgateway.StickyOverrideSourceExtraKey]; exists && val == nil {
+				clearStickyOverrideSourceIDs = append(clearStickyOverrideSourceIDs, accountID)
+			}
+		}
+		if len(clearStickyOverrideSourceIDs) == len(input.AccountIDs) {
+			if repoUpdates.Extra == nil {
+				repoUpdates.Extra = make(map[string]any)
+			}
+			repoUpdates.Extra[cellgateway.StickyOverrideSourceExtraKey] = nil
+			clearStickyOverrideSourceIDs = nil
+		}
+	}
+
 	// Run bulk update for column/jsonb fields first.
 	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
 		return nil, err
+	}
+	if len(clearStickyOverrideSourceIDs) > 0 {
+		if _, err := s.accountRepo.BulkUpdate(ctx, clearStickyOverrideSourceIDs, AccountBulkUpdate{
+			Extra: map[string]any{cellgateway.StickyOverrideSourceExtraKey: nil},
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	// 将 proxy 变更传播到每个目标账号的 spark 影子账号

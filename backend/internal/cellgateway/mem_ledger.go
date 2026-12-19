@@ -479,7 +479,7 @@ func (m *MemCellLedgerAdapter) SnapshotFleet(ctx context.Context, req FleetSnaps
 	var boundID int64
 	if req.SessionID != "" && req.UserID > 0 && req.GroupID > 0 {
 		boundID, err = m.LookupSession(ctx, SessionKey{Group: req.GroupID, User: req.UserID, ID: req.SessionID})
-		if err != nil && !errors.Is(err, ErrCellBusy) {
+		if err != nil {
 			return nil, err
 		}
 	}

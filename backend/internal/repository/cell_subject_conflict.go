@@ -164,7 +164,13 @@ func reconcileCellSubjectConflictsWithLocked(
 	if len(hashes) == 0 {
 		return nil, nil
 	}
-	sort.Strings(hashes)
+	sort.Slice(hashes, func(i, j int) bool {
+		ki, kj := subjectHashLockKey(hashes[i]), subjectHashLockKey(hashes[j])
+		if ki != kj {
+			return ki < kj
+		}
+		return hashes[i] < hashes[j]
+	})
 
 	var touchedIDs []int64
 	touchedSet := make(map[int64]struct{})
@@ -179,6 +185,9 @@ func reconcileCellSubjectConflictsWithLocked(
 	for _, hash := range hashes {
 		lockKey := subjectHashLockKey(hash)
 		if _, held := alreadyLockedKeys[lockKey]; !held {
+			if alreadyLockedKeys != nil {
+				return nil, errors.New("reconcileCellSubjectConflictsWithLocked missing pre-acquired subject_hash advisory lock")
+			}
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
 				return nil, err
 			}
@@ -595,7 +604,7 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 		}
 		curHash := curAcc.CellSubjectHash()
 		if curHash != "" {
-			if _, held := lockedKeys[subjectHashLockKey(curHash)]; !held && attempt < maxSetCellSchedulableAttempts-1 {
+			if _, held := lockedKeys[subjectHashLockKey(curHash)]; !held {
 				knownHashes[curHash] = struct{}{}
 				_ = tx.Rollback()
 				continue

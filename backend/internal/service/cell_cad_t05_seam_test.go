@@ -7,9 +7,42 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
+
+func (a *Account) applyCellGatewayAccount(ca *cellgateway.CellAccount) {
+	if a == nil || ca == nil {
+		return
+	}
+	a.ID = ca.ID
+	if ca.Name != "" {
+		a.Name = ca.Name
+	}
+	if ca.Platform != "" {
+		a.Platform = ca.Platform
+	}
+	if ca.Type != "" {
+		a.Type = ca.Type
+	}
+	if ca.Status != "" {
+		a.Status = ca.Status
+	}
+	a.Schedulable = ca.Schedulable
+	if ca.Concurrency > 0 {
+		a.Concurrency = ca.Concurrency
+	}
+	if ca.GroupIDs != nil {
+		a.GroupIDs = append([]int64(nil), ca.GroupIDs...)
+	}
+	if ca.Credentials != nil {
+		a.Credentials = ca.Credentials
+	}
+	if ca.Extra != nil {
+		a.Extra = ca.Extra
+	}
+}
 
 func TestStickyOnlyB4_LegacyUnstampedSyncKeyNeverShadowsGroupPolicy(t *testing.T) {
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -167,4 +200,152 @@ func TestAdminAccountWritesStampStickyOverrideSourceAdmin(t *testing.T) {
 	require.Equal(t, "admin", capturedExtraPatch["sticky_only_override_source"])
 	_, hasManagedInPatch := capturedExtraPatch["node_sticky_only_enter_percent"]
 	require.False(t, hasManagedInPatch)
+}
+
+type bulkStickyAccountRepoStub struct {
+	AccountRepository
+	accounts map[int64]*Account
+}
+
+func (r *bulkStickyAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	acc, ok := r.accounts[id]
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	cp := *acc
+	cp.Extra = mergeMap(nil, acc.Extra)
+	return &cp, nil
+}
+
+func (r *bulkStickyAccountRepoStub) GetByIDs(_ context.Context, ids []int64) ([]*Account, error) {
+	out := make([]*Account, 0, len(ids))
+	for _, id := range ids {
+		if acc, ok := r.accounts[id]; ok {
+			cp := *acc
+			cp.Extra = mergeMap(nil, acc.Extra)
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (r *bulkStickyAccountRepoStub) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
+	acc, ok := r.accounts[id]
+	if !ok {
+		return ErrAccountNotFound
+	}
+	if acc.Extra == nil {
+		acc.Extra = make(map[string]any)
+	}
+	for k, v := range updates {
+		if v == nil {
+			delete(acc.Extra, k)
+		} else {
+			acc.Extra[k] = v
+		}
+	}
+	return nil
+}
+
+func (r *bulkStickyAccountRepoStub) BulkUpdate(_ context.Context, ids []int64, updates AccountBulkUpdate) (int64, error) {
+	var count int64
+	for _, id := range ids {
+		acc, ok := r.accounts[id]
+		if !ok {
+			continue
+		}
+		if acc.Extra == nil {
+			acc.Extra = make(map[string]any)
+		}
+		for k, v := range updates.Extra {
+			if v == nil {
+				delete(acc.Extra, k)
+			} else {
+				acc.Extra[k] = v
+			}
+		}
+		count++
+	}
+	return count, nil
+}
+
+func TestAdminAccountExtraAndBulkUpdateStripSpoofedOverrideSourceAndHandlePartialClears(t *testing.T) {
+	repo := &bulkStickyAccountRepoStub{
+		accounts: map[int64]*Account{
+			1: {
+				ID:       1,
+				Platform: PlatformAnthropic,
+				Type:     AccountTypeAPIKey,
+				Extra: map[string]any{
+					"tool_gateway_mode":           true,
+					"cell_id":                     "cell-01",
+					"sticky_only_enter_percent":   82.0,
+					"sticky_only_exit_percent":    72.0,
+					"sticky_only_override_source": "admin",
+				},
+			},
+			2: {
+				ID:       2,
+				Platform: PlatformAnthropic,
+				Type:     AccountTypeAPIKey,
+				Extra: map[string]any{
+					"tool_gateway_mode":           true,
+					"cell_id":                     "cell-02",
+					"sticky_only_exit_percent":    72.0,
+					"sticky_only_override_source": "admin",
+				},
+			},
+			3: {
+				ID:       3,
+				Platform: PlatformAnthropic,
+				Type:     AccountTypeAPIKey,
+				Extra: map[string]any{
+					"tool_gateway_mode":         true,
+					"cell_id":                   "cell-03",
+					"sticky_only_enter_percent": 85.0, // legacy unstamped sync key
+				},
+			},
+		},
+	}
+	admin := &adminServiceImpl{accountRepo: repo}
+
+	// 1. Spoof attempt via UpdateAccountExtra without touching sticky_only_* keys MUST NOT stamp "admin".
+	require.NoError(t, admin.UpdateAccountExtra(context.Background(), 3, map[string]any{
+		"sticky_only_override_source": "admin",
+	}))
+	_, spoofedOn3 := repo.accounts[3].Extra["sticky_only_override_source"]
+	require.False(t, spoofedOn3, "UpdateAccountExtra must strip standalone sticky_only_override_source spoof")
+
+	// 2. Spoof attempt via BulkUpdateAccounts without touching sticky_only_* keys MUST NOT stamp "admin".
+	_, err := admin.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs: []int64{3},
+		Extra: map[string]any{
+			"sticky_only_override_source": "admin",
+		},
+	})
+	require.NoError(t, err)
+	_, spoofedBulkOn3 := repo.accounts[3].Extra["sticky_only_override_source"]
+	require.False(t, spoofedBulkOn3, "BulkUpdateAccounts must strip standalone sticky_only_override_source spoof")
+
+	// 3. Partial bulk clear (clearing only sticky_only_exit_percent across accounts [1, 2]):
+	// Account 1 still holds admin sticky_only_enter_percent=82.0 -> MUST preserve sticky_only_override_source="admin"!
+	// Account 2 has no remaining admin sticky keys -> MUST clear sticky_only_override_source!
+	_, err = admin.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs: []int64{1, 2},
+		Extra: map[string]any{
+			"sticky_only_exit_percent": nil,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 82.0, repo.accounts[1].Extra["sticky_only_enter_percent"])
+	_, hasExit1 := repo.accounts[1].Extra["sticky_only_exit_percent"]
+	require.False(t, hasExit1)
+	require.Equal(t, "admin", repo.accounts[1].Extra["sticky_only_override_source"],
+		"bulk partial clear must preserve sticky_only_override_source=admin when another admin sticky key remains")
+
+	_, hasExit2 := repo.accounts[2].Extra["sticky_only_exit_percent"]
+	require.False(t, hasExit2)
+	_, hasSource2 := repo.accounts[2].Extra["sticky_only_override_source"]
+	require.False(t, hasSource2,
+		"bulk clear removing the last remaining admin sticky key must clear sticky_only_override_source")
 }

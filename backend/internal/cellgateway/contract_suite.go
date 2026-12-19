@@ -1,3 +1,5 @@
+//go:build unit || integration
+
 package cellgateway
 
 import (
@@ -543,6 +545,46 @@ func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) Cell
 		})
 		if errReopen != nil {
 			t.Fatalf("groupTight must reopen new-session admission at 74%%, got %v", errReopen)
+		}
+	})
+
+	t.Run("SnapshotFleet_PropagatesErrCellBusyWhileProvisionalInFlight", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		groupID := h.CreateGroup(ctx, "tg-prod-snap-busy", "Prod group", domain.PlatformAnthropic)
+		accID, target := seedAdmittedCell(t, h, groupID, "snapbusy", "cell-01")
+		sessID := "sess-snap-busy-" + NewFenceUUID()
+
+		err := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: groupID, User: 901, ID: sessID},
+				Account: accID,
+				Target:  target,
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(ctx context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			snap, snapErr := h.Ledger.SnapshotFleet(ctx, FleetSnapshotRequest{
+				GroupID:   groupID,
+				UserID:    901,
+				SessionID: sessID,
+			})
+			if !errors.Is(snapErr, ErrCellBusy) {
+				t.Fatalf("SnapshotFleet must propagate ErrCellBusy while provisional hold is in flight, got snap=%+v err=%v", snap, snapErr)
+			}
+			_, ownerErr := h.Ledger.SnapshotFleet(ctx, FleetSnapshotRequest{
+				GroupID:   groupID,
+				UserID:    902,
+				SessionID: sessID,
+			})
+			if !errors.Is(ownerErr, ErrCellSessionOwner) {
+				t.Fatalf("SnapshotFleet must propagate ErrCellSessionOwner for different user while provisional hold is in flight, got err=%v", ownerErr)
+			}
+			return seg.AbortBeforeSend(), nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected SelectAndLease error: %v", err)
 		}
 	})
 }

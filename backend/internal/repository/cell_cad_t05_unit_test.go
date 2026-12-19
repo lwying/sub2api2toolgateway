@@ -123,9 +123,18 @@ func TestApplyToolGatewaySyncLocksSubjectHashesBeforeGroupAndAccountForUpdateAnd
 	mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
 
-	// reconcileCellSubjectConflicts reuses the already-held advisory locks (zero duplicate pg_advisory_xact_lock calls!).
+	// reconcileCellSubjectConflicts reuses the already-held advisory locks in ascending int64 lock-key order!
 	orderedHashes := []string{hashB, hashC}
-	slices.Sort(orderedHashes)
+	slices.SortFunc(orderedHashes, func(a, b string) int {
+		ka, kb := subjectHashLockKey(a), subjectHashLockKey(b)
+		if ka < kb {
+			return -1
+		}
+		if ka > kb {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
 	for _, h := range orderedHashes {
 		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
 			WithArgs(h).
@@ -259,4 +268,157 @@ func TestRefreshAccountStickyLatchesSetsPerGroupHysteresisWithMaxTTL(t *testing.
 	require.True(t, mr.Exists(keyTight), "group 10 (80/75) must latch at 82%%")
 	require.False(t, mr.Exists(keyBase), "group 20 (85/75) must stay unlatched at 82%%")
 	require.Greater(t, mr.TTL(keyTight), time.Hour, "latch TTL must cover untilReset+jitter")
+}
+
+func TestApplyToolGatewaySyncFailsClosedOnAdvisoryLockRetryExhaustion(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	hashes := []string{
+		strings.Repeat("1", 64),
+		strings.Repeat("2", 64),
+		strings.Repeat("3", 64),
+		strings.Repeat("4", 64),
+		strings.Repeat("5", 64),
+	}
+	node := "node-exhaust"
+	origin := "https://node-exhaust.example"
+	cellID := "cell-01"
+
+	// Across all maxSyncAdvisoryAttempts bounded attempts, concurrent updates introduce an unlocked hash after row lock.
+	// On the final attempt, ApplyToolGatewaySync MUST rollback and return an error rather than reconciling unlocked!
+	known := make(map[string]struct{})
+	for attempt := 0; attempt < maxSyncAdvisoryAttempts; attempt++ {
+		preHash := hashes[0]
+		postHash := hashes[attempt+1]
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+			WillReturnRows(sqlmock.NewRows([]string{"subject_hash"}).AddRow(preHash))
+
+		toLock := map[int64]struct{}{subjectHashLockKey(preHash): {}}
+		for h := range known {
+			toLock[subjectHashLockKey(h)] = struct{}{}
+		}
+		lockKeys := make([]int64, 0, len(toLock))
+		for k := range toLock {
+			lockKeys = append(lockKeys, k)
+		}
+		slices.Sort(lockKeys)
+		for _, k := range lockKeys {
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").
+				WithArgs(k).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR UPDATE").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"mixed"}).AddRow(false))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM accounts").
+			WithArgs(node, cellID).
+			WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
+		mock.ExpectQuery("SELECT a\\.id,a\\.name").
+			WithArgs(cellID, node, int64(44), origin).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+			}).AddRow(
+				int64(77), "node-exhaust/cell-01", node, origin, true, true,
+				[]byte(`{"tool_gateway_mode":true,"node_id":"node-exhaust","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+postHash+`"}`),
+				"{44}", "digest", true, "hash", true, false,
+			))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectRollback()
+
+		known[postHash] = struct{}{}
+	}
+
+	ready := true
+	repo := &accountRepository{sql: db}
+	res, err := repo.ApplyToolGatewaySync(t.Context(), &service.ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         node,
+		IngressBaseURL: origin,
+		TargetGroupID:  44,
+		SnapshotOnly:   true,
+		Cells: []service.ToolGatewaySyncCellInput{{
+			CellID:                   cellID,
+			AccountBindingGeneration: 1,
+			Revision:                 2,
+			NodeSchedulable:          &ready,
+		}},
+	}, nil)
+	require.Error(t, err)
+	require.Nil(t, res)
+	require.Contains(t, err.Error(), "advisory lock retry limit")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSetCellSchedulableFailsClosedOnAdvisoryLockRetryExhaustion(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	hashes := []string{
+		strings.Repeat("a", 64),
+		strings.Repeat("b", 64),
+		strings.Repeat("c", 64),
+		strings.Repeat("d", 64),
+		strings.Repeat("e", 64),
+	}
+
+	known := make(map[string]struct{})
+	for attempt := 0; attempt < maxSetCellSchedulableAttempts; attempt++ {
+		preHash := hashes[0]
+		postHash := hashes[attempt+1]
+		preExtra := `{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"` + preHash + `"}`
+		postExtra := `{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"` + postHash + `"}`
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT a\\.platform, a\\.type, a\\.extra FROM accounts a WHERE a\\.id = \\$1 AND a\\.deleted_at IS NULL$").
+			WithArgs(int64(101)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "type", "extra"}).AddRow("anthropic", "apikey", []byte(preExtra)))
+
+		toLock := map[int64]struct{}{subjectHashLockKey(preHash): {}}
+		for h := range known {
+			toLock[subjectHashLockKey(h)] = struct{}{}
+		}
+		lockKeys := make([]int64, 0, len(toLock))
+		for k := range toLock {
+			lockKeys = append(lockKeys, k)
+		}
+		slices.Sort(lockKeys)
+		for _, k := range lockKeys {
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").
+				WithArgs(k).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+
+		mock.ExpectQuery("SELECT\\s+a\\.name,.*FROM accounts a\\s+WHERE a\\.id = \\$1 AND a\\.deleted_at IS NULL\\s+FOR UPDATE").
+			WithArgs(int64(101)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"name", "platform", "type", "status", "schedulable", "concurrency", "priority",
+				"auto_pause_on_expired", "expires_at", "rate_limit_reset_at", "overload_until", "temp_unschedulable_until",
+				"credentials", "extra", "groups",
+			}).AddRow(
+				"slot-a", "anthropic", "apikey", "active", false, 2, 0,
+				false, nil, nil, nil, nil,
+				[]byte(`{"base_url":"https://node-a.example","api_key":"k"}`), []byte(postExtra), "{10}",
+			))
+		mock.ExpectRollback()
+
+		known[postHash] = struct{}{}
+	}
+
+	repo := &accountRepository{sql: db}
+	acc, handled, err := repo.SetCellSchedulable(t.Context(), 101, true)
+	require.Error(t, err)
+	require.True(t, handled)
+	require.Nil(t, acc)
+	require.Contains(t, err.Error(), "advisory lock retry limit")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
