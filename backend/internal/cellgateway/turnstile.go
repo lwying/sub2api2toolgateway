@@ -296,7 +296,7 @@ func (g *Gateway) selectAndRunAttempt(
 				return nil, false, ErrCellUnavailable
 			}
 
-			if err := g.checkAllCandidatesMappedRetired(candidates, req); err != nil {
+			if err := ValidateCandidatesMappedRetirement(candidates, req.Body, req.Model); err != nil {
 				g.writeTurnstileError(req, http.StatusBadRequest, "invalid_request_error", err.Error(), nil)
 				return nil, true, nil
 			}
@@ -1278,38 +1278,6 @@ func (g *Gateway) isBoundPostEligible(
 		return false
 	}
 	return true
-}
-
-func (g *Gateway) checkAllCandidatesMappedRetired(candidates []CellAccount, req SegmentRequest) error {
-	trimmed := strings.TrimSpace(req.Model)
-	if trimmed == "" || len(candidates) == 0 {
-		return nil
-	}
-	sawMappedRetired := false
-	sawNonRetiredSupport := false
-	for i := range candidates {
-		acc := &candidates[i]
-		if !acc.IsToolGateway() {
-			continue
-		}
-		mapped, matched := acc.ResolveMappedModel(trimmed)
-		if matched && IsRetiredModel(mapped) {
-			sawMappedRetired = true
-			continue
-		}
-		if acc.IsModelSupported(trimmed) {
-			sawNonRetiredSupport = true
-			if matched && strings.TrimSpace(mapped) != "" && !strings.EqualFold(strings.TrimSpace(mapped), trimmed) {
-				if err := ValidateRequest(req.Body, mapped); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if sawMappedRetired && !sawNonRetiredSupport {
-		return errors.New("model \"" + trimmed + "\" maps to retired claude-sonnet-4-6 and is no longer supported on ToolGateway")
-	}
-	return nil
 }
 
 func (g *Gateway) markModelNotFoundWithCallback(req SegmentRequest, accountID int64, model string) {

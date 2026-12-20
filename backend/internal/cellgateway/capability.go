@@ -140,7 +140,9 @@ func NormalizeCapabilityModel(model string) string {
 func ValidateRequest(body []byte, model string) error {
 	var top map[string]json.RawMessage
 	if len(bytes.TrimSpace(body)) > 0 {
-		_ = json.Unmarshal(body, &top)
+		if err := json.Unmarshal(body, &top); err != nil || top == nil {
+			return fmt.Errorf("invalid request object")
+		}
 	}
 
 	rawBodyModel := ""
@@ -163,7 +165,7 @@ func ValidateRequest(body []byte, model string) error {
 		}
 		return fmt.Errorf("model %q is retired and no longer supported on ToolGateway; please upgrade to claude-sonnet-5-5", retired)
 	}
-	if effectiveRawModel == "" || len(body) == 0 {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
 
@@ -171,23 +173,11 @@ func ValidateRequest(body []byte, model string) error {
 
 	effort := ""
 	if rawOutCfg, exists := top["output_config"]; exists && !isJSONNull(rawOutCfg) {
-		var outMap map[string]json.RawMessage
-		if err := json.Unmarshal(rawOutCfg, &outMap); err == nil {
-			if rawEffort, hasEffort := outMap["effort"]; hasEffort && !isJSONNull(rawEffort) {
-				var effortStr string
-				if err := json.Unmarshal(rawEffort, &effortStr); err != nil {
-					return fmt.Errorf("output_config.effort must be a string")
-				}
-				effort = strings.ToLower(strings.TrimSpace(effortStr))
-				if effort != "" {
-					switch effort {
-					case "low", "medium", "high", "xhigh", "max":
-					default:
-						return fmt.Errorf("unsupported output_config.effort %q", effortStr)
-					}
-				}
-			}
+		parsedEffort, err := parseOutputConfig(rawOutCfg)
+		if err != nil {
+			return err
 		}
+		effort = parsedEffort
 	}
 
 	if rawThinking, exists := top["thinking"]; exists && !isJSONNull(rawThinking) {
@@ -197,13 +187,15 @@ func ValidateRequest(body []byte, model string) error {
 		}
 		rawType, hasType := thinkingObj["type"]
 		if !hasType || isJSONNull(rawType) {
+			return fmt.Errorf("thinking.type is required")
+		}
+		var thinkingType string
+		if err := json.Unmarshal(rawType, &thinkingType); err != nil {
 			return fmt.Errorf("thinking.type must be a string")
 		}
-		var typeStr string
-		if err := json.Unmarshal(rawType, &typeStr); err != nil {
-			return fmt.Errorf("thinking.type must be a string")
+		if thinkingType == "" {
+			return fmt.Errorf("thinking.type is required")
 		}
-		thinkingType := strings.ToLower(strings.TrimSpace(typeStr))
 		if err := validateThinkingForModel(normModel, effectiveRawModel, top, thinkingObj, thinkingType, effort); err != nil {
 			return err
 		}
@@ -216,6 +208,32 @@ func ValidateRequest(body []byte, model string) error {
 	}
 
 	return nil
+}
+
+func parseOutputConfig(raw json.RawMessage) (string, error) {
+	var outMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &outMap); err != nil || outMap == nil {
+		return "", fmt.Errorf("output_config must be an object")
+	}
+	for key := range outMap {
+		if key != "effort" {
+			return "", fmt.Errorf("unsupported output_config field %q", key)
+		}
+	}
+	rawEffort, hasEffort := outMap["effort"]
+	if !hasEffort || isJSONNull(rawEffort) {
+		return "", nil
+	}
+	var effortStr string
+	if err := json.Unmarshal(rawEffort, &effortStr); err != nil {
+		return "", fmt.Errorf("output_config.effort must be a string")
+	}
+	switch effortStr {
+	case "low", "medium", "high", "xhigh", "max":
+		return effortStr, nil
+	default:
+		return "", fmt.Errorf("unsupported output_config.effort %q", effortStr)
+	}
 }
 
 func isJSONNull(raw json.RawMessage) bool {

@@ -847,8 +847,12 @@ type CellLedgerPort interface {
 
 // Turnstile is the unified Gin-free Cell gateway & control-plane interface (CAD-01 §6.1(1)).
 type Turnstile interface {
+	Ledger() CellLedgerPort
 	Preflight(ctx context.Context, groupID *int64, sessionID string) (PreflightVerdict, error)
 	HandleSegment(ctx context.Context, req SegmentRequest) (handled bool, receipt *BillingReceipt, err error)
+
+	MarkModelNotFound(accountID int64, model string, now time.Time)
+	IsModelNotFoundCooledDown(accountID int64, model string, now time.Time) bool
 
 	AdmitCell(ctx context.Context, accountID int64) (*AdmissionReceipt, error)
 	SyncNodeBatch(ctx context.Context, batch *NodeSyncBatch) (*NodeSyncReceipt, error)

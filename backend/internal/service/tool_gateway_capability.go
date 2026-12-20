@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 )
@@ -17,28 +15,7 @@ func ValidateToolGatewayRequest(body []byte, model string) error {
 // ValidateToolGatewayAccountRequest runs read-only capability and retirement
 // checks for both the public requested model and any account-level mapped target.
 func ValidateToolGatewayAccountRequest(account *Account, body []byte, model string) error {
-	if err := ValidateToolGatewayRequest(body, model); err != nil {
-		return err
-	}
-	if account == nil || !account.IsToolGateway() {
-		return nil
-	}
-	trimmed := strings.TrimSpace(model)
-	if trimmed == "" {
-		return nil
-	}
-	mapped, matched := account.ResolveMappedModel(trimmed)
-	mapped = strings.TrimSpace(mapped)
-	if !matched || mapped == "" {
-		return nil
-	}
-	if IsRetiredToolGatewayModel(mapped) {
-		return fmt.Errorf("model %q maps to retired %q which is no longer supported on ToolGateway", trimmed, mapped)
-	}
-	if !strings.EqualFold(mapped, trimmed) {
-		return ValidateToolGatewayRequest(body, mapped)
-	}
-	return nil
+	return cellgateway.ValidateAccountRequest(account.toCellGatewayAccount(), body, model)
 }
 
 // IsToolGatewayTargetGroup reports whether key's group can route /v1/messages/*
@@ -47,7 +24,7 @@ func (s *GatewayService) IsToolGatewayTargetGroup(ctx context.Context, key *APIK
 	if s == nil || key == nil {
 		return false
 	}
-	if (s.cellGateway != nil || s.cellLedger != nil) && key.GroupID != nil {
+	if s.hasCellLedger() && key.GroupID != nil {
 		if dedicated, err := s.HasCellGroup(ctx, key.GroupID, sessionID); err == nil && dedicated {
 			return true
 		}
@@ -69,7 +46,7 @@ func (s *GatewayService) ValidateToolGatewayPreSelection(ctx context.Context, ke
 		return nil
 	}
 	isDedicatedCellGroup := false
-	if (s.cellGateway != nil || s.cellLedger != nil) && key.GroupID != nil {
+	if s.hasCellLedger() && key.GroupID != nil {
 		dedicated, err := s.HasCellGroup(ctx, key.GroupID, sessionID)
 		if err == nil && dedicated {
 			isDedicatedCellGroup = true
@@ -92,40 +69,13 @@ func (s *GatewayService) ValidateToolGatewayPreSelection(ctx context.Context, ke
 		return nil
 	}
 
-	if err := ValidateToolGatewayRequest(cellBody, reqModel); err != nil {
-		return err
-	}
-
-	trimmedModel := strings.TrimSpace(reqModel)
-	if trimmedModel == "" || len(accounts) == 0 {
-		return nil
-	}
-
-	sawMappedRetired := false
-	sawNonRetiredSupport := false
+	cellAccounts := make([]cellgateway.CellAccount, 0, len(accounts))
 	for i := range accounts {
-		acc := &accounts[i]
-		if !acc.IsToolGateway() {
-			continue
-		}
-		mapped, matched := acc.ResolveMappedModel(trimmedModel)
-		if matched && IsRetiredToolGatewayModel(mapped) {
-			sawMappedRetired = true
-			continue
-		}
-		if acc.IsModelSupported(trimmedModel) {
-			sawNonRetiredSupport = true
-			if matched && strings.TrimSpace(mapped) != "" && !strings.EqualFold(strings.TrimSpace(mapped), trimmedModel) {
-				if err := ValidateToolGatewayRequest(cellBody, mapped); err != nil {
-					return err
-				}
-			}
+		if ca := accounts[i].toCellGatewayAccount(); ca != nil {
+			cellAccounts = append(cellAccounts, *ca)
 		}
 	}
-	if sawMappedRetired && !sawNonRetiredSupport {
-		return fmt.Errorf("model %q maps to retired claude-sonnet-4-6 and is no longer supported on ToolGateway", trimmedModel)
-	}
-	return nil
+	return cellgateway.ValidateCandidateAccountsRequest(cellAccounts, cellBody, reqModel)
 }
 
 func (s *GatewayService) listToolGatewayCandidateAccountsForPrecheck(ctx context.Context, key *APIKey, reqModel string) []Account {

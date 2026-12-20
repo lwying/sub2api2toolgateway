@@ -174,12 +174,29 @@ func TestGatewayService_ToolGatewayCatalogModelNotFoundCooldownAndCacheInvalidat
 	require.NotContains(t, initial, "claude-fable-5-2")
 	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
 
-	// markCellModelNotFound must invalidate modelsListCache immediately and hide cooled-down model.
-	svc.markCellModelNotFound(101, "claude-opus-4-6[1m]", time.Now())
+	// markCellModelNotFound must delegate to cellgateway Turnstile, invalidate modelsListCache immediately, and hide cooled-down model.
+	now := time.Now()
+	svc.markCellModelNotFound(101, "claude-opus-4-6[1m]", now)
+	require.NotNil(t, svc.CellGateway())
+	require.True(t, svc.CellGateway().IsModelNotFoundCooledDown(101, "claude-opus-4-6", now))
 	afterCooldown := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
 	require.NotContains(t, afterCooldown, "claude-opus-4-6")
 	require.Contains(t, afterCooldown, "claude-sonnet-5-5")
 	require.Equal(t, int64(2), repo.listByGroupCalls.Load())
+
+	// Injected Turnstile shares the single authoritative cooldown tracker and invalidates cache via Hooks.OnModelNotFound.
+	injected := cellgateway.New(nil, nil, nil)
+	svc.SetCellGateway(injected)
+	warmed := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
+	require.Contains(t, warmed, "claude-sonnet-5-5")
+	require.Equal(t, int64(2), repo.listByGroupCalls.Load(), "expected cache hit before OnModelNotFound")
+
+	hooks := svc.BuildCellSegmentHooks(nil, nil, CellSegmentCallbacks{}, nil)
+	hooks.OnModelNotFound(101, "claude-sonnet-5-5[1m]")
+	require.True(t, injected.IsModelNotFoundCooledDown(101, "claude-sonnet-5-5", time.Now()))
+	afterHook := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
+	require.NotContains(t, afterHook, "claude-sonnet-5-5")
+	require.Equal(t, int64(3), repo.listByGroupCalls.Load(), "OnModelNotFound must invalidate modelsListCache")
 }
 
 type staticAdminGroupRepoForSyncStub struct {

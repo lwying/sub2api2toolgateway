@@ -1072,14 +1072,11 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 		mapping := a.GetModelMapping()
 		return len(mapping) == 0 || mappingSupportsRequestedModel(mapping, strings.TrimSpace(requestedModel))
 	}
-	if a != nil && a.IsToolGateway() && IsRetiredToolGatewayModel(requestedModel) {
-		return false
+	if a != nil && a.IsToolGateway() {
+		return a.toCellGatewayAccount().IsModelSupported(requestedModel)
 	}
 	mapping := a.GetModelMapping()
 	if len(mapping) == 0 {
-		if a.IsToolGateway() {
-			return a.isToolGatewaySubscriptionModelSupported(requestedModel)
-		}
 		if a.IsOpenAIOAuth() {
 			return isOpenAIOAuthServableModel(requestedModel)
 		}
@@ -1111,10 +1108,6 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 	if a.IsOllamaCloud() {
 		mapped, matched := a.ResolveMappedModel(requestedModel)
 		return matched && strings.TrimSpace(mapped) != ""
-	}
-	if a.IsToolGateway() {
-		mapped, matched := a.ResolveMappedModel(requestedModel)
-		return matched && strings.TrimSpace(mapped) != "" && !IsRetiredToolGatewayModel(mapped)
 	}
 	if mappingSupportsRequestedModel(mapping, requestedModel) {
 		return true

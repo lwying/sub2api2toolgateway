@@ -39,7 +39,9 @@ func (s *GatewayService) SetCellGateway(cg cellgateway.Turnstile) {
 	if s == nil {
 		return
 	}
+	s.cellGatewayMu.Lock()
 	s.cellGateway = cg
+	s.cellGatewayMu.Unlock()
 }
 
 // CellGateway returns the configured Turnstile instance (lazily constructed over cellLedger if needed).
@@ -47,13 +49,48 @@ func (s *GatewayService) CellGateway() cellgateway.Turnstile {
 	if s == nil {
 		return nil
 	}
-	if s.cellGateway != nil {
-		return s.cellGateway
+	s.cellGatewayMu.RLock()
+	cg := s.cellGateway
+	ledger := s.cellLedger
+	s.cellGatewayMu.RUnlock()
+	if cg != nil {
+		return cg
 	}
-	if s.cellLedger != nil {
-		return cellgateway.New(s.cfg, s.cellLedger, nil)
+	if ledger == nil {
+		return nil
 	}
-	return nil
+	s.cellGatewayMu.Lock()
+	defer s.cellGatewayMu.Unlock()
+	if s.cellGateway == nil && s.cellLedger != nil {
+		s.cellGateway = cellgateway.New(s.cfg, s.cellLedger, nil)
+	}
+	return s.cellGateway
+}
+
+func (s *GatewayService) turnstileOrDefault() cellgateway.Turnstile {
+	if s == nil {
+		return nil
+	}
+	if cg := s.CellGateway(); cg != nil {
+		return cg
+	}
+	s.cellGatewayMu.Lock()
+	defer s.cellGatewayMu.Unlock()
+	if s.cellGateway == nil {
+		s.cellGateway = cellgateway.New(s.cfg, s.cellLedger, nil)
+	}
+	return s.cellGateway
+}
+
+func (s *GatewayService) hasCellLedger() bool {
+	if s == nil {
+		return false
+	}
+	s.cellGatewayMu.RLock()
+	cg := s.cellGateway
+	ledger := s.cellLedger
+	s.cellGatewayMu.RUnlock()
+	return ledger != nil || (cg != nil && cg.Ledger() != nil)
 }
 
 // SetCellLedger wires the CellLedgerPort into GatewayService and initializes a default Turnstile when absent.
@@ -61,8 +98,10 @@ func (s *GatewayService) SetCellLedger(ledger cellgateway.CellLedgerPort) {
 	if s == nil {
 		return
 	}
+	s.cellGatewayMu.Lock()
+	defer s.cellGatewayMu.Unlock()
 	s.cellLedger = ledger
-	if ledger != nil && s.cellGateway == nil {
+	if ledger != nil && (s.cellGateway == nil || s.cellGateway.Ledger() == nil) {
 		s.cellGateway = cellgateway.New(s.cfg, ledger, nil)
 	}
 }
@@ -72,6 +111,8 @@ func (s *GatewayService) CellLedger() cellgateway.CellLedgerPort {
 	if s == nil {
 		return nil
 	}
+	s.cellGatewayMu.RLock()
+	defer s.cellGatewayMu.RUnlock()
 	return s.cellLedger
 }
 
@@ -108,7 +149,7 @@ func (s *GatewayService) Preflight(ctx context.Context, groupID *int64, sessionI
 
 // HasCellGroup reports whether groupID/session targets a dedicated Cell route.
 func (s *GatewayService) HasCellGroup(ctx context.Context, id *int64, session string) (bool, error) {
-	if s == nil || id == nil || (s.cellGateway == nil && s.cellLedger == nil) {
+	if s == nil || id == nil || !s.hasCellLedger() {
 		return false, nil
 	}
 	verdict, err := s.Preflight(ctx, id, session)
@@ -117,14 +158,15 @@ func (s *GatewayService) HasCellGroup(ctx context.Context, id *int64, session st
 
 // Exclude registered Cell accounts from ordinary scheduling, including group fallbacks.
 func (s *GatewayService) ordinaryExclusions(ctx context.Context, gid *int64, prior map[int64]struct{}) (map[int64]struct{}, error) {
-	if s == nil || s.cellLedger == nil {
+	ledger := s.CellLedger()
+	if s == nil || ledger == nil {
 		return prior, nil
 	}
 	group := int64(0)
 	if gid != nil {
 		group = *gid
 	}
-	ids, err := s.cellLedger.CellIDs(ctx, group)
+	ids, err := ledger.CellIDs(ctx, group)
 	if err != nil {
 		return nil, err
 	}
@@ -164,8 +206,8 @@ func (s *GatewayService) cellAccount(ctx context.Context, id int64) (*Account, e
 	if s.schedulerSnapshot != nil {
 		return s.getSchedulableAccount(ctx, id)
 	}
-	if s.cellLedger != nil {
-		ca, err := s.cellLedger.GetAccount(ctx, id)
+	if ledger := s.CellLedger(); ledger != nil {
+		ca, err := ledger.GetAccount(ctx, id)
 		if err != nil {
 			return nil, err
 		}

@@ -185,20 +185,20 @@ func (a *CellAccount) IsSubscriptionModelSupported(requestedModel string) bool {
 
 // IsModelSupported reports whether a supports requestedModel (via model_mapping or subscription catalog).
 func (a *CellAccount) IsModelSupported(requestedModel string) bool {
-	if a == nil {
+	if a == nil || IsRetiredModel(requestedModel) {
 		return false
 	}
 	mapping := a.ModelMapping()
 	if len(mapping) == 0 {
 		return a.IsSubscriptionModelSupported(requestedModel)
 	}
-	if _, ok := a.ResolveMappedModel(requestedModel); ok {
-		return true
+	if mapped, ok := a.ResolveMappedModel(requestedModel); ok {
+		return strings.TrimSpace(mapped) != "" && !IsRetiredModel(mapped)
 	}
 	normalized := stripLongContextSuffixes(strings.TrimSpace(requestedModel))
 	if normalized != requestedModel {
-		if _, ok := a.ResolveMappedModel(normalized); ok {
-			return true
+		if mapped, ok := a.ResolveMappedModel(normalized); ok {
+			return strings.TrimSpace(mapped) != "" && !IsRetiredModel(mapped)
 		}
 	}
 	return false
@@ -227,6 +227,49 @@ func ValidateAccountRequest(account *CellAccount, body []byte, model string) err
 	}
 	if !strings.EqualFold(mapped, trimmed) {
 		return ValidateRequest(body, mapped)
+	}
+	return nil
+}
+
+// ValidateCandidateAccountsRequest performs read-only capability and mapped-retirement
+// preflight across a group's candidate Cell accounts before slot or hold allocation.
+func ValidateCandidateAccountsRequest(candidates []CellAccount, body []byte, model string) error {
+	if err := ValidateRequest(body, model); err != nil {
+		return err
+	}
+	return ValidateCandidatesMappedRetirement(candidates, body, model)
+}
+
+// ValidateCandidatesMappedRetirement checks whether all supporting candidate Cell accounts
+// map model to a retired target, and validates body against any non-retired mapped target.
+func ValidateCandidatesMappedRetirement(candidates []CellAccount, body []byte, model string) error {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || len(candidates) == 0 {
+		return nil
+	}
+	sawMappedRetired := false
+	sawNonRetiredSupport := false
+	for i := range candidates {
+		acc := &candidates[i]
+		if !acc.IsToolGateway() {
+			continue
+		}
+		mapped, matched := acc.ResolveMappedModel(trimmed)
+		if matched && IsRetiredModel(mapped) {
+			sawMappedRetired = true
+			continue
+		}
+		if acc.IsModelSupported(trimmed) {
+			sawNonRetiredSupport = true
+			if matched && strings.TrimSpace(mapped) != "" && !strings.EqualFold(strings.TrimSpace(mapped), trimmed) {
+				if err := ValidateRequest(body, mapped); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if sawMappedRetired && !sawNonRetiredSupport {
+		return fmt.Errorf("model %q maps to retired claude-sonnet-4-6 and is no longer supported on ToolGateway", trimmed)
 	}
 	return nil
 }

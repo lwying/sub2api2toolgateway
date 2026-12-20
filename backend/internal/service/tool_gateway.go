@@ -11,7 +11,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/gin-gonic/gin"
 )
 
@@ -81,7 +80,7 @@ func (s *GatewayService) CanStartMessagesWaitStream(ctx context.Context, key *AP
 	if cached, ok := cellgateway.PreflightFromContext(ctx); ok {
 		return !cached.SuppressWaitHeartbeat
 	}
-	if s != nil && (s.cellGateway != nil || s.cellLedger != nil) && key != nil && key.GroupID != nil {
+	if s != nil && s.hasCellLedger() && key != nil && key.GroupID != nil {
 		verdict, err := s.Preflight(ctx, key.GroupID, session)
 		return err == nil && !verdict.SuppressWaitHeartbeat
 	}
@@ -281,30 +280,11 @@ func WriteCellFailoverExhaustedError(c *gin.Context, failoverErr *UpstreamFailov
 	WriteCellClientError(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody, streamStarted)
 }
 
-const cellModelNotFoundCooldownTTL = 5 * time.Minute
-
-type cellModelCooldownKey struct {
-	accountID int64
-	model     string
-}
-
-func normalizeCellCooldownModel(model string) string {
-	base := normalizeClaudeCodeLongContextModel(strings.TrimSpace(model))
-	if base == "" {
-		return ""
-	}
-	return strings.ToLower(claude.NormalizeModelID(strings.ToLower(base)))
-}
-
 func (s *GatewayService) markCellModelNotFound(accountID int64, model string, now time.Time) {
 	if s == nil || accountID <= 0 {
 		return
 	}
-	norm := normalizeCellCooldownModel(model)
-	if norm == "" {
-		return
-	}
-	s.cellModelNotFound.Store(cellModelCooldownKey{accountID: accountID, model: norm}, now.Add(cellModelNotFoundCooldownTTL))
+	s.turnstileOrDefault().MarkModelNotFound(accountID, model, now)
 	s.InvalidateAvailableModelsCache(nil, PlatformAnthropic)
 }
 
@@ -312,19 +292,6 @@ func (s *GatewayService) isCellModelNotFoundCooledDown(accountID int64, model st
 	if s == nil || accountID <= 0 {
 		return false
 	}
-	norm := normalizeCellCooldownModel(model)
-	if norm == "" {
-		return false
-	}
-	k := cellModelCooldownKey{accountID: accountID, model: norm}
-	v, ok := s.cellModelNotFound.Load(k)
-	if !ok {
-		return false
-	}
-	until, ok := v.(time.Time)
-	if !ok || !until.After(now) {
-		s.cellModelNotFound.Delete(k)
-		return false
-	}
-	return true
+	cg := s.CellGateway()
+	return cg != nil && cg.IsModelNotFoundCooledDown(accountID, model, now)
 }

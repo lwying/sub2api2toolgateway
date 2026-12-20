@@ -133,3 +133,101 @@ func TestCapabilitySpecSingleAuthoritativeCopyAndCrossRepoByteParity(t *testing.
 		}
 	}
 }
+
+func TestValidateRequest_StrictSemanticOuterOptionSyntaxAndCaseParity(t *testing.T) {
+	rejectCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "uppercase_effort_HIGH",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"HIGH"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "padded_effort_high",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":" high "},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "empty_string_effort",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":""},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "non_string_effort",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":123},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "uppercase_thinking_type_ADAPTIVE",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"ADAPTIVE"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "padded_thinking_type_adaptive",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":" adaptive "},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "output_config_string_bad",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":"bad","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "output_config_array_bad",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":[],"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "output_config_unknown_key",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"high","unknown":1},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "output_config_structured_output_format",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":{"type":"json_schema","schema":{}}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "thinking_string_bad",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":"bad","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "thinking_array_bad",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":[],"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			raw := []byte(tc.body)
+			before := sha256.Sum256(raw)
+			err := ValidateRequest(raw, "claude-sonnet-5-5")
+			require.Equal(t, before, sha256.Sum256(raw), "ValidateRequest must never mutate input bytes")
+			require.Error(t, err, "expected strict rejection for %s: %s", tc.name, tc.body)
+		})
+	}
+
+	allowCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "null_output_config_and_thinking",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":null,"thinking":null,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "empty_output_config_object",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "null_effort_in_output_config",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":null},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "canonical_lowercase_adaptive_high",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			raw := []byte(tc.body)
+			before := sha256.Sum256(raw)
+			err := ValidateRequest(raw, "claude-sonnet-5-5")
+			require.Equal(t, before, sha256.Sum256(raw), "ValidateRequest must never mutate input bytes")
+			require.NoError(t, err, "expected allow for %s: %s", tc.name, tc.body)
+		})
+	}
+}

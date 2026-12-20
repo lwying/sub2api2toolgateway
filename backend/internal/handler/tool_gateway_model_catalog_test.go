@@ -728,4 +728,30 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 		require.Equal(t, []string{"low", "medium", "high", "max"}, claude.EffortLevelsForModel("claude-sonnet-4-6"))
 		require.Contains(t, claude.DefaultModelIDs(), "claude-sonnet-4-6")
 	})
+
+	t.Run("OBS-C1 strict outer JSON syntax and case parity rejects 400 pre-selection with zero Cell lease", func(t *testing.T) {
+		rejects := []struct {
+			name string
+			body string
+		}{
+			{"effort_uppercase_HIGH", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"HIGH"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"effort_padded_high", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":" high "},"messages":[{"role":"user","content":"hi"}]}`},
+			{"thinking_type_uppercase_ADAPTIVE", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"ADAPTIVE"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"thinking_type_padded_adaptive", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":" adaptive "},"messages":[{"role":"user","content":"hi"}]}`},
+			{"output_config_non_object_string", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":"bad","messages":[{"role":"user","content":"hi"}]}`},
+			{"output_config_non_object_array", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":[],"messages":[{"role":"user","content":"hi"}]}`},
+			{"output_config_unknown_key", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"high","unknown":1},"messages":[{"role":"user","content":"hi"}]}`},
+			{"output_config_format_key", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":{"type":"json_schema","schema":{}}},"messages":[{"role":"user","content":"hi"}]}`},
+			{"thinking_non_object_string", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":"bad","messages":[{"role":"user","content":"hi"}]}`},
+			{"thinking_non_object_array", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":[],"messages":[{"role":"user","content":"hi"}]}`},
+		}
+		for _, tc := range rejects {
+			t.Run(tc.name, func(t *testing.T) {
+				w, begins, upstream := runPost(t, "sess-obs-c1-"+tc.name, tc.body)
+				require.Equal(t, http.StatusBadRequest, w.Code, "%s: body=%s", tc.name, w.Body.String())
+				require.Zero(t, begins, "%s: must allocate 0 provisional Cell leases", tc.name)
+				require.Zero(t, upstream, "%s: must make 0 upstream calls", tc.name)
+			})
+		}
+	})
 }
