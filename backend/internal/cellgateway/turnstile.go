@@ -749,6 +749,26 @@ func (g *Gateway) executeMessagesOnLease(
 
 	stateless := post.New && post.SideRequest
 
+	headerBillingReceipt := func() *BillingReceipt {
+		billable := parseBillableUsageHeader(account, resp.Header)
+		if billable == nil || !billable.HasObservedTokens() {
+			return nil
+		}
+		return &BillingReceipt{
+			AccountID:        account.ID,
+			SessionID:        post.Key.ID,
+			RequestID:        resp.Header.Get("x-request-id"),
+			Model:            post.Model,
+			UpstreamModel:    post.Model,
+			ServiceTier:      requestedTier,
+			Stream:           req.Stream,
+			ClientDisconnect: clientCanceled(),
+			Duration:         time.Since(start),
+			Usage:            *billable,
+			UpstreamHeaders:  resp.Header,
+		}
+	}
+
 	if resp.StatusCode >= http.StatusMultipleChoices {
 		var cached404Body []byte
 		var cached404ReadErr error
@@ -842,22 +862,7 @@ func (g *Gateway) executeMessagesOnLease(
 			disposition = disp.LeaveFencedAmbiguous()
 		}
 
-		var partialReceipt *BillingReceipt
-		if billable := parseBillableUsageHeader(account, resp.Header); billable != nil && billable.HasObservedTokens() {
-			partialReceipt = &BillingReceipt{
-				AccountID:        account.ID,
-				SessionID:        post.Key.ID,
-				RequestID:        resp.Header.Get("x-request-id"),
-				Model:            post.Model,
-				UpstreamModel:    post.Model,
-				ServiceTier:      requestedTier,
-				Stream:           req.Stream,
-				ClientDisconnect: clientCanceled(),
-				Duration:         time.Since(start),
-				Usage:            *billable,
-				UpstreamHeaders:  resp.Header,
-			}
-		}
+		partialReceipt := headerBillingReceipt()
 
 		if clientCanceled() {
 			if cached404Body == nil {
@@ -879,22 +884,7 @@ func (g *Gateway) executeMessagesOnLease(
 	// 2xx Accepted response
 	accSeg, accErr := disp.Accept(cellCtx)
 	if accErr != nil {
-		var partialReceipt *BillingReceipt
-		if billable := parseBillableUsageHeader(account, resp.Header); billable != nil && billable.HasObservedTokens() {
-			partialReceipt = &BillingReceipt{
-				AccountID:        account.ID,
-				SessionID:        post.Key.ID,
-				RequestID:        resp.Header.Get("x-request-id"),
-				Model:            post.Model,
-				UpstreamModel:    post.Model,
-				ServiceTier:      requestedTier,
-				Stream:           req.Stream,
-				ClientDisconnect: clientCanceled(),
-				Duration:         time.Since(start),
-				Usage:            *billable,
-				UpstreamHeaders:  resp.Header,
-			}
-		}
+		partialReceipt := headerBillingReceipt()
 		if clientCanceled() {
 			if req.Hooks.OnClientDisconnectedPreHeader != nil {
 				req.Hooks.OnClientDisconnectedPreHeader()

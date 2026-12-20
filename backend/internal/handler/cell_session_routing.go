@@ -129,6 +129,76 @@ func (h *GatewayHandler) AllowOtherMessagesPlatform(c *gin.Context) bool {
 	return true
 }
 
+type cellSegmentInput struct {
+	apiKey             *service.APIKey
+	subject            middleware.AuthSubject
+	body               []byte
+	model              string
+	subpath            string
+	stream             bool
+	streamStarted      bool
+	countOnly          bool
+	tryInterceptWarmup func(*service.Account) bool
+}
+
+func (h *GatewayHandler) dispatchCellSegment(
+	c *gin.Context,
+	in cellSegmentInput,
+) (bool, *cellgateway.BillingReceipt, *service.Account, error) {
+	cg := h.turnstile()
+	if cg == nil || in.apiKey == nil || in.apiKey.GroupID == nil {
+		return false, nil, nil, nil
+	}
+
+	var selectedAccount *service.Account
+	hooks := h.gatewayService.BuildCellSegmentHooks(c, in.apiKey, service.CellSegmentCallbacks{
+		CheckAccountModeration: func(_ context.Context, accountID int64) bool {
+			return rejectSelectedAccountIfModerated(c, accountID, nil, h.anthropicSecurityAuditError)
+		},
+		TryInterceptWarmup: in.tryInterceptWarmup,
+		OnAccountSelected: func(account *service.Account) {
+			if account != nil {
+				setOpsSelectedAccount(c, account.ID, account.Platform)
+			}
+		},
+		OnClientDisconnectedPreHeader: func() {
+			failoverClientGone(c)
+		},
+		OnRoutingCapacityLimited: func() {
+			markOpsRoutingCapacityLimited(c)
+		},
+	}, &selectedAccount)
+
+	maxSwitches := 0
+	if !in.countOnly {
+		maxSwitches = h.maxAccountSwitches
+	}
+	segReq := cellgateway.SegmentRequest{
+		GroupID:            in.apiKey.GroupID,
+		UserID:             in.apiKey.UserID,
+		Path:               c.Request.URL.Path,
+		Subpath:            in.subpath,
+		RawQuery:           c.Request.URL.RawQuery,
+		ForceQuery:         c.Request.URL.ForceQuery,
+		ProtoMajor:         c.Request.ProtoMajor,
+		Header:             c.Request.Header,
+		Body:               in.body,
+		Model:              in.model,
+		Stream:             in.stream,
+		StreamStarted:      in.streamStarted,
+		CountOnly:          in.countOnly,
+		MaxAccountSwitches: maxSwitches,
+		Response:           c.Writer,
+		Hooks:              hooks,
+	}
+	if segReq.UserID <= 0 && in.subject.UserID > 0 {
+		segReq.UserID = in.subject.UserID
+	}
+
+	handled, receipt, err := cg.HandleSegment(c.Request.Context(), segReq)
+	return handled, receipt, selectedAccount, err
+}
+
 func (h *GatewayHandler) handleCellMessagesSegment(
 	c *gin.Context,
 	apiKey *service.APIKey,
@@ -141,17 +211,15 @@ func (h *GatewayHandler) handleCellMessagesSegment(
 	streamStarted bool,
 	subpathSuffix string,
 ) (bool, *cellgateway.BillingReceipt, *service.Account, error) {
-	cg := h.turnstile()
-	if cg == nil || apiKey == nil || apiKey.GroupID == nil {
-		return false, nil, nil, nil
-	}
-
-	var selectedAccount *service.Account
-	hooks := h.gatewayService.BuildCellSegmentHooks(c, apiKey, service.CellSegmentCallbacks{
-		CheckAccountModeration: func(_ context.Context, accountID int64) bool {
-			return rejectSelectedAccountIfModerated(c, accountID, nil, h.anthropicSecurityAuditError)
-		},
-		TryInterceptWarmup: func(account *service.Account) bool {
+	return h.dispatchCellSegment(c, cellSegmentInput{
+		apiKey:        apiKey,
+		subject:       subject,
+		body:          cellBody,
+		model:         reqModel,
+		subpath:       subpathSuffix,
+		stream:        reqStream,
+		streamStarted: streamStarted,
+		tryInterceptWarmup: func(account *service.Account) bool {
 			if account == nil || !account.IsInterceptWarmupEnabled() {
 				return false
 			}
@@ -166,43 +234,7 @@ func (h *GatewayHandler) handleCellMessagesSegment(
 			}
 			return true
 		},
-		OnAccountSelected: func(account *service.Account) {
-			if account != nil {
-				setOpsSelectedAccount(c, account.ID, account.Platform)
-			}
-		},
-		OnClientDisconnectedPreHeader: func() {
-			failoverClientGone(c)
-		},
-		OnRoutingCapacityLimited: func() {
-			markOpsRoutingCapacityLimited(c)
-		},
-	}, &selectedAccount)
-
-	segReq := cellgateway.SegmentRequest{
-		GroupID:            apiKey.GroupID,
-		UserID:             apiKey.UserID,
-		Path:               c.Request.URL.Path,
-		Subpath:            subpathSuffix,
-		RawQuery:           c.Request.URL.RawQuery,
-		ForceQuery:         c.Request.URL.ForceQuery,
-		ProtoMajor:         c.Request.ProtoMajor,
-		Header:             c.Request.Header,
-		Body:               cellBody,
-		Model:              reqModel,
-		Stream:             reqStream,
-		StreamStarted:      streamStarted,
-		CountOnly:          false,
-		MaxAccountSwitches: h.maxAccountSwitches,
-		Response:           c.Writer,
-		Hooks:              hooks,
-	}
-	if segReq.UserID <= 0 && subject.UserID > 0 {
-		segReq.UserID = subject.UserID
-	}
-
-	handled, receipt, err := cg.HandleSegment(c.Request.Context(), segReq)
-	return handled, receipt, selectedAccount, err
+	})
 }
 
 func (h *GatewayHandler) handleCellCountTokensSegment(
@@ -212,48 +244,13 @@ func (h *GatewayHandler) handleCellCountTokensSegment(
 	cellBody []byte,
 	reqModel string,
 ) (bool, error) {
-	cg := h.turnstile()
-	if cg == nil || apiKey == nil || apiKey.GroupID == nil {
-		return false, nil
-	}
-
-	var selectedAccount *service.Account
-	hooks := h.gatewayService.BuildCellSegmentHooks(c, apiKey, service.CellSegmentCallbacks{
-		CheckAccountModeration: func(_ context.Context, accountID int64) bool {
-			return rejectSelectedAccountIfModerated(c, accountID, nil, h.anthropicSecurityAuditError)
-		},
-		OnAccountSelected: func(account *service.Account) {
-			if account != nil {
-				setOpsSelectedAccount(c, account.ID, account.Platform)
-			}
-		},
-		OnClientDisconnectedPreHeader: func() {
-			failoverClientGone(c)
-		},
-		OnRoutingCapacityLimited: func() {
-			markOpsRoutingCapacityLimited(c)
-		},
-	}, &selectedAccount)
-
-	segReq := cellgateway.SegmentRequest{
-		GroupID:    apiKey.GroupID,
-		UserID:     apiKey.UserID,
-		Path:       c.Request.URL.Path,
-		RawQuery:   c.Request.URL.RawQuery,
-		ForceQuery: c.Request.URL.ForceQuery,
-		ProtoMajor: c.Request.ProtoMajor,
-		Header:     c.Request.Header,
-		Body:       cellBody,
-		Model:      reqModel,
-		CountOnly:  true,
-		Response:   c.Writer,
-		Hooks:      hooks,
-	}
-	if segReq.UserID <= 0 && subject.UserID > 0 {
-		segReq.UserID = subject.UserID
-	}
-
-	handled, _, err := cg.HandleSegment(c.Request.Context(), segReq)
+	handled, _, _, err := h.dispatchCellSegment(c, cellSegmentInput{
+		apiKey:    apiKey,
+		subject:   subject,
+		body:      cellBody,
+		model:     reqModel,
+		countOnly: true,
+	})
 	return handled, err
 }
 
