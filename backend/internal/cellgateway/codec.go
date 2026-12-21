@@ -22,6 +22,8 @@ import (
 const (
 	BillableUsageHeader              = "X-AGW-Billable-Usage"
 	billableUsageSSEPrefix           = ": agw-billable-usage "
+	turnTerminalSSEPrefix            = ": agw-turn-terminal "
+	turnTerminalSSEBare              = ": agw-turn-terminal"
 	SegmentOutcomeHeader             = "X-AGW-Segment-Outcome"
 	TurnTerminalHeader               = "X-AGW-Turn-Terminal"
 	IngressAuthRefusedHeader         = "X-AGW-Ingress-Auth-Refused"
@@ -911,6 +913,7 @@ type segmentSinkOutcome struct {
 	clientDisconnect    bool
 	wroteToClient       bool
 	turnTerminal        bool
+	agwTurnTerminal     bool
 	toolWait            bool
 	streamErrorWritten  bool
 	streamModelNotFound bool
@@ -1211,6 +1214,16 @@ func (g *Gateway) relayStreamingResponse(
 				if parsed := normalizeBillableUsage(account, ParseBillableUsage(after)); parsed != nil {
 					agwBillable = parsed
 				}
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if after, hasPrefix := strings.CutPrefix(line, turnTerminalSSEPrefix); hasPrefix {
+				out.agwTurnTerminal = strings.TrimSpace(after) == "true"
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if line == turnTerminalSSEBare {
+				out.agwTurnTerminal = false
 				skipBlankAfterAGWComment = true
 				continue
 			}

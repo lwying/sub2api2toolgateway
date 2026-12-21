@@ -953,8 +953,16 @@ func (g *Gateway) executeMessagesOnLease(
 		g.markModelNotFoundWithCallback(req, account.ID, post.Model)
 	}
 
+	subScopeTurnTerminal := post.SubScope && (turnTerminal || sinkOut.agwTurnTerminal)
+
 	var disposition LeaseDisposition
 	switch {
+	case relayErr == nil && subScopeTurnTerminal:
+		d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
+		if tErr != nil {
+			slog.Warn("cell_terminal_hold_release_failed", "account_id", account.ID)
+		}
+		disposition = d
 	case relayErr == nil && sinkOut.toolWait:
 		d, tErr := accSeg.CompleteToolWait(cellCtx)
 		if tErr != nil {
