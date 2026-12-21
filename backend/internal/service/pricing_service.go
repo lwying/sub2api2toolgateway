@@ -182,6 +182,12 @@ var (
 		CacheReadInputTokenCost: 0.1e-6,
 		LiteLLMProvider:         "anthropic", Mode: "chat", SupportsPromptCaching: true,
 	}
+	claudeSonnet5FallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken: 2e-6, OutputCostPerToken: 10e-6,
+		CacheCreationInputTokenCost: 2.5e-6, CacheCreationInputTokenCostAbove1hr: 4e-6,
+		CacheReadInputTokenCost: 0.1e-6,
+		LiteLLMProvider:         "anthropic", Mode: "chat", SupportsPromptCaching: true,
+	}
 	claudeHaiku55FallbackPricing = &LiteLLMModelPricing{
 		InputCostPerToken: 1e-7, OutputCostPerToken: 5e-7,
 		CacheCreationInputTokenCost: 1.25e-7, CacheCreationInputTokenCostAbove1hr: 2e-7,
@@ -1387,23 +1393,31 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 }
 
 func (s *PricingService) buildModelLookupCandidates(modelLower string) []string {
+	effective := claude.StripLongContextSuffix(modelLower)
 	rawCandidates := []string{
-		modelLower,
-		strings.TrimPrefix(modelLower, "models/"),
-		lastSegment(modelLower),
-		lastSegment(strings.TrimPrefix(modelLower, "models/")),
+		effective,
+		strings.TrimPrefix(effective, "models/"),
+		lastSegment(effective),
+		lastSegment(strings.TrimPrefix(effective, "models/")),
 	}
-	normalized := normalizeModelNameForPricing(modelLower)
+	normalized := normalizeModelNameForPricing(effective)
 
 	// A tier-specific entry should take precedence when the pricing catalog gains
 	// one later. Antigravity's Gemini thinking tiers share the base rate,
 	// so the normalized base remains the fallback after the exact aliases.
 	candidates := rawCandidates
-	if isAntigravityThinkingTierAlias(lastSegment(modelLower)) {
+	if isAntigravityThinkingTierAlias(lastSegment(effective)) {
 		candidates = append(candidates, normalized)
 	} else {
 		// Prefer canonical model names for all other aliases (including models/xxx).
 		candidates = append([]string{normalized}, candidates...)
+	}
+	// Deterministic Claude canonicalization (Bedrock, dotted minor, multi-segment,
+	// Vertex @YYYYMMDD, -thinking, [1m]) comes after literal/normalized forms so
+	// explicit catalog keys always win first while canonical Claude IDs still
+	// identify deterministically with zero family guessing.
+	if canonicalClaude := claude.CanonicalModelID(modelLower); canonicalClaude != "" {
+		candidates = append(candidates, canonicalClaude)
 	}
 
 	seen := make(map[string]struct{}, len(candidates))
@@ -1443,6 +1457,7 @@ func normalizeModelNameForPricing(model string) string {
 	}
 
 	model = strings.TrimLeft(model, "/")
+	model = claude.StripLongContextSuffix(model)
 	if canonical := canonicalizeOpenAIModelAliasSpelling(model); canonical != "" {
 		if canonical == "gpt-6" {
 			return "gpt-6-astra"
@@ -1539,7 +1554,7 @@ func isBedrockVersionSegment(part string) bool {
 
 // matchByModelFamily 基于模型系列匹配
 func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
-	model = normalizeAntigravityClaudeTierAlias(model)
+	model = normalizeAntigravityClaudeTierAlias(claude.StripLongContextSuffix(model))
 	var claude52Model string
 	switch {
 	case claude.IsFable52(model):
@@ -1564,6 +1579,12 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 			return pricing
 		}
 		return claudeSonnet55FallbackPricing
+	}
+	if claude.IsSonnet5(model) {
+		if pricing, ok := s.pricingData["claude-sonnet-5"]; ok {
+			return pricing
+		}
+		return claudeSonnet5FallbackPricing
 	}
 	if claude.IsHaiku55(model) {
 		if pricing, ok := s.pricingData["claude-haiku-5-5"]; ok {

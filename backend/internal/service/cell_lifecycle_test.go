@@ -636,3 +636,154 @@ func TestCellConnectionRejectsMissingProxyAndEmptySSE(t *testing.T) {
 		})
 	}
 }
+
+func TestCellContinuationTerminalRateLimitReleasesHold(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		groupID      int64 = 920
+		startBody          = `{"model":"claude-sonnet-5-5","stream":false,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read a.txt"}]}`
+		contBody           = `{"model":"claude-sonnet-5-5","stream":false,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read a.txt"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"a.txt"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}]}`
+		toolUseReply       = `{"id":"msg_tool","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"a.txt"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}`
+	)
+
+	t.Run("continuation 429 with accepted + X-AGW-Turn-Terminal releases run_holds and strips X-AGW headers", func(t *testing.T) {
+		a := lifecycleTestAccount()
+		a.ID = 921
+		a.Priority = 1
+		a.Credentials["api_key"] = "cell-a-key"
+		a.Extra["auth_mode"] = "env"
+		b := lifecycleTestAccount()
+		b.ID = 922
+		b.Priority = 2
+		b.Credentials["api_key"] = "cell-b-key"
+		b.Extra["cell_id"] = "cell-02"
+		b.Extra["auth_mode"] = "env"
+
+		grp := &Group{ID: groupID, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		ledger := newServiceTestMemLedger(t, grp, a, b)
+
+		var seenKeys []string
+		step := 0
+		s := &GatewayService{
+			cfg: &config.Config{},
+			httpUpstream: funcHTTPUpstream{fn: func(req *http.Request) (*http.Response, error) {
+				seenKeys = append(seenKeys, req.Header.Get("X-Api-Key"))
+				step++
+				if step == 1 {
+					h1 := make(http.Header)
+					h1.Set("Content-Type", "application/json")
+					h1.Set("X-AGW-Segment-Outcome", "accepted")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     h1,
+						Body:       io.NopCloser(strings.NewReader(toolUseReply)),
+					}, nil
+				}
+				h2 := make(http.Header)
+				h2.Set("Content-Type", "application/json")
+				h2.Set("Retry-After", "25")
+				h2.Set("X-AGW-Segment-Outcome", "accepted")
+				h2.Set("X-AGW-Turn-Terminal", "true")
+				h2.Set("X-AGW-Billable-Usage", `{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}`)
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     h2,
+					Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"rate_limit_error","message":"upstream_rate_limited"}}`)),
+				}, nil
+			}},
+		}
+		wireServiceTestTurnstile(s, ledger, a, b)
+
+		apiKey := &APIKey{ID: 1, UserID: 1, GroupID: new(groupID), Group: grp}
+
+		// 1. Start turn -> tool_use leaves an active tool_wait run_hold on cell A.
+		w1 := httptest.NewRecorder()
+		c1, _ := gin.CreateTestContext(w1)
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c1.Request.Header.Set(claudeCodeSessionHeader, "sess-cont-429-terminal")
+		handled, _, _, err := runServiceTurnstile(t.Context(), s, c1, apiKey, []byte(startBody), "claude-sonnet-5-5", false, false, 1)
+		require.True(t, handled)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, w1.Code)
+		exists, provisional, _, _, _, _ := ledger.InspectHoldView(a.ID, "sess-cont-429-terminal")
+		require.True(t, exists, "tool_use turn must hold session slot")
+		require.False(t, provisional)
+
+		// 2. Continuation receives 429 + accepted + X-AGW-Turn-Terminal: true -> sanitized 429, zero X-AGW-* headers, run_holds released immediately.
+		w2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(w2)
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c2.Request.Header.Set(claudeCodeSessionHeader, "sess-cont-429-terminal")
+		handled, billingResult, _, err := runServiceTurnstile(t.Context(), s, c2, apiKey, []byte(contBody), "claude-sonnet-5-5", false, false, 1)
+		require.True(t, handled)
+		require.NoError(t, err)
+		require.Nil(t, billingResult, "zero billable replay header must not double-bill")
+		require.Equal(t, []string{"cell-a-key", "cell-a-key"}, seenKeys, "bound continuation must stay on cell A without failover")
+		require.Equal(t, http.StatusTooManyRequests, w2.Code)
+		require.Contains(t, w2.Body.String(), `"rate_limit_error"`)
+		require.Equal(t, "25", w2.Header().Get("Retry-After"))
+		for name := range w2.Header() {
+			require.False(t, strings.HasPrefix(strings.ToLower(name), "x-agw-"), "must strip internal header %s", name)
+		}
+		exists, _, _, _, _, _ = ledger.InspectHoldView(a.ID, "sess-cont-429-terminal")
+		require.False(t, exists, "terminal continuation 429 must immediately release run_holds")
+		require.Zero(t, ledger.TotalActiveHolds())
+		require.Zero(t, ledger.TotalActivePosts())
+	})
+
+	t.Run("negative control: continuation 409 without X-AGW-Turn-Terminal retains active run_hold", func(t *testing.T) {
+		a := lifecycleTestAccount()
+		a.ID = 923
+		a.Credentials["api_key"] = "cell-a-key"
+		a.Extra["auth_mode"] = "env"
+		grp := &Group{ID: groupID, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		ledger := newServiceTestMemLedger(t, grp, a)
+
+		step := 0
+		s := &GatewayService{
+			cfg: &config.Config{},
+			httpUpstream: funcHTTPUpstream{fn: func(req *http.Request) (*http.Response, error) {
+				step++
+				if step == 1 {
+					h1 := make(http.Header)
+					h1.Set("Content-Type", "application/json")
+					h1.Set("X-AGW-Segment-Outcome", "accepted")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     h1,
+						Body:       io.NopCloser(strings.NewReader(toolUseReply)),
+					}, nil
+				}
+				h2 := make(http.Header)
+				h2.Set("Content-Type", "application/json")
+				h2.Set("X-AGW-Segment-Outcome", "accepted")
+				return &http.Response{
+					StatusCode: http.StatusConflict,
+					Header:     h2,
+					Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"turn_interrupted"}}`)),
+				}, nil
+			}},
+		}
+		wireServiceTestTurnstile(s, ledger, a)
+		apiKey := &APIKey{ID: 1, UserID: 1, GroupID: new(groupID), Group: grp}
+
+		w1 := httptest.NewRecorder()
+		c1, _ := gin.CreateTestContext(w1)
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c1.Request.Header.Set(claudeCodeSessionHeader, "sess-cont-409-retain")
+		handled, _, _, err := runServiceTurnstile(t.Context(), s, c1, apiKey, []byte(startBody), "claude-sonnet-5-5", false, false, 1)
+		require.True(t, handled)
+		require.NoError(t, err)
+
+		w2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(w2)
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c2.Request.Header.Set(claudeCodeSessionHeader, "sess-cont-409-retain")
+		handled, _, _, err = runServiceTurnstile(t.Context(), s, c2, apiKey, []byte(contBody), "claude-sonnet-5-5", false, false, 1)
+		require.True(t, handled)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusConflict, w2.Code)
+		exists, _, _, _, _, _ := ledger.InspectHoldView(a.ID, "sess-cont-409-retain")
+		require.True(t, exists, "non-terminal 409 without X-AGW-Turn-Terminal must retain active run_hold")
+	})
+}

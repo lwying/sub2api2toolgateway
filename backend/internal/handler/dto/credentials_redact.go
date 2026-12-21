@@ -1,7 +1,11 @@
 // Package dto provides data transfer objects for HTTP handlers.
 package dto
 
-import "github.com/Wei-Shaw/sub2api/internal/service"
+import (
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
 
 // RedactCredentials 复制一份 in，剥离 service.SensitiveCredentialKeys 列出的所有敏感子键，
 // 并产出一个 has_<key> 状态 map 表示哪些敏感键存在且非零值。
@@ -14,7 +18,16 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 	}
 	out = make(map[string]any, len(in))
 	for k, v := range in {
-		if k == "node_control_token" || k == "cell_key_ciphertext" || k == "cell_target_digest" || k == "cell_key_sha256" {
+		if k == "cell_key_ciphertext" {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				if status == nil {
+					status = make(map[string]bool, 4)
+				}
+				status["has_api_key"] = true
+			}
+			continue
+		}
+		if k == "node_control_token" || k == "cell_target_digest" || k == "cell_key_sha256" {
 			continue
 		}
 		if service.IsSensitiveCredentialKey(k) {

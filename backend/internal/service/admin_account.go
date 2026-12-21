@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,97 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/secretbox"
 )
+
+// reconcileToolGatewayCredentials keeps sealed ToolGateway cell credentials consistent
+// across admin updates:
+//   - Blank/whitespace incoming api_key is treated as omitted so PostgreSQL key-existence
+//     checks (NOT credentials ? 'api_key') and cell_admitted stay intact.
+//   - Explicit non-empty incoming api_key re-seals into cell_key_ciphertext + cell_key_sha256
+//   - cell_target_digest when an encryption key is configured, or stores plaintext api_key
+//     and removes stale sealed keys when no encryption key is configured.
+//   - Changing base_url with blank api_key on a sealed account decrypts the stored key and
+//     recomputes cell_target_digest so ResolveCellAPIKey continues to match the new origin.
+func reconcileToolGatewayCredentials(existing, incoming, merged map[string]any, account *Account, cfg *config.Config) (map[string]any, error) {
+	if merged == nil {
+		return nil, nil
+	}
+	existingCipher, _ := existing["cell_key_ciphertext"].(string)
+	existingCipher = strings.TrimSpace(existingCipher)
+	existingPlain, _ := existing["api_key"].(string)
+	existingPlain = strings.TrimSpace(existingPlain)
+	existingBaseURL, _ := existing["base_url"].(string)
+	existingBaseURL = strings.TrimSpace(existingBaseURL)
+
+	rawIncomingKey, hasIncomingKey := incoming["api_key"]
+	incomingKey := ""
+	if s, ok := rawIncomingKey.(string); ok {
+		incomingKey = strings.TrimSpace(s)
+	}
+
+	// Blank/whitespace api_key is treated as omitted (never write "api_key": "").
+	if hasIncomingKey && incomingKey == "" {
+		if existingPlain != "" {
+			merged["api_key"] = existing["api_key"]
+		} else {
+			delete(merged, "api_key")
+		}
+	}
+
+	if existingCipher == "" {
+		return merged, nil
+	}
+
+	mergedBaseURL, _ := merged["base_url"].(string)
+	mergedBaseURL = strings.TrimSpace(mergedBaseURL)
+	cellID := ""
+	if account != nil && account.Extra != nil {
+		cellID, _ = account.Extra["cell_id"].(string)
+		cellID = strings.TrimSpace(cellID)
+	}
+
+	if incomingKey != "" {
+		if cfg != nil && cfg.Totp.EncryptionKeyConfigured {
+			box, err := secretbox.New(cfg.Totp.EncryptionKey)
+			if err != nil {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE", "persistent encryption key unavailable")
+			}
+			encrypted, err := box.Encrypt(incomingKey)
+			if err != nil {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE", "failed to seal cell api key")
+			}
+			sum := sha256.Sum256([]byte(incomingKey))
+			delete(merged, "api_key")
+			merged["cell_key_ciphertext"] = encrypted
+			merged["cell_key_sha256"] = hex.EncodeToString(sum[:])
+			merged["cell_target_digest"] = cellgateway.ComputeTargetDigestHex(mergedBaseURL, cellID, incomingKey)
+		} else {
+			merged["api_key"] = incomingKey
+			delete(merged, "cell_key_ciphertext")
+			delete(merged, "cell_key_sha256")
+			delete(merged, "cell_target_digest")
+		}
+		return merged, nil
+	}
+
+	if mergedBaseURL != existingBaseURL {
+		if cfg == nil || !cfg.Totp.EncryptionKeyConfigured {
+			return nil, infraerrors.New(http.StatusServiceUnavailable, "TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE", "persistent encryption key required to update base_url on sealed ToolGateway account")
+		}
+		box, err := secretbox.New(cfg.Totp.EncryptionKey)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusServiceUnavailable, "TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE", "persistent encryption key unavailable")
+		}
+		decrypted, err := box.Decrypt(existingCipher)
+		if err != nil || decrypted == "" {
+			return nil, infraerrors.New(http.StatusServiceUnavailable, "TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE", "failed to decrypt sealed cell api key")
+		}
+		merged["cell_target_digest"] = cellgateway.ComputeTargetDigestHex(mergedBaseURL, cellID, decrypted)
+	}
+
+	return merged, nil
+}
 
 // Account management implementations
 func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error) {
@@ -715,7 +806,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	} else if len(input.Credentials) > 0 {
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
-		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		existingCredentials := account.Credentials
+		account.Credentials = MergePreservingSensitiveCreds(existingCredentials, input.Credentials)
+		if account.IsToolGateway() {
+			reconciled, rerr := reconcileToolGatewayCredentials(existingCredentials, input.Credentials, account.Credentials, account, s.cfg)
+			if rerr != nil {
+				return nil, rerr
+			}
+			account.Credentials = reconciled
+		}
 		// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
 		if err := NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
 			return nil, err

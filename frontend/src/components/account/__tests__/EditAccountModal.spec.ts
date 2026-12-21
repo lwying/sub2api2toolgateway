@@ -7,16 +7,17 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, showErrorMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
+  showErrorMock: vi.fn(),
   authIsSimpleMode: { value: true }
 }))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError: showErrorMock,
     showSuccess: vi.fn(),
     showInfo: vi.fn()
   })
@@ -1903,6 +1904,94 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).not.toHaveBeenCalled()
+  })
+
+  it('allows saving synced ToolGateway Cell account with blank api_key when credentials_status.has_api_key is true', async () => {
+    const account = buildAccount()
+    account.platform = 'anthropic'
+    account.type = 'apikey'
+    account.credentials = {
+      base_url: 'https://node.example'
+    }
+    account.credentials_status = { has_api_key: true }
+    account.extra = {
+      tool_gateway_mode: true,
+      node_id: 'node-1',
+      cell_id: 'cell-01'
+    }
+    updateAccountMock.mockReset()
+    showErrorMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(showErrorMock).not.toHaveBeenCalled()
+    const sentCreds = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    expect(sentCreds).not.toHaveProperty('api_key')
+    expect(sentCreds).not.toHaveProperty('cell_key_ciphertext')
+    wrapper.unmount()
+  })
+
+  it('blocks saving synced ToolGateway Cell account with blank api_key when credentials_status.has_api_key is false', async () => {
+    const account = buildAccount()
+    account.platform = 'anthropic'
+    account.type = 'apikey'
+    account.credentials = {
+      base_url: 'https://node.example'
+    }
+    account.credentials_status = { has_api_key: false }
+    account.extra = {
+      tool_gateway_mode: true,
+      node_id: 'node-1',
+      cell_id: 'cell-01'
+    }
+    updateAccountMock.mockReset()
+    showErrorMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.apiKeyIsRequired')
+    wrapper.unmount()
+  })
+
+  it('submits explicit new api_key for synced ToolGateway Cell account', async () => {
+    const account = buildAccount()
+    account.platform = 'anthropic'
+    account.type = 'apikey'
+    account.credentials = {
+      base_url: 'https://node.example'
+    }
+    account.credentials_status = { has_api_key: true }
+    account.extra = {
+      tool_gateway_mode: true,
+      node_id: 'node-1',
+      cell_id: 'cell-01'
+    }
+    updateAccountMock.mockReset()
+    showErrorMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    await wrapper.get('input[type="password"]').setValue('  sk-new-cell-key  ')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(showErrorMock).not.toHaveBeenCalled()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.api_key).toBe('sk-new-cell-key')
+    wrapper.unmount()
   })
 
   it('allows saving Vertex SA account when backend redacted service_account_json but credentials_status reports it exists', async () => {

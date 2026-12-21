@@ -437,6 +437,15 @@ func (s *BillingService) initFallbackPricing() {
 		CacheCreation1hPrice:       4e-6,
 		SupportsCacheBreakdown:     true,
 	}
+	s.fallbackPrices["claude-sonnet-5"] = &ModelPricing{
+		InputPricePerToken:         2e-6,
+		OutputPricePerToken:        10e-6,
+		CacheCreationPricePerToken: 2.5e-6,
+		CacheReadPricePerToken:     0.1e-6,
+		CacheCreation5mPrice:       2.5e-6,
+		CacheCreation1hPrice:       4e-6,
+		SupportsCacheBreakdown:     true,
+	}
 	// Claude Haiku 5.5（2026-10-07，$0.10/$0.50，prompt 超 100k tokens 整单 5x）。
 	// 长文本阶梯与目录 *_above_100k_tokens 绝对价同口径，缺目录时回退也不丢阶梯。
 	s.fallbackPrices["claude-haiku-5-5"] = &ModelPricing{
@@ -1220,7 +1229,7 @@ func (s *BillingService) initFallbackPricing() {
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
-	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
+	modelLower := normalizeAntigravityClaudeTierAlias(claude.StripLongContextSuffix(strings.ToLower(strings.TrimSpace(model))))
 	if isGPTImage26Model(modelLower) {
 		p := openAIGPTImage25FallbackPricing
 		return &ModelPricing{
@@ -1251,6 +1260,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	if claude.IsSonnet55(modelLower) {
 		return s.fallbackPrices["claude-sonnet-5-5"]
+	}
+	if claude.IsSonnet5(modelLower) {
+		return s.fallbackPrices["claude-sonnet-5"]
 	}
 	if claude.IsHaiku55(modelLower) {
 		return s.fallbackPrices["claude-haiku-5-5"]
@@ -1287,7 +1299,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return s.fallbackPrices["claude-3-haiku"]
 	}
 	// Claude 未知型号统一回退到 Sonnet，避免计费中断。
-	if strings.Contains(modelLower, "claude") {
+	// 仅对叶子模型名归属 Claude 命名空间的型号兜底，避免 claude/kimi-k3[1m] 或
+	// claude-forged/gpt-5.4[1m] 这类非 Claude 叶子模型误入 Claude 兜底价。
+	if claude.IsNamespaceModel(modelLower) || lastSegment(modelLower) == "claude" {
 		return s.fallbackPrices["claude-sonnet-4"]
 	}
 	if strings.Contains(modelLower, "gemini-3.1-pro") || strings.Contains(modelLower, "gemini-3-1-pro") {
@@ -1617,6 +1631,26 @@ func isGrokMediaFamilyModel(native string) bool {
 // 与 GetModelPricing 的关键区别：本函数拒绝按子串猜系列的兜底。GetModelPricing 会
 // 让任意含 "haiku"/"opus"/"claude" 的名字（哪怕是不存在的型号）落到 getFallbackPricing
 // 的系列兜底价上，因此凡是模型名来自外部、且"能查到价"会直接影响计费金额的场景
+func (s *BillingService) lookupIdentifiedFallbackPricing(model string) *ModelPricing {
+	if pricing, ok := s.fallbackPrices[model]; ok {
+		return pricing
+	}
+	canonical := claude.CanonicalModelID(model)
+	if canonical == "" {
+		return nil
+	}
+	if pricing, ok := s.fallbackPrices[canonical]; ok {
+		return pricing
+	}
+	if strings.HasPrefix(canonical, "claude-opus-4-") && len(canonical) == len("claude-opus-4-8") {
+		dotted := "claude-opus-4." + canonical[len("claude-opus-4-"):]
+		if pricing, ok := s.fallbackPrices[dotted]; ok {
+			return pricing
+		}
+	}
+	return nil
+}
+
 // （如按上游响应自报模型计费），都必须用本函数而不是 GetModelPricing 做准入判断。
 func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
 	if s == nil {
@@ -1632,8 +1666,7 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
 			return true
 		}
 	}
-	pricing, ok := s.fallbackPrices[model]
-	return ok && pricing != nil
+	return s.lookupIdentifiedFallbackPricing(model) != nil
 }
 
 // HasIdentifiedPositiveTokenPricing 判断模型是否在价格表中能被确定性识别且具备正 token 单价。
@@ -1652,8 +1685,8 @@ func (s *BillingService) HasIdentifiedPositiveTokenPricing(model string) bool {
 			return pricing.InputCostPerToken > 0 || pricing.OutputCostPerToken > 0
 		}
 	}
-	pricing, ok := s.fallbackPrices[model]
-	return ok && pricing != nil && (pricing.InputPricePerToken > 0 || pricing.OutputPricePerToken > 0)
+	pricing := s.lookupIdentifiedFallbackPricing(model)
+	return pricing != nil && (pricing.InputPricePerToken > 0 || pricing.OutputPricePerToken > 0)
 }
 
 // GetModelPricing 获取模型价格配置
@@ -1766,7 +1799,7 @@ func (s *BillingService) getModelPricingAtOnce(model string, pricingAt time.Time
 	// 2. 使用硬编码回退价格
 	var fallback *ModelPricing
 	if identifiedOnly {
-		fallback = s.fallbackPrices[model]
+		fallback = s.lookupIdentifiedFallbackPricing(model)
 	} else {
 		fallback = s.getFallbackPricing(model)
 	}

@@ -288,6 +288,23 @@ func TestEstimateGrokCountTokens_AnthropicRequests(t *testing.T) {
 			name: "empty conversation uses positive minimum",
 			body: `{"model":"grok-4","messages":[]}`,
 		},
+		{
+			name: "desktop 2.1.353 claude 1m with adaptive thinking effort context_management metadata and server web_search",
+			body: `{
+				"model":"claude-opus-5-5[1m]",
+				"thinking":{"type":"adaptive"},
+				"output_config":{"effort":"high"},
+				"tool_choice":{"type":"auto"},
+				"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]},
+				"metadata":{"user_id":"user_desktop_21353"},
+				"system":[{"type":"text","text":"You are Claude Desktop.","cache_control":{"type":"ephemeral"}}],
+				"tools":[
+					{"type":"web_search_20250305","name":"web_search","max_uses":8},
+					{"name":"read_file","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}
+				],
+				"messages":[{"role":"user","content":"Open context popover"}]
+			}`,
+		},
 	}
 
 	for _, tt := range cases {

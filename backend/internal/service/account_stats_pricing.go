@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
 
 // resolveAccountStatsCost 计算账号统计定价费用。
@@ -159,33 +161,56 @@ func matchAccountStatsRule(rule *AccountStatsPricingRule, accountID, groupID int
 }
 
 // findPricingForModel 在定价列表中查找匹配的模型定价。
-// 先精确匹配，再通配符匹配（按配置顺序，先匹配先使用）。
+// 先精确匹配（字面优先，其次 Claude 专属剥 [1m]），再通配符匹配（按配置顺序，先匹配先使用）。
 func findPricingForModel(pricingList []ChannelModelPricing, platform, modelLower string) *ChannelModelPricing {
-	// 精确匹配优先
+	if p := findExactPricingForModel(pricingList, platform, modelLower); p != nil {
+		return p
+	}
+	stripped := claude.StripLongContextSuffix(modelLower)
+	if stripped != modelLower {
+		if p := findExactPricingForModel(pricingList, platform, stripped); p != nil {
+			return p
+		}
+	}
+	if p := findWildcardPricingForModel(pricingList, platform, modelLower); p != nil {
+		return p
+	}
+	if stripped != modelLower {
+		return findWildcardPricingForModel(pricingList, platform, stripped)
+	}
+	return nil
+}
+
+func findExactPricingForModel(pricingList []ChannelModelPricing, platform, model string) *ChannelModelPricing {
+	target := normalizeChannelPricingModelName(model)
 	for i := range pricingList {
 		p := &pricingList[i]
 		if !isPlatformMatch(platform, p.Platform) {
 			continue
 		}
 		for _, m := range p.Models {
-			if strings.ToLower(m) == modelLower {
+			if normalizeChannelPricingModelName(m) == target {
 				return p
 			}
 		}
 	}
-	// 通配符匹配：按配置顺序，先匹配先使用
+	return nil
+}
+
+func findWildcardPricingForModel(pricingList []ChannelModelPricing, platform, model string) *ChannelModelPricing {
+	target := normalizeChannelPricingModelName(model)
 	for i := range pricingList {
 		p := &pricingList[i]
 		if !isPlatformMatch(platform, p.Platform) {
 			continue
 		}
 		for _, m := range p.Models {
-			ml := strings.ToLower(m)
+			ml := normalizeChannelPricingModelName(m)
 			if !strings.HasSuffix(ml, "*") {
 				continue
 			}
 			prefix := strings.TrimSuffix(ml, "*")
-			if strings.HasPrefix(modelLower, prefix) {
+			if strings.HasPrefix(target, prefix) {
 				return p
 			}
 		}

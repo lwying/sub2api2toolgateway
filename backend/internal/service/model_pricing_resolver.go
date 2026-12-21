@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"maps"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
 
 // PricingSource 定价来源标识
@@ -165,8 +167,25 @@ func matchGroupModelPricing(group *Group, model string) *ChannelModelPricing {
 	if group == nil {
 		return nil
 	}
-	if cp := matchGroupModelPricingOnce(group, model); cp != nil {
+	// Exact literal first, then exact Claude-stripped [1m] (so an exact base card
+	// wins over a broad "claude-*" wildcard while explicit "[1m]" cards still win),
+	// followed by wildcard literal and wildcard Claude-stripped.
+	if cp := matchGroupModelPricingExact(group, model); cp != nil {
 		return cp
+	}
+	claudeStripped := claude.StripLongContextSuffix(model)
+	if claudeStripped != model {
+		if cp := matchGroupModelPricingExact(group, claudeStripped); cp != nil {
+			return cp
+		}
+	}
+	if cp := matchGroupModelPricingWildcard(group, model); cp != nil {
+		return cp
+	}
+	if claudeStripped != model {
+		if cp := matchGroupModelPricingWildcard(group, claudeStripped); cp != nil {
+			return cp
+		}
 	}
 	// 字面名（含 ":tag"）未命中时按剥 tag 名再跑一轮。通配 "prefix*" 本就能
 	// 前缀命中带 tag 名，仅 exact 需要补；字面优先，配置名本身带 tag（如
@@ -177,24 +196,40 @@ func matchGroupModelPricing(group *Group, model string) *ChannelModelPricing {
 	return nil
 }
 
-func matchGroupModelPricingOnce(group *Group, model string) *ChannelModelPricing {
+func matchGroupModelPricingExact(group *Group, model string) *ChannelModelPricing {
 	model = normalizeChannelPricingModelName(model)
-	var wildcard *ChannelModelPricing
+	for i := range group.ModelPricing {
+		entry := &group.ModelPricing[i]
+		for _, pattern := range entry.Models {
+			if normalizeChannelPricingModelName(pattern) == model {
+				cp := entry.Clone()
+				return &cp
+			}
+		}
+	}
+	return nil
+}
+
+func matchGroupModelPricingWildcard(group *Group, model string) *ChannelModelPricing {
+	model = normalizeChannelPricingModelName(model)
 	for i := range group.ModelPricing {
 		entry := &group.ModelPricing[i]
 		for _, pattern := range entry.Models {
 			normalized := normalizeChannelPricingModelName(pattern)
-			if normalized == model {
+			if strings.HasSuffix(normalized, "*") && strings.HasPrefix(model, strings.TrimSuffix(normalized, "*")) {
 				cp := entry.Clone()
 				return &cp
 			}
-			if strings.HasSuffix(normalized, "*") && strings.HasPrefix(model, strings.TrimSuffix(normalized, "*")) && wildcard == nil {
-				cp := entry.Clone()
-				wildcard = &cp
-			}
 		}
 	}
-	return wildcard
+	return nil
+}
+
+func matchGroupModelPricingOnce(group *Group, model string) *ChannelModelPricing {
+	if cp := matchGroupModelPricingExact(group, model); cp != nil {
+		return cp
+	}
+	return matchGroupModelPricingWildcard(group, model)
 }
 
 // resolveBasePricing 从 LiteLLM 或 Fallback 获取基础定价
@@ -230,7 +265,14 @@ func (r *ModelPricingResolver) lookupChannelPricingNormalized(ctx context.Contex
 	if pricing := r.channelService.GetChannelModelPricing(ctx, groupID, model); pricing != nil {
 		return pricing
 	}
-	// 第二级：OpenAI/Codex 归一重试（issue #5256，行为不变）。
+	// 第二级：Claude 专属剥尾部 [1m]/[1M] 重试（ToolGateway 字节保真流量保留 [1m]，
+	// 渠道定价常配基名；字面优先，非 Claude 模型 StripLongContextSuffix 为 no-op）。
+	if claudeStripped := claude.StripLongContextSuffix(model); claudeStripped != model {
+		if pricing := r.channelService.GetChannelModelPricing(ctx, groupID, claudeStripped); pricing != nil {
+			return pricing
+		}
+	}
+	// 第三级：OpenAI/Codex 归一重试（issue #5256，行为不变）。
 	normalized := normalizeKnownOpenAICodexModel(model)
 	if normalized != "" && !strings.EqualFold(normalized, strings.TrimSpace(model)) {
 		if pricing := r.channelService.GetChannelModelPricing(ctx, groupID, normalized); pricing != nil {

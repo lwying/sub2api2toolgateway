@@ -249,6 +249,7 @@ func TestAccountHandlerListAndGetByIDCellAdmitted(t *testing.T) {
 			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.NotContains(t, rec.Body.String(), "secret-ciphertext-must-not-leak")
+			require.NotContains(t, rec.Body.String(), "cell_key_ciphertext")
 			require.NotContains(t, rec.Body.String(), "plaintext-secret-must-not-leak")
 			require.NotContains(t, rec.Body.String(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 
@@ -269,6 +270,9 @@ func TestAccountHandlerListAndGetByIDCellAdmitted(t *testing.T) {
 			val101, has101 := byID[101]["cell_admitted"]
 			require.True(t, has101)
 			require.Equal(t, true, val101)
+			status101, ok := byID[101]["credentials_status"].(map[string]any)
+			require.True(t, ok, "sealed ToolGateway account must report credentials_status")
+			require.Equal(t, true, status101["has_api_key"], "sealed ToolGateway account with non-empty cell_key_ciphertext must report has_api_key=true")
 
 			val102, has102 := byID[102]["cell_admitted"]
 			require.True(t, has102)
@@ -311,6 +315,13 @@ func TestAccountHandlerListAndGetByIDCellAdmitted(t *testing.T) {
 			require.Equal(t, tc.present, has)
 			if tc.present {
 				require.Equal(t, tc.want, got)
+			}
+			if tc.id == "101" {
+				require.NotContains(t, rec.Body.String(), "cell_key_ciphertext")
+				require.NotContains(t, rec.Body.String(), "secret-ciphertext-must-not-leak")
+				credsStatus, ok := payload.Data["credentials_status"].(map[string]any)
+				require.True(t, ok, "sealed ToolGateway account GetByID must include credentials_status")
+				require.Equal(t, true, credsStatus["has_api_key"])
 			}
 		}
 	})

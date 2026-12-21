@@ -99,3 +99,80 @@ func TestRedactCredentials_AllKnownSensitiveKeys(t *testing.T) {
 		require.True(t, status["has_"+k], "key %s 应在 status 中标记为已配置", k)
 	}
 }
+
+func TestRedactCredentials_CellKeyCiphertextSetsHasAPIKey(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        map[string]any
+		wantHasAK bool
+	}{
+		{
+			name: "sealed cell ciphertext without api_key marks has_api_key true",
+			in: map[string]any{
+				"base_url":            "https://node.example",
+				"cell_key_ciphertext": "enc:v1:opaque-ciphertext",
+				"cell_target_digest":  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				"cell_key_sha256":     "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+			},
+			wantHasAK: true,
+		},
+		{
+			name: "sealed cell ciphertext with empty api_key still marks has_api_key true",
+			in: map[string]any{
+				"base_url":            "https://node.example",
+				"api_key":             "",
+				"cell_key_ciphertext": "enc:v1:opaque-ciphertext",
+			},
+			wantHasAK: true,
+		},
+		{
+			name: "empty cell ciphertext without api_key leaves has_api_key false",
+			in: map[string]any{
+				"base_url":            "https://node.example",
+				"cell_key_ciphertext": "",
+			},
+			wantHasAK: false,
+		},
+		{
+			name: "whitespace cell ciphertext without api_key leaves has_api_key false",
+			in: map[string]any{
+				"base_url":            "https://node.example",
+				"cell_key_ciphertext": "   \t\n  ",
+			},
+			wantHasAK: false,
+		},
+		{
+			name: "non-string cell ciphertext without api_key leaves has_api_key false",
+			in: map[string]any{
+				"base_url":            "https://node.example",
+				"cell_key_ciphertext": true,
+			},
+			wantHasAK: false,
+		},
+		{
+			name: "whitespace cell ciphertext with valid api_key marks has_api_key true",
+			in: map[string]any{
+				"base_url":            "https://node.example",
+				"api_key":             "sk-valid",
+				"cell_key_ciphertext": "   ",
+			},
+			wantHasAK: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, status := RedactCredentials(tc.in)
+			require.NotContains(t, out, "cell_key_ciphertext")
+			require.NotContains(t, out, "cell_target_digest")
+			require.NotContains(t, out, "cell_key_sha256")
+			require.NotContains(t, out, "api_key")
+			require.NotContains(t, status, "has_cell_key_ciphertext")
+			require.Equal(t, tc.wantHasAK, status["has_api_key"])
+			if !tc.wantHasAK && status != nil {
+				_, exists := status["has_api_key"]
+				require.False(t, exists, "has_api_key should remain unset when no valid key exists")
+			}
+		})
+	}
+}

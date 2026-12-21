@@ -278,6 +278,10 @@ func SanitizeClientError(statusCode int, rawBody []byte) (clientStatus int, errT
 		msg := neutralizeAGWText(cm)
 		return http.StatusConflict, et, msg, MarshalAnthropicErrorJSON(et, msg), retryDefault
 
+	case http.StatusRequestEntityTooLarge:
+		const msg = "Request exceeds maximum allowed size"
+		return http.StatusRequestEntityTooLarge, "request_too_large", msg, MarshalAnthropicErrorJSON("request_too_large", msg), "false"
+
 	case http.StatusTooManyRequests:
 		const msg = "Rate limit exceeded, please retry later"
 		return http.StatusTooManyRequests, "rate_limit_error", msg, MarshalAnthropicErrorJSON("rate_limit_error", msg), ""

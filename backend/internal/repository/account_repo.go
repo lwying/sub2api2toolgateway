@@ -522,6 +522,31 @@ func (r *accountRepository) updateAccount(
 	return nil
 }
 
+func preserveToolGatewayLockedCredentials(current, incoming map[string]any, nodeSynced bool) map[string]any {
+	out := maps.Clone(normalizeJSONMap(incoming))
+	for _, key := range []string{"control_base_url", "node_control_token"} {
+		delete(out, key)
+		if value, ok := current[key]; ok {
+			out[key] = value
+		}
+	}
+	if nodeSynced && current["cell_key_ciphertext"] != nil {
+		incomingKey, _ := out["api_key"].(string)
+		hasIncomingPlaintextKey := strings.TrimSpace(incomingKey) != ""
+		incomingCipher, _ := out["cell_key_ciphertext"].(string)
+		hasIncomingSealedKey := strings.TrimSpace(incomingCipher) != ""
+		if !hasIncomingPlaintextKey && !hasIncomingSealedKey {
+			for _, key := range []string{"api_key", "base_url", "cell_key_ciphertext", "cell_key_sha256", "cell_target_digest"} {
+				delete(out, key)
+				if value, ok := current[key]; ok {
+					out[key] = value
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (r *accountRepository) updateLockedAccount(
 	ctx context.Context,
 	client *dbent.Client,
@@ -546,17 +571,7 @@ func (r *accountRepository) updateLockedAccount(
 					extra[key] = value
 				}
 			}
-			account.Credentials = maps.Clone(normalizeJSONMap(account.Credentials))
-			credentials := []string{"control_base_url", "node_control_token"}
-			if current.Extra["node_id"] != nil && current.Credentials["cell_key_ciphertext"] != nil {
-				credentials = append(credentials, "api_key", "base_url", "cell_key_ciphertext", "cell_key_sha256", "cell_target_digest")
-			}
-			for _, key := range credentials {
-				delete(account.Credentials, key)
-				if value, ok := current.Credentials[key]; ok {
-					account.Credentials[key] = value
-				}
-			}
+			account.Credentials = preserveToolGatewayLockedCredentials(current.Credentials, account.Credentials, current.Extra["node_id"] != nil)
 		}
 	}
 	account.Extra = extra
