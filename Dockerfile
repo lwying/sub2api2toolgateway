@@ -149,6 +149,10 @@ RUN mkdir -p /app/data && chown sub2api:sub2api /app/data
 COPY deploy/docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod +x /app/docker-entrypoint.sh
 
+# Keep container lifecycle single-process (disable v0.2.31+ Supervisor fork) and UTC by default
+ENV TZ=UTC
+ENV SUB2API_NO_SUPERVISOR=1
+
 # Expose port (can be overridden by SERVER_PORT env var)
 EXPOSE 8080
 

@@ -389,8 +389,8 @@ func (h *rshT09Harness) do(method, target, body string, headers map[string]strin
 
 func TestRSHT09_C1_ConstantsAndDefaultTestModel(t *testing.T) {
 	require.Equal(t, "claude-sonnet-5-5", claude.DefaultTestModel)
-	require.Equal(t, "2.1.352", claude.CLICurrentVersion)
-	require.True(t, strings.HasPrefix(claude.DefaultHeaders()["User-Agent"], "claude-cli/2.1.352 "))
+	require.Equal(t, "2.1.354", claude.CLICurrentVersion)
+	require.True(t, strings.HasPrefix(claude.DefaultHeaders()["User-Agent"], "claude-cli/2.1.354 "))
 }
 
 func TestRSHT09_C1_AllModeToolGatewaySonnet46Retirement(t *testing.T) {

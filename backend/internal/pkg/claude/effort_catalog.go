@@ -19,12 +19,14 @@ var effortFamilies = []struct {
 	{family: "claude-mythos-5", levels: effortLowMediumHighXHighMax},
 	{family: "claude-fable-5", levels: effortLowMediumHighXHighMax},
 	{family: "claude-sonnet-4-6", levels: effortLowMediumHighMax},
+	{family: "claude-sonnet-5-6", levels: effortLowMediumHighXHighMax},
 	{family: "claude-sonnet-5-5", levels: effortLowMediumHighXHighMax},
 	{family: "claude-sonnet-5", levels: effortLowMediumHighXHighMax},
 	{family: "claude-opus-4-8", levels: effortLowMediumHighXHighMax},
 	{family: "claude-opus-4-7", levels: effortLowMediumHighXHighMax},
 	{family: "claude-opus-4-6", levels: effortLowMediumHighMax},
 	{family: "claude-opus-4-5", levels: effortLowMediumHigh},
+	{family: "claude-opus-5-6", levels: effortLowMediumHighXHighMax},
 	{family: "claude-opus-5-5", levels: effortLowMediumHighXHighMax},
 	{family: "claude-opus-5", levels: effortLowMediumHighXHighMax},
 	{family: "claude-haiku-5-5", levels: effortLowMediumHighXHighMax},
@@ -40,6 +42,27 @@ func EffortLevelsForModel(model string) []string {
 		}
 	}
 	return nil
+}
+
+// Claude56ModelID returns the exact 5.6 catalog ID, or an empty string for other models.
+func Claude56ModelID(model string) string {
+	id := normalizeEffortModelID(model)
+	switch id {
+	case "claude-opus-5-6", "claude-sonnet-5-6":
+		return id
+	}
+	return ""
+}
+
+// PreservesThinkingSignatures identifies models whose signed thinking history
+// must survive request filtering and protocol conversion.
+func PreservesThinkingSignatures(model string) bool {
+	switch normalizeEffortModelID(model) {
+	case "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5",
+		"claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-2":
+		return true
+	}
+	return false
 }
 
 // IsOpus55 identifies the fixed Opus 5.5 ID after provider/local suffix normalization.
@@ -150,7 +173,7 @@ func CanonicalModelID(model string) string {
 	id = strings.TrimSuffix(id, "-thinking")
 	id = stripDateSnapshotSuffix(id)
 	id = strings.TrimSuffix(id, "-thinking")
-	// OpenRouter and Claude CLI 2.1.352 accept dotted minor aliases for known
+	// OpenRouter and Claude CLI accept dotted minor aliases for known
 	// families. Normalize them after date stripping so dated dotted snapshots
 	// (e.g. anthropic/claude-sonnet-5.5-20260928[1m]) resolve cleanly.
 	switch id {
@@ -168,8 +191,12 @@ func CanonicalModelID(model string) string {
 		id = "claude-sonnet-4-6"
 	case "claude-haiku-4.5":
 		id = "claude-haiku-4-5"
+	case "claude-opus-5.6":
+		id = "claude-opus-5-6"
 	case "claude-opus-5.5":
 		id = "claude-opus-5-5"
+	case "claude-sonnet-5.6":
+		id = "claude-sonnet-5-6"
 	case "claude-sonnet-5.5":
 		id = "claude-sonnet-5-5"
 	case "claude-haiku-5.5":
@@ -184,6 +211,7 @@ func CanonicalModelID(model string) string {
 	if mapped, ok := ModelIDReverseOverrides[id]; ok {
 		id = mapped
 	}
+	id = stripDateSnapshotSuffix(id)
 	return id
 }
 

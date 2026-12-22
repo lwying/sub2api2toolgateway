@@ -268,6 +268,7 @@ type CreateGroupInput struct {
 	ImagePrice1K       *float64
 	ImagePrice2K       *float64
 	ImagePrice4K       *float64
+	ImagePrice8K       *float64
 	VideoPrice480P     *float64
 	VideoPrice720P     *float64
 	VideoPrice1080P    *float64
@@ -353,6 +354,7 @@ type UpdateGroupInput struct {
 	ImagePrice1K       *float64
 	ImagePrice2K       *float64
 	ImagePrice4K       *float64
+	ImagePrice8K       *float64
 	VideoPrice480P     *float64
 	VideoPrice720P     *float64
 	VideoPrice1080P    *float64
@@ -770,6 +772,21 @@ func (s *adminServiceImpl) invalidateAvailableModelsCache(groupID *int64, platfo
 		return
 	}
 	s.availableModelsCacheInvalidator.InvalidateAvailableModelsCache(groupID, platform)
+}
+
+type openAIVideoOptInCacheInvalidator interface {
+	InvalidateVideoOptInCache()
+}
+
+var _ openAIVideoOptInCacheInvalidator = (*OpenAIGatewayService)(nil)
+
+func (s *adminServiceImpl) invalidateOpenAIVideoOptInCache() {
+	if s == nil {
+		return
+	}
+	if invalidator, ok := s.runtimeBlocker.(openAIVideoOptInCacheInvalidator); ok && invalidator != nil {
+		invalidator.InvalidateVideoOptInCache()
+	}
 }
 
 type adminRechargeAffiliateAccruer interface {
