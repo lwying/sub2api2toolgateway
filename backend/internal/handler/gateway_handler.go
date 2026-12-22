@@ -342,9 +342,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	if handled, receipt, cellAccount, cellErr := h.handleCellMessagesSegment(
 		c, apiKey, subject, cellBody, parsedReq, reqModel, reqStream, isClaudeCodeClient, streamStarted, subpathSuffix,
 	); handled {
+		receiptUpstreamModel := ""
 		if receipt != nil {
+			receiptUpstreamModel = receipt.UpstreamModel
 			h.submitCellBillingReceipt(c, apiKey, subject, subscription, receipt, cellAccount, cellBody, parsedReq, reqModel, pricingAt, channelMapping)
 		}
+		h.recordGatewayCyberPolicyIfMarked(
+			c, apiKey, cellAccount, subscription, reqModel,
+			receipt == nil,
+			cellBody, service.QuotaPlatform(c.Request.Context(), apiKey), pricingAt,
+			clientRequestedUsageFields(c, channelMapping, reqModel, receiptUpstreamModel),
+		)
 		if cellErr != nil && !errors.Is(cellErr, context.Canceled) {
 			reqLog.Warn("gateway.cell_segment_error", zap.Error(cellErr))
 		}

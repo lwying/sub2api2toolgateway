@@ -211,6 +211,11 @@ func (h *GatewayHandler) handleCellMessagesSegment(
 	streamStarted bool,
 	subpathSuffix string,
 ) (bool, *cellgateway.BillingReceipt, *service.Account, error) {
+	if h.turnstile() != nil && apiKey != nil && apiKey.GroupID != nil {
+		if h.rejectGatewayCyberSessionBlocked(c, apiKey, cellBody, reqModel, cyberBlockFormatAnthropic) {
+			return true, nil, nil, nil
+		}
+	}
 	return h.dispatchCellSegment(c, cellSegmentInput{
 		apiKey:        apiKey,
 		subject:       subject,

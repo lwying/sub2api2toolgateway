@@ -379,6 +379,41 @@ func MarkClaudeSafeguardError(c *gin.Context, platform string, statusCode int, p
 	return true
 }
 
+// MarkCellSafeguardError detects and marks a ToolGateway Cell Safeguard error
+// (the whitelisted internal "upstream_safeguard_refused" signal or standard
+// Anthropic/Bedrock safeguard error) without leaking Cell internals.
+func MarkCellSafeguardError(c *gin.Context, platform string, statusCode int, payload []byte, usage *ClaudeUsage) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	if statusCode == http.StatusBadRequest || statusCode == http.StatusOK {
+		if statusCode == http.StatusOK {
+			eventType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "type").String()))
+			if eventType != "error" && !gjson.GetBytes(payload, "error").Exists() {
+				return false
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(extractUpstreamErrorMessage(payload)), "upstream_safeguard_refused") {
+			mark := CyberPolicyMark{
+				Code:           "upstream_safeguard_refused",
+				Action:         ContentModerationActionClaudeSafeguard,
+				Category:       ContentModerationActionClaudeSafeguard,
+				Provider:       effectiveClaudeSafeguardProvider(platform),
+				Message:        "Request blocked by safety policy",
+				Body:           sanitizeClaudeSafeguardBodyForMark(payload),
+				UpstreamStatus: statusCode,
+			}
+			if usage != nil {
+				mark.UpstreamInTok = usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
+				mark.UpstreamOutTok = usage.OutputTokens
+			}
+			MarkOpsCyberPolicy(c, mark)
+			return true
+		}
+	}
+	return MarkClaudeSafeguardError(c, platform, statusCode, payload, usage)
+}
+
 // MarkClaudeRefusalPayload detects and marks stop_reason=="refusal" on c using
 // the shared cyber-policy governance mark.
 func MarkClaudeRefusalPayload(c *gin.Context, platform string, payload []byte, usage *ClaudeUsage) bool {

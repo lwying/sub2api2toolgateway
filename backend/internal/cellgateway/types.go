@@ -706,6 +706,7 @@ type SegmentHooks struct {
 	FilterResponseHeaders         func(dst, src http.Header)
 	OnAccountSelected             func(account *CellAccount)
 	OnUpstreamError               func(ev UpstreamErrorEvent)
+	OnResponsePayload             func(statusCode int, payload []byte, usage *BillingUsage)
 	OnStreamError                 func(errType, message string, statusCode int)
 	OnClientBusinessLimited       func(reason string)
 	OnRoutingCapacityLimited      func()

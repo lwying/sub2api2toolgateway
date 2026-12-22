@@ -220,6 +220,10 @@ func SanitizeClientError(statusCode int, rawBody []byte) (clientStatus int, errT
 
 	switch statusCode {
 	case http.StatusBadRequest:
+		if strings.EqualFold(rawErrMsg, "upstream_safeguard_refused") {
+			const msg = "Request blocked by safety policy"
+			return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
+		}
 		if strings.EqualFold(rawErrMsg, "upstream_invalid_request") {
 			const msg = "Invalid request rejected by upstream"
 			return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
@@ -984,6 +988,11 @@ func (g *Gateway) relayNonStreamingResponse(
 		out.hasBillableUsage = true
 	}
 
+	if req.Hooks.OnResponsePayload != nil && resp.StatusCode == http.StatusOK {
+		uCopy := out.usage
+		req.Hooks.OnResponsePayload(resp.StatusCode, body, &uCopy)
+	}
+
 	if preDisconnected || clientCanceled() {
 		out.clientDisconnect = true
 		return out, nil
@@ -1241,10 +1250,25 @@ func (g *Gateway) relayStreamingResponse(
 				trimmed := strings.TrimSpace(data)
 				out.observer.ObserveAnthropic([]byte(trimmed))
 				switch jGet(trimmed, "type").String() {
+				case "message_start":
+					if strings.EqualFold(strings.TrimSpace(jGet(trimmed, "message.stop_reason").String()), "refusal") && req.Hooks.OnResponsePayload != nil {
+						uCopy := accUsage.BillingUsage
+						if agwBillable != nil {
+							uCopy = *agwBillable
+						}
+						req.Hooks.OnResponsePayload(http.StatusOK, []byte(trimmed), &uCopy)
+					}
 				case "message_delta":
 					if v := jGet(trimmed, "delta.stop_reason"); v.Exists() {
 						cellReason = v.String()
 						out.turnTerminal = false
+						if strings.EqualFold(strings.TrimSpace(cellReason), "refusal") && req.Hooks.OnResponsePayload != nil {
+							uCopy := accUsage.BillingUsage
+							if agwBillable != nil {
+								uCopy = *agwBillable
+							}
+							req.Hooks.OnResponsePayload(http.StatusOK, []byte(trimmed), &uCopy)
+						}
 					}
 				case "message_stop":
 					out.turnTerminal = EndsTurn(cellReason)
@@ -1254,15 +1278,26 @@ func (g *Gateway) relayStreamingResponse(
 					if IsModelNotFoundBody([]byte(trimmed)) {
 						out.streamModelNotFound = true
 					}
+					if req.Hooks.OnResponsePayload != nil {
+						uCopy := accUsage.BillingUsage
+						if agwBillable != nil {
+							uCopy = *agwBillable
+						}
+						req.Hooks.OnResponsePayload(http.StatusOK, []byte(trimmed), &uCopy)
+					}
+					errType := strings.TrimSpace(jGet(trimmed, "error.type").String())
+					if errType == "" {
+						errType = "upstream_error"
+					}
+					errMsg := strings.TrimSpace(jGet(trimmed, "error.message").String())
+					if strings.EqualFold(errMsg, "upstream_safeguard_refused") {
+						errType = "invalid_request_error"
+						errMsg = "Request blocked by safety policy"
+						line = "data: " + string(MarshalAnthropicErrorJSON(errType, errMsg))
+					} else if errMsg == "" {
+						errMsg = "Upstream request failed"
+					}
 					if req.Hooks.OnStreamError != nil {
-						errType := strings.TrimSpace(jGet(trimmed, "error.type").String())
-						if errType == "" {
-							errType = "upstream_error"
-						}
-						errMsg := strings.TrimSpace(jGet(trimmed, "error.message").String())
-						if errMsg == "" {
-							errMsg = "Upstream request failed"
-						}
 						req.Hooks.OnStreamError(errType, errMsg, http.StatusBadGateway)
 					}
 				}

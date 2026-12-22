@@ -507,7 +507,30 @@ func (s *GatewayService) BuildCellSegmentHooks(
 				setOpsUpstreamError(c, 0, ev.Message, "")
 				return
 			}
+			if ev.StatusCode == http.StatusBadRequest || ev.StatusCode == http.StatusForbidden {
+				MarkCellSafeguardError(c, PlatformAnthropic, ev.StatusCode, ev.Body, nil)
+			}
 			s.recordCellOpsUpstreamError(c, hostAcc, ev.StatusCode, ev.Headers, ev.Body, ev.Kind, ev.Message)
+		},
+		OnResponsePayload: func(statusCode int, payload []byte, usage *cellgateway.BillingUsage) {
+			if c == nil || len(payload) == 0 {
+				return
+			}
+			var cu *ClaudeUsage
+			if usage != nil {
+				cu = &ClaudeUsage{
+					InputTokens:              usage.InputTokens,
+					OutputTokens:             usage.OutputTokens,
+					CacheCreationInputTokens: usage.CacheCreationInputTokens,
+					CacheReadInputTokens:     usage.CacheReadInputTokens,
+				}
+			}
+			if statusCode == http.StatusOK {
+				if MarkClaudeRefusalPayload(c, PlatformAnthropic, payload, cu) {
+					return
+				}
+				MarkCellSafeguardError(c, PlatformAnthropic, statusCode, payload, cu)
+			}
 		},
 		OnStreamError: func(errType, message string, statusCode int) {
 			if c != nil {
