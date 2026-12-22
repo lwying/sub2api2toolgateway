@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const goldenVectorsSHA256 = "257d76d59fd07d3420fdb5bf90119b78249e9ff058c321f5bb1e44d440d2277d"
+const goldenVectorsSHA256 = "5b95fb0cac20483ab92746d1428049838093fe862caea7d698e6b74800d1bb67"
 
 //go:embed capability_golden.json
 var capabilityGoldenJSON []byte
@@ -39,6 +39,8 @@ type goldenCase struct {
 	OmitMaxTokens        bool   `json:"omit_max_tokens"`
 	HasBlockBinding      bool   `json:"has_block_binding"`
 	UnknownThinkingField bool   `json:"unknown_thinking_field"`
+	HasTemperature       bool   `json:"has_temperature"`
+	TemperatureNull      bool   `json:"temperature_null"`
 	ExpectRetired        bool   `json:"expect_retired"`
 	ExpectAllow          bool   `json:"expect_allow"`
 }
@@ -87,6 +89,11 @@ func TestCapabilitySpecAndGoldenVectors(t *testing.T) {
 					thinking["extra"] = 1
 				}
 				payload["thinking"] = thinking
+			}
+			if tc.TemperatureNull {
+				payload["temperature"] = nil
+			} else if tc.HasTemperature {
+				payload["temperature"] = 1
 			}
 			raw, err := json.Marshal(payload)
 			require.NoError(t, err)

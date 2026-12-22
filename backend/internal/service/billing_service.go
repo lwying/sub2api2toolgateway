@@ -408,6 +408,28 @@ func (s *BillingService) initFallbackPricing() {
 		SupportsCacheBreakdown:     false,
 	}
 
+	// Claude 4.5 Haiku ($1/$5, 5m $1.25, 1h $2, read $0.10 per MTok)
+	s.fallbackPrices["claude-haiku-4-5"] = &ModelPricing{
+		InputPricePerToken:         1e-6,
+		OutputPricePerToken:        5e-6,
+		CacheCreationPricePerToken: 1.25e-6,
+		CacheCreation5mPrice:       1.25e-6,
+		CacheCreation1hPrice:       2e-6,
+		CacheReadPricePerToken:     0.1e-6,
+		SupportsCacheBreakdown:     true,
+	}
+
+	// Claude 4.5 Sonnet ($3/$15, 5m $3.75, 1h $6, read $0.30 per MTok)
+	s.fallbackPrices["claude-sonnet-4-5"] = &ModelPricing{
+		InputPricePerToken:         3e-6,
+		OutputPricePerToken:        15e-6,
+		CacheCreationPricePerToken: 3.75e-6,
+		CacheCreation5mPrice:       3.75e-6,
+		CacheCreation1hPrice:       6e-6,
+		CacheReadPricePerToken:     0.3e-6,
+		SupportsCacheBreakdown:     true,
+	}
+
 	// Claude 4.6 Opus (与4.5同价)
 	s.fallbackPrices["claude-opus-4.6"] = s.fallbackPrices["claude-opus-4.5"]
 
@@ -1393,6 +1415,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return s.fallbackPrices["claude-3-5-sonnet"]
 	}
 	if strings.Contains(modelLower, "haiku") {
+		if strings.Contains(modelLower, "4-5") || strings.Contains(modelLower, "4.5") {
+			return s.fallbackPrices["claude-haiku-4-5"]
+		}
 		if strings.Contains(modelLower, "3-5") || strings.Contains(modelLower, "3.5") {
 			return s.fallbackPrices["claude-3-5-haiku"]
 		}

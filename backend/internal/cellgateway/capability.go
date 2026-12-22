@@ -13,7 +13,7 @@ import (
 
 // CapabilitySpecSHA256 pins the exact SHA-256 digest of capability_spec.json,
 // byte-identical to agent-cli/internal/modelprofile/capability_spec.json.
-const CapabilitySpecSHA256 = "e36759a4f6cafdbe31bd221e2683590e1a7449f60a617d794b101f1588d967c9"
+const CapabilitySpecSHA256 = "1ec6a83c20fe05a009f763360a659561bae954d7ce051f2079a67893012ed42d"
 
 //go:embed capability_spec.json
 var capabilitySpecJSON []byte
@@ -25,6 +25,7 @@ type modelProfile struct {
 	ForbidThinkingDisplayTypes   []string `json:"forbid_thinking_display_types,omitempty"`
 	ForbidAdaptiveBudget         bool     `json:"forbid_adaptive_budget"`
 	AllowEnabledBudget           bool     `json:"allow_enabled_budget"`
+	ForbidTemperature            bool     `json:"forbid_temperature,omitempty"`
 	Classifier                   bool     `json:"classifier,omitempty"`
 }
 
@@ -37,6 +38,7 @@ type capabilitySpec struct {
 	DisabledForbiddenEfforts []string                `json:"disabled_forbidden_efforts"`
 	ShortAliases             []string                `json:"short_aliases"`
 	ShortAliasProfile        modelProfile            `json:"short_alias_profile"`
+	ShortAliasProfiles       map[string]modelProfile `json:"short_alias_profiles,omitempty"`
 	DottedAliases            map[string]string       `json:"dotted_aliases"`
 	Models                   map[string]modelProfile `json:"models"`
 }
@@ -207,6 +209,12 @@ func ValidateRequest(body []byte, model string) error {
 		}
 	}
 
+	if rawTemp, exists := top["temperature"]; exists && !isJSONNull(rawTemp) {
+		if err := validateTemperatureForModel(normModel, effectiveRawModel, rawTemp); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -299,6 +307,9 @@ func stripDateSuffix(id string) string {
 
 func resolveModelProfile(normModel string) (modelProfile, bool) {
 	if profile, ok := capSpec.Models[normModel]; ok {
+		return profile, true
+	}
+	if profile, ok := capSpec.ShortAliasProfiles[normModel]; ok {
 		return profile, true
 	}
 	if shortAliasSet[normModel] || normModel == "" || !strings.HasPrefix(normModel, "claude-") {
@@ -407,6 +418,21 @@ func validateEffortForModel(normModel, rawModel, effort string) error {
 	}
 	if !slices.Contains(profile.AllowedEfforts, effort) {
 		return fmt.Errorf("output_config.effort=%q is not supported on model %q", effort, rawModel)
+	}
+	return nil
+}
+
+func validateTemperatureForModel(normModel, rawModel string, rawTemp json.RawMessage) error {
+	var temp float64
+	if err := json.Unmarshal(rawTemp, &temp); err != nil {
+		return fmt.Errorf("temperature must be a number")
+	}
+	profile, ok := resolveModelProfile(normModel)
+	if !ok {
+		return fmt.Errorf("temperature is not supported on unlisted model %q", rawModel)
+	}
+	if profile.ForbidTemperature {
+		return fmt.Errorf("temperature is not supported on model %q", rawModel)
 	}
 	return nil
 }

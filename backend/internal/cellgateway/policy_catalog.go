@@ -28,8 +28,10 @@ var proBaseModelSet = map[string]struct{}{
 	"claude-opus-4-6":   {},
 	"claude-opus-4-7":   {},
 	"claude-opus-4-8":   {},
+	"claude-opus-5-6":   {},
 	"claude-opus-5-5":   {},
 	"claude-opus-5":     {},
+	"claude-sonnet-5-6": {},
 	"claude-sonnet-5-5": {},
 	"claude-sonnet-5":   {},
 	"claude-haiku-5-5":  {},
@@ -183,6 +185,75 @@ func (a *CellAccount) IsSubscriptionModelSupported(requestedModel string) bool {
 	return false
 }
 
+func normalizedModelCandidates(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	base := stripLongContextSuffixes(trimmed)
+	lowerBase := strings.ToLower(strings.TrimSpace(base))
+	dottedNormalized := NormalizeDottedModelAlias(lowerBase)
+	dateStripped := NormalizeDottedModelAlias(StripDateSuffix(dottedNormalized))
+	rawList := []string{
+		trimmed,
+		base,
+		lowerBase,
+		dottedNormalized,
+		dateStripped,
+		strings.ToLower(claude.NormalizeModelID(dottedNormalized)),
+		strings.ToLower(claude.DenormalizeModelID(dottedNormalized)),
+		strings.ToLower(claude.NormalizeModelID(dateStripped)),
+		strings.ToLower(claude.DenormalizeModelID(dateStripped)),
+	}
+	seen := make(map[string]struct{}, len(rawList))
+	out := make([]string, 0, len(rawList))
+	for _, c := range rawList {
+		if c == "" {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	return out
+}
+
+func (a *CellAccount) resolveMappedModelNormalized(requestedModel string) (string, bool) {
+	if a == nil {
+		return "", false
+	}
+	for _, candidate := range normalizedModelCandidates(requestedModel) {
+		if mapped, ok := a.ResolveMappedModel(candidate); ok {
+			return mapped, true
+		}
+	}
+	return "", false
+}
+
+func mappingContainsFamily(mapping map[string]string, alias string) bool {
+	prefix := "claude-" + alias + "-"
+	exact := "claude-" + alias
+	for k, v := range mapping {
+		target := strings.TrimSpace(v)
+		if target == "" || IsRetiredModel(target) {
+			continue
+		}
+		for _, raw := range []string{k, target} {
+			for _, cand := range normalizedModelCandidates(raw) {
+				if IsRetiredModel(cand) {
+					continue
+				}
+				if cand == alias || cand == exact || strings.HasPrefix(cand, prefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // IsModelSupported reports whether a supports requestedModel (via model_mapping or subscription catalog).
 func (a *CellAccount) IsModelSupported(requestedModel string) bool {
 	if a == nil || IsRetiredModel(requestedModel) {
@@ -192,13 +263,27 @@ func (a *CellAccount) IsModelSupported(requestedModel string) bool {
 	if len(mapping) == 0 {
 		return a.IsSubscriptionModelSupported(requestedModel)
 	}
-	if mapped, ok := a.ResolveMappedModel(requestedModel); ok {
+	// 1. Direct or normalized candidate match against static model_mapping
+	// (strips [1m]/[1M], converts dotted aliases e.g. 5.6 -> 5-6, strips -YYYYMMDD).
+	if mapped, ok := a.resolveMappedModelNormalized(requestedModel); ok {
 		return strings.TrimSpace(mapped) != "" && !IsRetiredModel(mapped)
 	}
-	normalized := stripLongContextSuffixes(strings.TrimSpace(requestedModel))
-	if normalized != requestedModel {
-		if mapped, ok := a.ResolveMappedModel(normalized); ok {
-			return strings.TrimSpace(mapped) != "" && !IsRetiredModel(mapped)
+	trimmed := strings.TrimSpace(requestedModel)
+	lowerBase := strings.ToLower(strings.TrimSpace(stripLongContextSuffixes(trimmed)))
+	// 2. Short alias compatibility (opus/sonnet/haiku/fable): admit when static
+	// mapping contains at least one supported primary model of that family
+	// (and fable still honors subscription tier SupportsFable).
+	if IsShortAlias(lowerBase) {
+		if lowerBase == "fable" && a.AuthMode() != "env" && !a.SupportsFable() {
+			return false
+		}
+		return mappingContainsFamily(mapping, lowerBase)
+	}
+	// 3. Implicit background safety classifier models (e.g. claude-haiku-4-5*)
+	// stay admitted under a static whitelist unless explicitly mapped to retired.
+	for _, candidate := range normalizedModelCandidates(requestedModel) {
+		if _, ok := implicitBackgroundModelSet[candidate]; ok {
+			return true
 		}
 	}
 	return false
@@ -217,7 +302,7 @@ func ValidateAccountRequest(account *CellAccount, body []byte, model string) err
 	if trimmed == "" {
 		return nil
 	}
-	mapped, matched := account.ResolveMappedModel(trimmed)
+	mapped, matched := account.resolveMappedModelNormalized(trimmed)
 	mapped = strings.TrimSpace(mapped)
 	if !matched || mapped == "" {
 		return nil
@@ -254,7 +339,7 @@ func ValidateCandidatesMappedRetirement(candidates []CellAccount, body []byte, m
 		if !acc.IsToolGateway() {
 			continue
 		}
-		mapped, matched := acc.ResolveMappedModel(trimmed)
+		mapped, matched := acc.resolveMappedModelNormalized(trimmed)
 		if matched && IsRetiredModel(mapped) {
 			sawMappedRetired = true
 			continue
