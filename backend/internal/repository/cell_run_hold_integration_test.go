@@ -402,3 +402,114 @@ func TestCellStaleResponseCannotClearNewHold(t *testing.T) {
 	require.Equal(t, newer.Fence, fence)
 	require.True(t, errors.Is(s.Accept(ctx, old), service.ErrCellUnavailable))
 }
+
+func TestCEAT02_PostgresCompactionSettledParentAndTurn2ToolWaitClearing(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SettleParentToolWait retires parent ToolWait hold in PostgreSQL when zero active posts remain", func(t *testing.T) {
+		l := newCellRoutingLab(t)
+		s := newCellPinStore(integrationDB, integrationRedis)
+		accountID := l.ids[0]
+		var target []byte
+		require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, accountID).Scan(&target))
+
+		key := service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()}
+		parent := service.CellPost{
+			Key:     key,
+			Account: accountID,
+			Target:  [32]byte(target),
+			Fence:   uuid.NewString(),
+			New:     true,
+		}
+		require.NoError(t, s.Begin(ctx, &parent, false))
+		require.NoError(t, s.Accept(ctx, parent))
+		require.NoError(t, s.ToolWait(ctx, parent))
+
+		// Verify parent hold is active with tool_wait=true in PostgreSQL.
+		var toolWait, terminalSeen bool
+		require.NoError(t, integrationDB.QueryRow(
+			`SELECT tool_wait, terminal_seen FROM tool_gateway_run_holds WHERE account_id=$1 AND fence=$2`,
+			accountID, parent.Fence,
+		).Scan(&toolWait, &terminalSeen))
+		require.True(t, toolWait)
+		require.False(t, terminalSeen)
+
+		// Compaction SubScope post completes WITHOUT settled-parent -> parent hold MUST remain intact.
+		cmpUnsettled := service.CellPost{
+			Key:      key,
+			Account:  accountID,
+			Target:   [32]byte(target),
+			Fence:    uuid.NewString(),
+			SubScope: true,
+		}
+		require.NoError(t, s.Begin(ctx, &cmpUnsettled, true))
+		require.NoError(t, s.Accept(ctx, cmpUnsettled))
+		require.NoError(t, s.Finish(ctx, cmpUnsettled, false))
+
+		var holdCount int
+		require.NoError(t, integrationDB.QueryRow(
+			`SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1 AND fence=$2 AND tool_wait=true AND terminal_seen=false`,
+			accountID, parent.Fence,
+		).Scan(&holdCount))
+		require.Equal(t, 1, holdCount, "plain compaction Finish must preserve parent ToolWait hold")
+
+		// Compaction SubScope post completes WITH SettleParentToolWait -> parent ToolWait hold MUST be released.
+		cmpSettled := service.CellPost{
+			Key:      key,
+			Account:  accountID,
+			Target:   [32]byte(target),
+			Fence:    uuid.NewString(),
+			SubScope: true,
+		}
+		require.NoError(t, s.Begin(ctx, &cmpSettled, true))
+		require.NoError(t, s.Accept(ctx, cmpSettled))
+		require.NoError(t, s.SettleParentToolWait(ctx, cmpSettled))
+
+		require.NoError(t, integrationDB.QueryRow(
+			`SELECT count(*) FROM tool_gateway_run_holds WHERE account_id=$1`,
+			accountID,
+		).Scan(&holdCount))
+		require.Zero(t, holdCount, "SettleParentToolWait must delete parent hold once zero active posts remain")
+	})
+
+	t.Run("non-SubScope Turn 2 Accept clears tool_wait=false unconditionally even with ToolResult=false", func(t *testing.T) {
+		l := newCellRoutingLab(t)
+		s := newCellPinStore(integrationDB, integrationRedis)
+		accountID := l.ids[0]
+		var target []byte
+		require.NoError(t, integrationDB.QueryRow(`SELECT target_digest FROM tool_gateway_cell_admissions WHERE account_id=$1`, accountID).Scan(&target))
+
+		key := service.CellSessionKey{Group: l.group, User: l.key.UserID, ID: uuid.NewString()}
+		parent := service.CellPost{
+			Key:     key,
+			Account: accountID,
+			Target:  [32]byte(target),
+			Fence:   uuid.NewString(),
+			New:     true,
+		}
+		require.NoError(t, s.Begin(ctx, &parent, false))
+		require.NoError(t, s.Accept(ctx, parent))
+		require.NoError(t, s.ToolWait(ctx, parent))
+
+		// Turn 2 carrying compacted <summary> (SubScope=false, ToolResult=false) advances accepted_order.
+		turn2 := service.CellPost{
+			Key:        key,
+			Account:    accountID,
+			Target:     [32]byte(target),
+			Fence:      uuid.NewString(),
+			SubScope:   false,
+			ToolResult: false,
+		}
+		require.NoError(t, s.Begin(ctx, &turn2, true))
+		require.NoError(t, s.Accept(ctx, turn2))
+
+		var toolWait bool
+		var curFence string
+		require.NoError(t, integrationDB.QueryRow(
+			`SELECT fence, tool_wait FROM tool_gateway_run_holds WHERE account_id=$1`,
+			accountID,
+		).Scan(&curFence, &toolWait))
+		require.Equal(t, turn2.Fence, curFence)
+		require.False(t, toolWait, "Turn 2 Accept must clear tool_wait=false unconditionally")
+	})
+}

@@ -60,6 +60,29 @@ func TestCEAT02_OfficialCompactionRecognitionAndForgeryCounterexamples(t *testin
 		require.False(t, ShouldInferAuxiliaryClass(hdr, body, false, false, false))
 	})
 
+	t.Run("post-tool compaction with trailing role:system ClientContext row stays isomorphic with agent-cli", func(t *testing.T) {
+		body := []byte(`{
+			"model":"claude-opus-5-6",
+			"max_tokens":1024,
+			"stream":true,
+			"tools":[{"name":"Bash","input_schema":{"type":"object"}}],
+			"messages":[
+				{"role":"user","content":"run tests"},
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01sys","name":"Bash","input":{"command":"go test"}}]},
+				{"role":"user","content":[
+					{"type":"tool_result","tool_use_id":"toolu_01sys","content":"PASS","is_error":false},
+					{"type":"text","text":"` + strings.ReplaceAll(ceaT02OfficialCompactionPrompt, "\n", `\n`) + `"}
+				]},
+				{"role":"system","content":[{"type":"text","text":"Exited plan mode"}]}
+			]
+		}`)
+		sr, err := ParseSessionRequest(hdr, body)
+		require.NoError(t, err)
+		require.False(t, sr.ToolResult, "trailing system row must not break compaction ToolResult=false")
+		require.True(t, IsSubScopePayload(hdr, body), "trailing system row must not break compaction SubScope=true")
+		require.False(t, ShouldInferAuxiliaryClass(hdr, body, false, false, false))
+	})
+
 	t.Run("forgery and non-compaction counterexamples never match compaction", func(t *testing.T) {
 		cases := []struct {
 			name           string

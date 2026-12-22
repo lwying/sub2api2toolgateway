@@ -469,7 +469,7 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 	}
 	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false)}
 	isCompaction := IsOfficialCompactionRequest(body)
-	turns := jGetBytes(body, "messages").Array()
+	turns := trimTrailingSystemTurns(jGetBytes(body, "messages").Array())
 	if !isCompaction && len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
 		for _, block := range turns[len(turns)-1].Get("content").Array() {
 			if block.Get("type").String() == "tool_result" {
@@ -738,9 +738,18 @@ func isValidCompactionToolResultBlock(block jNode) (string, bool) {
 	return idNode.String(), true
 }
 
+func trimTrailingSystemTurns(turns []jNode) []jNode {
+	end := len(turns)
+	for end > 0 && turns[end-1].IsObject() && !hasAmbiguousJSONFields(turns[end-1], "role") && turns[end-1].Get("role").String() == "system" {
+		end--
+	}
+	return turns[:end]
+}
+
 // IsOfficialCompactionRequest implements the exact structural isomorphic recognizer
 // shared with agent-cli (CEA-01 Decision 1) for official Claude Code forked-compaction
-// requests (both pure-text and post-tool-use [tool_result..., text..., prompt] forms).
+// requests (both pure-text and post-tool-use [tool_result..., text..., prompt] forms,
+// including requests carrying trailing role: "system" ClientContext rows).
 func IsOfficialCompactionRequest(body []byte) bool {
 	if !jValidBytes(body) {
 		return false
@@ -753,7 +762,7 @@ func IsOfficialCompactionRequest(body []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	turns := messages.Array()
+	turns := trimTrailingSystemTurns(messages.Array())
 	if len(turns) == 0 {
 		return false
 	}
