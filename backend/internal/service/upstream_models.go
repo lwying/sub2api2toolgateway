@@ -1209,6 +1209,14 @@ func isCellUpstreamDynamicModelList(models []string) bool {
 	return len(seenAlias) == len(shortAliases) && concreteCount == 1
 }
 
+func isBuiltInClaude1MModel(lower string) bool {
+	return strings.Contains(lower, "opus-5-") || strings.HasSuffix(lower, "opus-5") ||
+		strings.Contains(lower, "sonnet-5-") || strings.HasSuffix(lower, "sonnet-5") ||
+		strings.Contains(lower, "haiku-5-") || strings.HasSuffix(lower, "haiku-5") ||
+		strings.Contains(lower, "opus-4-6") || strings.Contains(lower, "opus-4-7") || strings.Contains(lower, "opus-4-8") ||
+		strings.Contains(lower, "fable") || strings.Contains(lower, "mythos")
+}
+
 func builtInClaudeUpstreamModelMetadata(modelID string) UpstreamModelMetadata {
 	trimmed := strings.TrimSpace(modelID)
 	canonical := cellgateway.NormalizeCapabilityModel(trimmed)
@@ -1217,13 +1225,18 @@ func builtInClaudeUpstreamModelMetadata(modelID string) UpstreamModelMetadata {
 	}
 	reasoning := true
 	contextWindow := int64(200000)
-	maxContextWindow := int64(1000000)
+	maxContextWindow := int64(200000)
 	maxOutputTokens := int64(64000)
 	lower := strings.ToLower(canonical)
-	if strings.Contains(lower, "-5-") || strings.HasSuffix(lower, "-5") || strings.Contains(lower, "fable") || strings.Contains(lower, "opus-4-6") || strings.Contains(lower, "opus-4-7") || strings.Contains(lower, "opus-4-8") {
+	switch {
+	case isBuiltInClaude1MModel(lower):
 		contextWindow = 1000000
 		maxContextWindow = 1000000
 		maxOutputTokens = 128000
+	case strings.Contains(lower, "opus-4-1"):
+		contextWindow = 200000
+		maxContextWindow = 200000
+		maxOutputTokens = 32000
 	}
 	return UpstreamModelMetadata{
 		ID:                       trimmed,

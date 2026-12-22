@@ -29,7 +29,7 @@ func (s *GatewayService) ExpandAnthropicLongContextModels(ctx context.Context, g
 			routedAccountIDs = group.GetRoutingAccountIDs(model)
 		}
 		for _, account := range accounts {
-			if !account.IsAnthropic() || !account.IsModelSupported(model) ||
+			if !account.IsAnthropic() || account.IsToolGateway() || !account.IsModelSupported(model) ||
 				(len(routedAccountIDs) > 0 && !slices.Contains(routedAccountIDs, account.ID)) {
 				continue
 			}

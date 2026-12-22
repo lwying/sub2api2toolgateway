@@ -494,7 +494,11 @@ func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t
 		require.Equal(t, []string{"claude-sonnet-5-5"}, codexModelSlugsForTest(got.Models))
 	})
 
-	t.Run("ExpandAnthropicLongContextModels expands supported Pro models without leaking Fable", func(t *testing.T) {
+	// CEA-T01 migration note: previously this test asserted ToolGateway Pro Cells
+	// synthetically expanded "claude-sonnet-5-5[1m]". Per CEA-01 / CEA-T01, ToolGateway
+	// GET /v1/models MUST NOT emit synthetic *[1m] variants (even with persisted 1M
+	// upstream_model_metadata snapshots), matching official Anthropic /v1/models.
+	t.Run("CEA-T01 ExpandAnthropicLongContextModels emits zero synthetic 1m variants for ToolGateway cells", func(t *testing.T) {
 		const groupID int64 = 9510
 		proCell := newToolGatewayAccountForCatalogTest(13, 1, map[string]any{
 			"auth_mode":         "login",
@@ -502,8 +506,12 @@ func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t
 		}, nil, groupID)
 		proCell.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{
 			Models: map[string]service.UpstreamModelMetadata{
-				"claude-sonnet-5-5": {ContextWindow: 1_000_000},
-				"claude-fable-5-2":  {ContextWindow: 1_000_000},
+				"claude-sonnet-5-5": {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-opus-5-6":   {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-haiku-5-5":  {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-fable-5-2":  {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				// Legacy mislabeled snapshot from pre-CEA-T01 sync:
+				"claude-haiku-4-5": {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
 			},
 		})
 		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
@@ -511,9 +519,92 @@ func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t
 		})
 		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
 		ids := catalogItemIDs(resp.Data)
-		require.Contains(t, ids, "claude-sonnet-5-5[1m]")
+		require.Contains(t, ids, "claude-sonnet-5-5")
+		require.Contains(t, ids, "claude-opus-5-6")
+		require.Contains(t, ids, "claude-haiku-5-5")
+		for _, id := range ids {
+			require.False(t, strings.HasSuffix(strings.ToLower(id), "[1m]"),
+				"ToolGateway GET /v1/models must not emit synthetic [1m] variant: got %q", id)
+		}
 		require.NotContains(t, ids, "claude-fable-5-2")
-		require.NotContains(t, ids, "claude-fable-5-2[1m]")
+	})
+
+	t.Run("CEA-T01 env ToolGateway cell with legacy 1M metadata snapshot emits zero synthetic 1m variants", func(t *testing.T) {
+		const groupID int64 = 9511
+		envCell := newToolGatewayAccountForCatalogTest(14, 1, map[string]any{
+			"auth_mode": "env",
+		}, nil, groupID)
+		envCell.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{
+			Models: map[string]service.UpstreamModelMetadata{
+				"claude-opus-5-6":            {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-sonnet-5-6":          {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-haiku-5-5":           {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-haiku-4-5-20251001":  {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-sonnet-4-5-20250929": {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-opus-4-5-20251101":   {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+			},
+		})
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {envCell}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		ids := catalogItemIDs(resp.Data)
+		require.Contains(t, ids, "claude-opus-5-6")
+		require.Contains(t, ids, "claude-haiku-4-5-20251001")
+		for _, id := range ids {
+			require.False(t, strings.HasSuffix(strings.ToLower(id), "[1m]"),
+				"env ToolGateway GET /v1/models must not emit synthetic [1m] variant: got %q", id)
+		}
+	})
+
+	t.Run("CEA-T01 mixed group skips ToolGateway 1m expansion while preserving non-ToolGateway 1m and explicit static mapping", func(t *testing.T) {
+		const groupID int64 = 9512
+		tgCell := newToolGatewayAccountForCatalogTest(15, 1, map[string]any{
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		}, map[string]any{
+			"claude-opus-5-6":           "claude-opus-5-6",
+			"claude-haiku-5-5":          "claude-haiku-5-5",
+			"claude-explicit-alias[1m]": "claude-opus-5-6",
+		}, groupID)
+		tgCell.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{
+			Models: map[string]service.UpstreamModelMetadata{
+				"claude-opus-5-6":  {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+				"claude-haiku-5-5": {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+			},
+		})
+		customOAuth := service.Account{
+			ID:          16,
+			Platform:    service.PlatformAnthropic,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"custom-long-claude": "upstream-long-claude",
+				},
+			},
+			AccountGroups: []service.AccountGroup{{AccountID: 16, GroupID: groupID}},
+		}
+		customOAuth.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{
+			Models: map[string]service.UpstreamModelMetadata{
+				"upstream-long-claude": {ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+			},
+		})
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {tgCell, customOAuth}},
+		})
+		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
+		ids := catalogItemIDs(resp.Data)
+		// ToolGateway-only models must NOT get synthetic [1m].
+		require.Contains(t, ids, "claude-opus-5-6")
+		require.NotContains(t, ids, "claude-opus-5-6[1m]")
+		require.NotContains(t, ids, "claude-haiku-5-5[1m]")
+		// Explicit static literal [1m] key configured by admin is preserved.
+		require.Contains(t, ids, "claude-explicit-alias[1m]")
+		// Non-ToolGateway >= 900k custom mapped model continues to expand [1m].
+		require.Contains(t, ids, "custom-long-claude")
+		require.Contains(t, ids, "custom-long-claude[1m]")
 	})
 }
 

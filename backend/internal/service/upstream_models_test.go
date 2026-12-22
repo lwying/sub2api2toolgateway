@@ -1422,3 +1422,91 @@ func TestFetchUpstreamSupportedModelsSkipsClineRecommendedOutsideOfficialCline(t
 		})
 	}
 }
+
+func TestBuiltInClaudeUpstreamModelMetadataAndToolGatewaySync_CEAT01(t *testing.T) {
+	t.Run("builtInClaudeUpstreamModelMetadata aligns with signed catalog v8568", func(t *testing.T) {
+		cases := []struct {
+			model      string
+			wantCtx    int64
+			wantMaxOut int64
+		}{
+			// 200k / 64k Claude 4.5 family (must NOT match broad "-5-" / "-5")
+			{model: "claude-haiku-4-5", wantCtx: 200_000, wantMaxOut: 64_000},
+			{model: "claude-haiku-4-5-20251001", wantCtx: 200_000, wantMaxOut: 64_000},
+			{model: "claude-sonnet-4-5", wantCtx: 200_000, wantMaxOut: 64_000},
+			{model: "claude-sonnet-4-5-20250929", wantCtx: 200_000, wantMaxOut: 64_000},
+			{model: "claude-opus-4-5", wantCtx: 200_000, wantMaxOut: 64_000},
+			{model: "claude-opus-4-5-20251101", wantCtx: 200_000, wantMaxOut: 64_000},
+			// 200k / 32k Claude Opus 4.1 family
+			{model: "claude-opus-4-1", wantCtx: 200_000, wantMaxOut: 32_000},
+			{model: "claude-opus-4-1-20250805", wantCtx: 200_000, wantMaxOut: 32_000},
+			// Genuine 1M / 128k families
+			{model: "claude-opus-5-6", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-opus-5", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-sonnet-5-6", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-sonnet-5", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-haiku-5-5", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-opus-4-6", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-opus-4-7", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-opus-4-8", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-fable-5-2", wantCtx: 1_000_000, wantMaxOut: 128_000},
+			{model: "claude-mythos-5-2", wantCtx: 1_000_000, wantMaxOut: 128_000},
+		}
+		for _, tc := range cases {
+			meta := builtInClaudeUpstreamModelMetadata(tc.model)
+			require.Equal(t, tc.wantCtx, meta.ContextWindow, "model=%s context_window", tc.model)
+			require.Equal(t, tc.wantCtx, meta.MaxContextWindow, "model=%s max_context_window", tc.model)
+			require.Equal(t, tc.wantMaxOut, meta.MaxOutputTokens, "model=%s max_output_tokens", tc.model)
+		}
+	})
+
+	t.Run("SyncUpstreamModelCatalog persists v8568 windows for login and env ToolGateway cells", func(t *testing.T) {
+		for _, authMode := range []string{"login", "env"} {
+			t.Run(authMode, func(t *testing.T) {
+				modelsBody := `{"data":[{"id":"claude-opus-5-6"},{"id":"claude-sonnet-5-6"},{"id":"claude-haiku-5-5"},{"id":"claude-haiku-4-5-20251001"},{"id":"claude-sonnet-4-5-20250929"},{"id":"claude-opus-4-5-20251101"},{"id":"claude-opus-4-1-20250805"}]}`
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{
+					{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(modelsBody)),
+					},
+				}}
+				extra := map[string]any{
+					"tool_gateway_mode": true,
+					"cell_id":           "cell-" + authMode,
+					"auth_mode":         authMode,
+				}
+				if authMode == "login" {
+					extra["subscription_type"] = "max"
+				}
+				account := &Account{
+					ID:       910,
+					Platform: PlatformAnthropic,
+					Type:     AccountTypeAPIKey,
+					Credentials: map[string]any{
+						"api_key":  "cell-secret",
+						"base_url": "https://cell.internal:8443",
+					},
+					Extra: extra,
+				}
+				svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+				catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+				require.NoError(t, err)
+				require.Equal(t, int64(200_000), catalog.Metadata["claude-haiku-4-5-20251001"].ContextWindow)
+				require.Equal(t, int64(64_000), catalog.Metadata["claude-haiku-4-5-20251001"].MaxOutputTokens)
+				require.Equal(t, int64(200_000), catalog.Metadata["claude-sonnet-4-5-20250929"].ContextWindow)
+				require.Equal(t, int64(64_000), catalog.Metadata["claude-sonnet-4-5-20250929"].MaxOutputTokens)
+				require.Equal(t, int64(200_000), catalog.Metadata["claude-opus-4-5-20251101"].ContextWindow)
+				require.Equal(t, int64(64_000), catalog.Metadata["claude-opus-4-5-20251101"].MaxOutputTokens)
+				require.Equal(t, int64(200_000), catalog.Metadata["claude-opus-4-1-20250805"].ContextWindow)
+				require.Equal(t, int64(32_000), catalog.Metadata["claude-opus-4-1-20250805"].MaxOutputTokens)
+				require.Equal(t, int64(1_000_000), catalog.Metadata["claude-opus-5-6"].ContextWindow)
+				require.Equal(t, int64(128_000), catalog.Metadata["claude-opus-5-6"].MaxOutputTokens)
+				require.Equal(t, int64(1_000_000), catalog.Metadata["claude-sonnet-5-6"].ContextWindow)
+				require.Equal(t, int64(128_000), catalog.Metadata["claude-sonnet-5-6"].MaxOutputTokens)
+				require.Equal(t, int64(1_000_000), catalog.Metadata["claude-haiku-5-5"].ContextWindow)
+				require.Equal(t, int64(128_000), catalog.Metadata["claude-haiku-5-5"].MaxOutputTokens)
+			})
+		}
+	})
+}
