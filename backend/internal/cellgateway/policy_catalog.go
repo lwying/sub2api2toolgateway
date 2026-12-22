@@ -17,11 +17,13 @@ import (
 )
 
 const (
-	ClaudeCodeSessionHeader      = "X-Claude-Code-Session-Id"
-	modelNotFoundCooldownTTL     = 5 * time.Minute
-	recentEcosystemTTL           = 2 * time.Hour
-	recentEcosystemMaxEntries    = 4096
-	maxAutoClassifierMessageRows = 8
+	ClaudeCodeSessionHeader           = "X-Claude-Code-Session-Id"
+	modelNotFoundCooldownTTL          = 5 * time.Minute
+	recentEcosystemTTL                = 2 * time.Hour
+	recentEcosystemMaxEntries         = 4096
+	maxAutoClassifierMessageRows      = 8
+	officialCompactionDirectivePrefix = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
+	officialCompactionTaskMarker      = "Your task is to create a detailed summary of the conversation so far"
 )
 
 var proBaseModelSet = map[string]struct{}{
@@ -466,8 +468,9 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 		return SessionRequest{}, errors.New("invalid conversation identifier")
 	}
 	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false)}
+	isCompaction := IsOfficialCompactionRequest(body)
 	turns := jGetBytes(body, "messages").Array()
-	if len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
+	if !isCompaction && len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
 		for _, block := range turns[len(turns)-1].Get("content").Array() {
 			if block.Get("type").String() == "tool_result" {
 				r.ToolResult = true
@@ -622,6 +625,7 @@ func IsSubScopePayload(header http.Header, body []byte) bool {
 	}
 	return IsExplicitSubScopeHeader(header) ||
 		reqClass == "auxiliary" ||
+		IsOfficialCompactionRequest(body) ||
 		IsToollessSideRequest(body) ||
 		isNativeWebSearchRequest(body) ||
 		isAutoClassifierRequest(body)
@@ -639,7 +643,203 @@ func ShouldInferAuxiliaryClass(header http.Header, body []byte, isNew, countOnly
 	if IsExplicitSubScopeHeader(header) {
 		return false
 	}
+	if IsOfficialCompactionRequest(body) {
+		return false
+	}
 	return isNativeWebSearchRequest(body) || isSingleTurnAuxiliaryRequest(body) || isAutoClassifierRequest(body)
+}
+
+func isOfficialCompactionPrompt(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return strings.HasPrefix(trimmed, officialCompactionDirectivePrefix) &&
+		strings.Contains(trimmed, officialCompactionTaskMarker)
+}
+
+func hasDuplicateObjectKeys(obj jNode) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	seen := make(map[string]struct{})
+	dup := false
+	obj.ForEach(func(k, _ jNode) bool {
+		if _, exists := seen[k.Str]; exists {
+			dup = true
+			return false
+		}
+		seen[k.Str] = struct{}{}
+		return true
+	})
+	return dup
+}
+
+func isValidCompactionTextBlock(block jNode) (string, bool) {
+	if !block.IsObject() || hasDuplicateObjectKeys(block) || hasAmbiguousJSONFields(block, "type", "text", "cache_control") {
+		return "", false
+	}
+	validFields := true
+	block.ForEach(func(k, v jNode) bool {
+		switch k.Str {
+		case "type", "text":
+		case "cache_control":
+			if !v.IsObject() || hasDuplicateObjectKeys(v) {
+				validFields = false
+				return false
+			}
+		default:
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields || block.Get("type").String() != "text" || block.Get("text").Type != jString {
+		return "", false
+	}
+	return block.Get("text").String(), true
+}
+
+func isValidCompactionToolResultBlock(block jNode) (string, bool) {
+	if !block.IsObject() || hasDuplicateObjectKeys(block) || hasAmbiguousJSONFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") {
+		return "", false
+	}
+	validFields := true
+	hasContent := false
+	block.ForEach(func(k, v jNode) bool {
+		switch k.Str {
+		case "type", "tool_use_id":
+		case "content":
+			if !v.Exists() {
+				validFields = false
+				return false
+			}
+			hasContent = true
+		case "is_error":
+			if v.Type != jTrue && v.Type != jFalse {
+				validFields = false
+				return false
+			}
+		case "cache_control":
+			if !v.IsObject() || hasDuplicateObjectKeys(v) {
+				validFields = false
+				return false
+			}
+		default:
+			validFields = false
+			return false
+		}
+		return true
+	})
+	if !validFields || !hasContent || block.Get("type").String() != "tool_result" {
+		return "", false
+	}
+	idNode := block.Get("tool_use_id")
+	if idNode.Type != jString || strings.TrimSpace(idNode.String()) == "" {
+		return "", false
+	}
+	return idNode.String(), true
+}
+
+// IsOfficialCompactionRequest implements the exact structural isomorphic recognizer
+// shared with agent-cli (CEA-01 Decision 1) for official Claude Code forked-compaction
+// requests (both pure-text and post-tool-use [tool_result..., text..., prompt] forms).
+func IsOfficialCompactionRequest(body []byte) bool {
+	if !jValidBytes(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages") {
+		return false
+	}
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := messages.Array()
+	if len(turns) == 0 {
+		return false
+	}
+	last := turns[len(turns)-1]
+	if !last.IsObject() || hasAmbiguousJSONFields(last, "role", "content") || last.Get("role").String() != "user" {
+		return false
+	}
+	content := last.Get("content")
+	if content.Type == jString {
+		return isOfficialCompactionPrompt(content.String())
+	}
+	if !content.IsArray() {
+		return false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	// Check if leading blocks contain tool_result vs text-only.
+	if blocks[0].Get("type").String() != "tool_result" {
+		lastNonEmpty := ""
+		for _, block := range blocks {
+			text, ok := isValidCompactionTextBlock(block)
+			if !ok {
+				return false
+			}
+			if strings.TrimSpace(text) != "" {
+				lastNonEmpty = text
+			}
+		}
+		return isOfficialCompactionPrompt(lastNonEmpty)
+	}
+
+	// Structured post-tool compaction: 1..N leading well-formed tool_result blocks paired
+	// with immediately preceding assistant tool_use blocks, 0..M intermediate valid text blocks,
+	// and a final text block matching the official compaction contract. Zero non-text after first text.
+	if len(blocks) < 2 || len(turns) < 2 {
+		return false
+	}
+	prev := turns[len(turns)-2]
+	if !prev.IsObject() || prev.Get("role").String() != "assistant" || !prev.Get("content").IsArray() {
+		return false
+	}
+	assistantToolIDs := make(map[string]struct{})
+	for _, pb := range prev.Get("content").Array() {
+		if pb.IsObject() && pb.Get("type").String() == "tool_use" {
+			if idNode := pb.Get("id"); idNode.Type == jString && strings.TrimSpace(idNode.String()) != "" {
+				assistantToolIDs[idNode.String()] = struct{}{}
+			}
+		}
+	}
+	if len(assistantToolIDs) == 0 {
+		return false
+	}
+
+	seenResultIDs := make(map[string]struct{})
+	inTextTail := false
+	resultCount := 0
+	var lastText string
+	for _, block := range blocks {
+		if !inTextTail && block.Get("type").String() == "tool_result" {
+			id, ok := isValidCompactionToolResultBlock(block)
+			if !ok {
+				return false
+			}
+			if _, dup := seenResultIDs[id]; dup {
+				return false
+			}
+			if _, paired := assistantToolIDs[id]; !paired {
+				return false
+			}
+			seenResultIDs[id] = struct{}{}
+			resultCount++
+			continue
+		}
+		inTextTail = true
+		text, ok := isValidCompactionTextBlock(block)
+		if !ok {
+			return false
+		}
+		lastText = text
+	}
+	if resultCount == 0 || !inTextTail {
+		return false
+	}
+	return isOfficialCompactionPrompt(lastText)
 }
 
 func isAuxiliaryTextBlock(block jNode, requireText bool) bool {

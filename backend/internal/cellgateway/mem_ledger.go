@@ -769,6 +769,9 @@ func (m *MemCellLedgerAdapter) SelectAndLease(
 		Retain: func(_ context.Context, p CellPost) error {
 			return m.completePost(p, false, false, true)
 		},
+		SettleParentToolWait: func(_ context.Context, p CellPost) error {
+			return m.completeCompactionSettledParent(p)
+		},
 	}
 	return DriveThreeStageLease(ctx, post, acc, ops, fn)
 }
@@ -927,9 +930,7 @@ func (m *MemCellLedgerAdapter) acceptPost(p CellPost) error {
 			h.Provisional = false
 			if postRow.Ordinal >= h.AcceptedOrder {
 				h.Fence = postRow.Fence
-				if p.ToolResult {
-					h.ToolWait = false
-				}
+				h.ToolWait = false
 			}
 			if postRow.Ordinal > h.AcceptedOrder {
 				h.TerminalSeen = false
@@ -995,6 +996,46 @@ func (m *MemCellLedgerAdapter) completeToolWait(p CellPost) error {
 		return nil
 	}
 	return m.completePost(p, false, true, false)
+}
+
+func (m *MemCellLedgerAdapter) completeCompactionSettledParent(p CellPost) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	d := sha256.Sum256([]byte(p.Key.ID))
+	hKey := memHoldKey(p.Account, d)
+	h, hasHold := m.holds[hKey]
+	postRow, hasPost := m.posts[p.Fence]
+	if !hasHold || !hasPost || h.Target != p.Target || h.GroupID != p.Key.Group || h.UserID != p.Key.User || postRow.AccountID != h.AccountID || postRow.SessionDigest != h.SessionDigest {
+		return nil
+	}
+	ordinal := postRow.Ordinal
+	delete(m.posts, p.Fence)
+
+	if (h.Fence == p.Fence && h.AcceptedOrder == ordinal) || (h.ToolWait && h.AcceptedOrder < ordinal) {
+		h.TerminalSeen = true
+		h.ToolWait = false
+		h.UpdatedAt = now
+		for fence, other := range m.posts {
+			if other.AccountID == h.AccountID && other.SessionDigest == h.SessionDigest && other.Accepted && other.Ordinal < h.AcceptedOrder {
+				delete(m.posts, fence)
+			}
+		}
+	}
+
+	if h.Target == p.Target && (h.TerminalSeen || (h.AcceptedOrder == 0 && h.FreshHold)) {
+		hasRemainingPosts := false
+		for _, other := range m.posts {
+			if other.AccountID == h.AccountID && other.SessionDigest == h.SessionDigest {
+				hasRemainingPosts = true
+				break
+			}
+		}
+		if !hasRemainingPosts {
+			delete(m.holds, hKey)
+		}
+	}
+	return nil
 }
 
 func (m *MemCellLedgerAdapter) completePost(p CellPost, terminal, waiting, touchHold bool) error {

@@ -111,6 +111,9 @@ func (a *PostgresRedisCellLedgerAdapter) SelectAndLease(
 		Retain: func(c context.Context, p cellgateway.CellPost) error {
 			return a.pins.Retain(c, toServiceCellPost(p))
 		},
+		SettleParentToolWait: func(c context.Context, p cellgateway.CellPost) error {
+			return a.pins.SettleParentToolWait(c, toServiceCellPost(p))
+		},
 	}
 	return cellgateway.DriveThreeStageLease(ctx, fromServiceCellPost(svcPost), *acc, ops, fn)
 }

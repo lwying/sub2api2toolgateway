@@ -293,3 +293,57 @@ func TestCellPinStoreCellActivitySnapshots(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestCEAT02_CellPinStoreSettleParentToolWaitAndTurn2Clear(t *testing.T) {
+	t.Run("SettleParentToolWait targets active parent hold with tool_wait=true and accepted_order < ordinal", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		p := service.CellPost{
+			Key:      service.CellSessionKey{Group: 11, User: 22, ID: "sess-compact-pg"},
+			Account:  33,
+			Target:   sha256.Sum256([]byte("target-pg")),
+			Fence:    "sub-compact-fence",
+			SubScope: true,
+		}
+		session := sha256.Sum256([]byte(p.Key.ID))
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("DELETE FROM tool_gateway_run_posts t USING tool_gateway_run_holds h").
+			WithArgs(p.Fence, p.Account, p.Target[:], p.Key.Group, p.Key.User, session[:]).
+			WillReturnRows(sqlmock.NewRows([]string{"ordinal"}).AddRow(int64(9)))
+		mock.ExpectExec("WITH settled_hold AS .*tool_wait=false.*\\(\\(fence=\\$6 AND accepted_order=\\$7\\) OR \\(tool_wait=true AND accepted_order<\\$7\\)\\)").
+			WithArgs(p.Account, p.Target[:], p.Key.Group, p.Key.User, session[:], p.Fence, int64(9)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("DELETE FROM tool_gateway_run_holds h .* NOT EXISTS").
+			WithArgs(p.Account, p.Target[:], session[:]).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		require.NoError(t, (&cellPinStore{db: db}).SettleParentToolWait(t.Context(), p))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Accept for non-SubScope Turn 2 unconditionally clears tool_wait even when ToolResult=false", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		p := service.CellPost{
+			Key:        service.CellSessionKey{Group: 11, User: 22, ID: "sess-turn2-pg"},
+			Account:    33,
+			Target:     sha256.Sum256([]byte("target-pg")),
+			Fence:      "turn2-fence",
+			ToolResult: false,
+			SubScope:   false,
+			New:        true,
+			SideRequest: true,
+		}
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("UPDATE tool_gateway_run_holds h SET .*tool_wait=CASE WHEN t\\.ordinal>=h\\.accepted_order THEN false ELSE h\\.tool_wait END").
+			WillReturnRows(sqlmock.NewRows([]string{"confirmed"}).AddRow(1))
+		mock.ExpectExec("UPDATE tool_gateway_run_posts SET accepted=true").WithArgs(p.Fence).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		require.NoError(t, (&cellPinStore{db: db}).Accept(t.Context(), p))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}

@@ -33,11 +33,12 @@ const (
 // SegmentBackendOps is the low-level storage callback table supplied by a
 // CellLedgerPort adapter (PostgreSQL+Redis or in-memory) after Begin succeeds.
 type SegmentBackendOps struct {
-	Accept           func(ctx context.Context, post CellPost) error
-	AbortOrPreBind   func(ctx context.Context, post CellPost) error
-	CompleteTerminal func(ctx context.Context, post CellPost) error
-	CompleteToolWait func(ctx context.Context, post CellPost) error
-	Retain           func(ctx context.Context, post CellPost) error
+	Accept               func(ctx context.Context, post CellPost) error
+	AbortOrPreBind       func(ctx context.Context, post CellPost) error
+	CompleteTerminal     func(ctx context.Context, post CellPost) error
+	CompleteToolWait     func(ctx context.Context, post CellPost) error
+	Retain               func(ctx context.Context, post CellPost) error
+	SettleParentToolWait func(ctx context.Context, post CellPost) error
 }
 
 type segmentState struct {
@@ -287,6 +288,37 @@ func (a *AcceptedSegment) CompleteTurnTerminal(ctx context.Context) (LeaseDispos
 			if err := retainFn(settleCtx, post); err != nil {
 				return leaseSettled{}, err
 			}
+		}
+		return leaseSettled{}, nil
+	}
+	if termFn != nil {
+		if err := termFn(settleCtx, post); err != nil {
+			return leaseSettled{}, err
+		}
+	}
+	return leaseSettled{}, nil
+}
+
+// CompleteCompactionSettledParent retires this compaction sub-scope post and
+// simultaneously marks the superseded parent ToolWait run_hold as terminally
+// settled (deleting it immediately when zero active run_posts remain).
+func (a *AcceptedSegment) CompleteCompactionSettledParent(ctx context.Context) (LeaseDisposition, error) {
+	a.st.mu.Lock()
+	if a.st.stage != stageAccepted {
+		a.st.mu.Unlock()
+		return nil, errors.New("cellgateway: CompleteCompactionSettledParent requires active AcceptedSegment")
+	}
+	a.st.stage = stageSettled
+	post := a.st.post
+	settleFn := a.st.ops.SettleParentToolWait
+	termFn := a.st.ops.CompleteTerminal
+	settleCtx, cancel := a.st.detachedContext(ctx)
+	a.st.mu.Unlock()
+	defer cancel()
+
+	if settleFn != nil {
+		if err := settleFn(settleCtx, post); err != nil {
+			return leaseSettled{}, err
 		}
 		return leaseSettled{}, nil
 	}

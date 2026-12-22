@@ -209,10 +209,10 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 			err = tx.QueryRowContext(ctx, `UPDATE tool_gateway_run_holds h SET provisional=false,
               fence=CASE WHEN t.ordinal>=h.accepted_order THEN t.fence ELSE h.fence END,
               terminal_seen=CASE WHEN t.ordinal>h.accepted_order THEN false ELSE h.terminal_seen END,
-              tool_wait=CASE WHEN $7 AND t.ordinal>=h.accepted_order THEN false ELSE h.tool_wait END,
+              tool_wait=CASE WHEN t.ordinal>=h.accepted_order THEN false ELSE h.tool_wait END,
               accepted_order=GREATEST(h.accepted_order,t.ordinal),
               updated_at=now()
-              FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, p.ToolResult).Scan(&confirmed)
+              FROM tool_gateway_run_posts t WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5 AND t.account_id=h.account_id AND t.session_digest=h.session_digest AND t.fence=$6 RETURNING 1`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence).Scan(&confirmed)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrCellUnavailable
@@ -257,15 +257,18 @@ func (s *cellPinStore) Accept(ctx context.Context, p service.CellPost) error {
 // Complete just this POST. A rejected overlap cannot cancel an earlier success.
 // A terminal response can retire earlier accepted POSTs. Unknown POSTs remain fenced.
 func (s *cellPinStore) ToolWait(ctx context.Context, p service.CellPost) error {
-	return s.completePost(ctx, p, false, true, false)
+	return s.completePost(ctx, p, false, true, false, false)
 }
 func (s *cellPinStore) Retain(ctx context.Context, p service.CellPost) error {
-	return s.completePost(ctx, p, false, false, true)
+	return s.completePost(ctx, p, false, false, true, false)
 }
 func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected bool) error {
-	return s.completePost(ctx, p, !rejected, false, false)
+	return s.completePost(ctx, p, !rejected, false, false, false)
 }
-func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, terminal, waiting, touchHold bool) error {
+func (s *cellPinStore) SettleParentToolWait(ctx context.Context, p service.CellPost) error {
+	return s.completePost(ctx, p, false, false, false, true)
+}
+func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, terminal, waiting, touchHold, settleParent bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -292,7 +295,20 @@ func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, ter
 			return err
 		}
 	}
-	if terminal {
+	if settleParent {
+		_, err = tx.ExecContext(ctx, `WITH settled_hold AS (
+			UPDATE tool_gateway_run_holds SET terminal_seen=true,tool_wait=false,updated_at=now()
+			WHERE account_id=$1 AND target_digest=$2 AND group_id=$3 AND user_id=$4 AND session_digest=$5
+				AND ((fence=$6 AND accepted_order=$7) OR (tool_wait=true AND accepted_order<$7))
+			RETURNING account_id,session_digest,accepted_order
+		)
+		DELETE FROM tool_gateway_run_posts t USING settled_hold h
+		WHERE t.account_id=h.account_id AND t.session_digest=h.session_digest
+			AND t.accepted AND t.ordinal<h.accepted_order`, p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence, ordinal)
+		if err != nil {
+			return err
+		}
+	} else if terminal {
 		_, err = tx.ExecContext(ctx, `WITH terminal_hold AS (
 			UPDATE tool_gateway_run_holds SET terminal_seen=true,updated_at=now()
 			WHERE account_id=$1 AND session_digest=$2 AND fence=$3 AND accepted_order=$4

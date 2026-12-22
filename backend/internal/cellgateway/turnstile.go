@@ -954,9 +954,17 @@ func (g *Gateway) executeMessagesOnLease(
 	}
 
 	subScopeTurnTerminal := post.SubScope && (turnTerminal || sinkOut.agwTurnTerminal)
+	compactionSettledParent := sinkOut.compactionSettledParent ||
+		strings.EqualFold(strings.TrimSpace(resp.Header.Get(CompactionSettledParentHeader)), "true")
 
 	var disposition LeaseDisposition
 	switch {
+	case relayErr == nil && compactionSettledParent:
+		d, tErr := accSeg.CompleteCompactionSettledParent(cellCtx)
+		if tErr != nil {
+			slog.Warn("cell_compaction_settled_parent_hold_release_failed", "account_id", account.ID)
+		}
+		disposition = d
 	case relayErr == nil && subScopeTurnTerminal:
 		d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
 		if tErr != nil {

@@ -24,6 +24,9 @@ const (
 	billableUsageSSEPrefix           = ": agw-billable-usage "
 	turnTerminalSSEPrefix            = ": agw-turn-terminal "
 	turnTerminalSSEBare              = ": agw-turn-terminal"
+	CompactionSettledParentHeader    = "X-AGW-Compaction-Settled-Parent"
+	compactionSettledParentSSEPrefix = ": agw-compaction-settled-parent "
+	compactionSettledParentSSEBare   = ": agw-compaction-settled-parent"
 	SegmentOutcomeHeader             = "X-AGW-Segment-Outcome"
 	TurnTerminalHeader               = "X-AGW-Turn-Terminal"
 	IngressAuthRefusedHeader         = "X-AGW-Ingress-Auth-Refused"
@@ -915,17 +918,18 @@ func newBoundedSSESplit(cfg *config.Config, maxLineSize int) bufio.SplitFunc {
 }
 
 type segmentSinkOutcome struct {
-	usage               BillingUsage
-	hasBillableUsage    bool
-	firstTokenMs        *int
-	clientDisconnect    bool
-	wroteToClient       bool
-	turnTerminal        bool
-	agwTurnTerminal     bool
-	toolWait            bool
-	streamErrorWritten  bool
-	streamModelNotFound bool
-	observer            responseObserver
+	usage                   BillingUsage
+	hasBillableUsage        bool
+	firstTokenMs            *int
+	clientDisconnect        bool
+	wroteToClient           bool
+	turnTerminal            bool
+	agwTurnTerminal         bool
+	compactionSettledParent bool
+	toolWait                bool
+	streamErrorWritten      bool
+	streamModelNotFound     bool
+	observer                responseObserver
 }
 
 func (g *Gateway) relayNonStreamingResponse(
@@ -977,6 +981,7 @@ func (g *Gateway) relayNonStreamingResponse(
 	reason := jGetBytes(body, "stop_reason").String()
 	out.turnTerminal = isMessage && EndsTurn(reason)
 	out.toolWait = isMessage && reason == "tool_use"
+	out.compactionSettledParent = strings.EqualFold(strings.TrimSpace(resp.Header.Get(CompactionSettledParentHeader)), "true")
 
 	if billable := parseBillableUsageHeader(account, resp.Header); billable != nil {
 		out.usage = *billable
@@ -1237,6 +1242,20 @@ func (g *Gateway) relayStreamingResponse(
 			}
 			if line == turnTerminalSSEBare {
 				out.agwTurnTerminal = false
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if after, hasPrefix := strings.CutPrefix(line, compactionSettledParentSSEPrefix); hasPrefix {
+				out.compactionSettledParent = strings.EqualFold(strings.TrimSpace(after), "true")
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if line == compactionSettledParentSSEBare {
+				out.compactionSettledParent = false
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if strings.HasPrefix(line, ": agw-") {
 				skipBlankAfterAGWComment = true
 				continue
 			}
