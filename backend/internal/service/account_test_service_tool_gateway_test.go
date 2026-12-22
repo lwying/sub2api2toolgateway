@@ -39,6 +39,13 @@ func TestToolGatewayAccountTestSendsConversationHeaderAndReadToolDeclaration(t *
 	var capturedHeader http.Header
 	var capturedBody map[string]any
 	upstream := &systemOneHTTPUpstream{do: func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && req.URL.Path == "/v1/models" {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"claude-sonnet-5-5"}]}`)),
+			}, nil
+		}
 		capturedHeader = req.Header.Clone()
 		raw, err := io.ReadAll(req.Body)
 		if err != nil {

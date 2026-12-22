@@ -3217,6 +3217,8 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 		BaseURL      string            `json:"base_url"`
 		APIKey       string            `json:"api_key" binding:"required"`
 		ModelMapping map[string]string `json:"model_mapping"`
+		Extra        map[string]any    `json:"extra"`
+		ProxyID      *int64            `json:"proxy_id" binding:"omitempty,gt=0"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -3230,11 +3232,25 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	tempAccount := &service.Account{
 		Platform: req.Platform,
 		Type:     req.Type,
+		ProxyID:  req.ProxyID,
+		Extra:    req.Extra,
 		Credentials: map[string]any{
 			"api_key":       req.APIKey,
 			"base_url":      req.BaseURL,
 			"model_mapping": modelMapping,
 		},
+	}
+	if req.ProxyID != nil {
+		if h.adminService == nil {
+			response.InternalError(c, "Admin service is not configured")
+			return
+		}
+		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		tempAccount.Proxy = proxy
 	}
 
 	if h.accountTestService == nil {

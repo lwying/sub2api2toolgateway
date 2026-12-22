@@ -15,7 +15,7 @@
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <label class="input-label mb-0">{{ t('common.name') }}</label>
           <UpstreamGroupSyncButton
-            v-if="account.type === 'apikey' || (account.platform === 'antigravity' && account.type === 'upstream')"
+            v-if="(account.type === 'apikey' || (account.platform === 'antigravity' && account.type === 'upstream')) && !(account.platform === 'anthropic' && toolGatewayEnabled)"
             v-model:name="form.name"
             v-model:notes="form.notes"
             :source="upstreamGroupSource"
@@ -2005,7 +2005,7 @@
             }}
           </p>
           <div
-            v-if="account?.type === 'apikey'"
+            v-if="account?.type === 'apikey' && !(account?.platform === 'anthropic' && toolGatewayEnabled)"
             class="mt-3 flex items-center justify-between gap-3"
           >
             <div class="min-w-0">
@@ -2364,7 +2364,7 @@
       </div>
 
       <div
-        v-if="account?.type === 'apikey'"
+        v-if="account?.type === 'apikey' && !(account?.platform === 'anthropic' && toolGatewayEnabled)"
         class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div>
@@ -4424,6 +4424,13 @@ type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
 const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const toolGatewayEnabled = ref(false)
+watch(toolGatewayEnabled, (enabled) => {
+  if (enabled) {
+    upstreamBillingAutoProbeEnabled.value = false
+    upstreamBillingRateSyncEnabled.value = false
+    upstreamGroupSyncEnabled.value = false
+  }
+})
 const cellId = ref('')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
@@ -6100,10 +6107,11 @@ const handleSubmit = async () => {
     if (props.account.type === 'apikey') {
       if (form.name === props.account.name) delete updatePayload.name
       if (form.notes === (props.account.notes || '')) delete updatePayload.notes
-      updatePayload.upstream_billing_group_sync_enabled = upstreamGroupSyncEnabled.value
-      updatePayload.upstream_billing_probe_enabled = upstreamBillingAutoProbeEnabled.value
-      updatePayload.upstream_billing_rate_sync_enabled = upstreamBillingRateSyncEnabled.value
-      if (upstreamBillingRateSyncEnabled.value) {
+      const isToolGatewayEdit = props.account.platform === 'anthropic' && toolGatewayEnabled.value
+      updatePayload.upstream_billing_group_sync_enabled = isToolGatewayEdit ? false : upstreamGroupSyncEnabled.value
+      updatePayload.upstream_billing_probe_enabled = isToolGatewayEdit ? false : upstreamBillingAutoProbeEnabled.value
+      updatePayload.upstream_billing_rate_sync_enabled = isToolGatewayEdit ? false : upstreamBillingRateSyncEnabled.value
+      if (!isToolGatewayEdit && upstreamBillingRateSyncEnabled.value) {
         delete updatePayload.rate_multiplier
       }
     }

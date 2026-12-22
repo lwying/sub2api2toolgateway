@@ -612,7 +612,7 @@ export interface SyncUpstreamModelsResult {
   models: string[]
   metadata?: Record<string, UpstreamModelMetadata>
   warnings?: UpstreamModelSyncWarning[]
-  discovery_source?: 'upstream' | 'configured_fallback'
+  discovery_source?: 'upstream' | 'configured_fallback' | 'cell_upstream_dynamic'
   grok_model_diagnostics?: GrokModelDiagnostics
 }
 
@@ -650,6 +650,8 @@ export interface SyncUpstreamPreviewParams {
   base_url?: string
   api_key: string
   model_mapping?: Record<string, string>
+  extra?: Record<string, unknown>
+  proxy_id?: number
 }
 
 /**

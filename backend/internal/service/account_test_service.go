@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
@@ -157,7 +158,9 @@ type AccountTestService struct {
 	agentIdentityWS           agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
-	grokWSDialer openAIWSClientDialer
+	grokWSDialer            openAIWSClientDialer
+	toolGatewayTestMu       sync.Mutex
+	toolGatewayTestInFlight map[int64]struct{}
 }
 
 func (s *AccountTestService) SetSettingService(settingService *SettingService) {
@@ -720,38 +723,189 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	return s.processClaudeStream(c, resp.Body)
 }
 
+const (
+	toolGatewayStage1Timeout = 10 * time.Second
+	toolGatewayStage2Timeout = 30 * time.Second
+)
+
+func (s *AccountTestService) acquireToolGatewayTestSlot(accountID int64) (func(), bool) {
+	if s == nil || accountID <= 0 {
+		return func() {}, true
+	}
+	s.toolGatewayTestMu.Lock()
+	defer s.toolGatewayTestMu.Unlock()
+	if s.toolGatewayTestInFlight == nil {
+		s.toolGatewayTestInFlight = make(map[int64]struct{})
+	}
+	if _, busy := s.toolGatewayTestInFlight[accountID]; busy {
+		return nil, false
+	}
+	s.toolGatewayTestInFlight[accountID] = struct{}{}
+	return func() {
+		s.toolGatewayTestMu.Lock()
+		delete(s.toolGatewayTestInFlight, accountID)
+		s.toolGatewayTestMu.Unlock()
+	}, true
+}
+
+func redactCellTestError(msg string, account *Account, authToken string) string {
+	out := msg
+	if authToken != "" {
+		out = strings.ReplaceAll(out, authToken, "[REDACTED]")
+	}
+	if account != nil {
+		if ct := account.GetCredential("cell_key_ciphertext"); ct != "" {
+			out = strings.ReplaceAll(out, ct, "[REDACTED]")
+		}
+		if pk := strings.TrimSpace(account.GetCredential("api_key")); pk != "" {
+			out = strings.ReplaceAll(out, pk, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func toolGatewayStage1SupportsModel(account *Account, rawModels []string, isDynamic bool, requested, mapped string) bool {
+	if cellgateway.IsRetiredModel(requested) || cellgateway.IsRetiredModel(mapped) {
+		return false
+	}
+	if !account.IsModelSupported(requested) {
+		return false
+	}
+	if isDynamic {
+		return true
+	}
+	normReq := strings.ToLower(strings.TrimSpace(cellgateway.NormalizeCapabilityModel(requested)))
+	normMap := strings.ToLower(strings.TrimSpace(cellgateway.NormalizeCapabilityModel(mapped)))
+	for _, raw := range rawModels {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		normID := strings.ToLower(strings.TrimSpace(cellgateway.NormalizeCapabilityModel(raw)))
+		if id == strings.ToLower(strings.TrimSpace(requested)) ||
+			id == strings.ToLower(strings.TrimSpace(mapped)) ||
+			(normID != "" && (normID == normReq || normID == normMap)) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectToolGatewayTestModel(account *Account, rawModels []string, isDynamic bool, explicitModelID string) (string, error) {
+	trimmed := strings.TrimSpace(explicitModelID)
+	if trimmed != "" {
+		mapped := account.GetMappedModel(trimmed)
+		if !toolGatewayStage1SupportsModel(account, rawModels, isDynamic, trimmed, mapped) {
+			return "", fmt.Errorf("Model %q is not supported by this Cell", trimmed)
+		}
+		return mapped, nil
+	}
+
+	// Default preference: claude-sonnet-5-5 when supported by Stage 1 (or @upstream dynamic mode).
+	defaultCandidate := "claude-sonnet-5-5"
+	defaultMapped := account.GetMappedModel(defaultCandidate)
+	if toolGatewayStage1SupportsModel(account, rawModels, isDynamic, defaultCandidate, defaultMapped) {
+		return defaultMapped, nil
+	}
+
+	candidates := rawModels
+	if isDynamic {
+		if ca := account.toCellGatewayAccount(); ca != nil {
+			if expanded := ca.ListingModelIDs(); len(expanded) > 0 {
+				candidates = expanded
+			}
+		}
+	}
+	for _, raw := range candidates {
+		candidate := strings.TrimSpace(raw)
+		if candidate == "" || cellgateway.IsRetiredModel(candidate) {
+			continue
+		}
+		mapped := account.GetMappedModel(candidate)
+		if cellgateway.IsRetiredModel(mapped) || !account.IsModelSupported(candidate) {
+			continue
+		}
+		return mapped, nil
+	}
+	return "", errors.New("Cell returned no supported non-retired test model")
+}
+
 func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
 	ctx := c.Request.Context()
 
-	testModelID := strings.TrimSpace(modelID)
-	if testModelID == "" {
-		testModelID = "claude-sonnet-5-5"
-	}
-	testModelID = account.GetMappedModel(testModelID)
+	// Always commit and flush SSE headers before any error-returning validation,
+	// credential unseal, or Stage 1 network probe so clients always receive SSE error frames.
+	ensureSSEHeaders(c)
 
 	u, err := account.cellOrigin()
 	if err != nil {
-		return s.sendErrorAndEnd(c, err.Error())
+		return s.sendErrorAndEnd(c, redactCellTestError(err.Error(), account, ""))
 	}
-	if _, err := s.validateUpstreamBaseURL(u.String()); err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
+	normalizedOrigin, err := s.validateUpstreamBaseURL(u.String())
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", redactCellTestError(err.Error(), account, "")))
 	}
-	u.Path = "/v1/messages"
 
 	authToken, err := account.resolveCellAPIKey(s.cfg)
 	if err != nil {
-		return s.sendErrorAndEnd(c, err.Error())
+		return s.sendErrorAndEnd(c, redactCellTestError(err.Error(), account, ""))
 	}
+	authToken = strings.TrimSpace(authToken)
 	if authToken == "" {
 		return s.sendErrorAndEnd(c, "No API key available")
 	}
 
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.Flush()
+	proxyURL, err := account.cellProxyURL()
+	if err != nil {
+		return s.sendErrorAndEnd(c, redactCellTestError(err.Error(), account, authToken))
+	}
 
+	releaseSlot, acquired := s.acquireToolGatewayTestSlot(account.ID)
+	if !acquired {
+		return s.sendErrorAndEnd(c, "A connection test is already in progress for this ToolGateway account; please retry shortly")
+	}
+	defer releaseSlot()
+
+	// Stage 1: Control-plane & model catalog preflight (GET /v1/models, zero executor launch).
+	stage1Ctx, stage1Cancel := context.WithTimeout(ctx, toolGatewayStage1Timeout)
+	defer stage1Cancel()
+	stage1ReqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(stage1Ctx, HTTPUpstreamProfileToolGateway))
+	stage1Req, err := http.NewRequestWithContext(stage1ReqCtx, http.MethodGet, buildV1ModelsURL(normalizedOrigin), nil)
+	if err != nil {
+		return s.sendErrorAndEnd(c, "Failed to create Stage 1 model list request")
+	}
+	stage1Req.Header.Set("Accept", "application/json")
+	stage1Req.Header.Set("anthropic-version", "2023-06-01")
+	stage1Req.Header.Set("Authorization", "Bearer "+authToken)
+	stage1Req.Header.Set("X-Api-Key", authToken)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(stage1Req.Context()), stage1Req.Header)
+
+	stage1Resp, err := s.httpUpstream.Do(stage1Req, proxyURL, account.ID, account.Concurrency)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Stage 1 control-plane check failed: %s", redactCellTestError(err.Error(), account, authToken)))
+	}
+	stage1Limit := resolveModelsListReadLimit(s.cfg)
+	stage1Body, stage1ReadErr := io.ReadAll(io.LimitReader(stage1Resp.Body, stage1Limit+1))
+	_ = stage1Resp.Body.Close()
+	if stage1ReadErr != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Stage 1 model list read failed: %s", redactCellTestError(stage1ReadErr.Error(), account, authToken)))
+	}
+	if stage1Resp.StatusCode < http.StatusOK || stage1Resp.StatusCode >= http.StatusMultipleChoices {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Stage 1 /v1/models returned %d: %s", stage1Resp.StatusCode, redactCellTestError(string(stage1Body), account, authToken)))
+	}
+	rawModels, err := extractUpstreamModelIDs(stage1Body)
+	if err != nil || len(rawModels) == 0 {
+		return s.sendErrorAndEnd(c, "Stage 1 /v1/models returned no supported models")
+	}
+
+	isDynamic := isCellUpstreamDynamicModelList(rawModels)
+	testModelID, err := selectToolGatewayTestModel(account, rawModels, isDynamic, modelID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+
+	// Stage 2: Bounded 30s single-flight real executor probe (POST /v1/messages).
+	stage2Ctx, stage2Cancel := context.WithTimeout(ctx, toolGatewayStage2Timeout)
+	defer stage2Cancel()
+
+	u.Path = "/v1/messages"
 	testPrompt := strings.TrimSpace(prompt)
 	if testPrompt == "" {
 		testPrompt = "Reply with OK only. Do not call any tools."
@@ -774,6 +928,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 		},
 		// Declare minimal read-only Read schema so AGW Gateway turn_intake admits the turn
 		// without side_request_unsupported while the prompt finishes in a single text turn.
+		// Never send sampling params (temperature/top_p/top_k) forbidden on Claude 5.6+.
 		"tools": []map[string]any{
 			{
 				"name":        "Read",
@@ -795,7 +950,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
-	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileToolGateway))
+	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(stage2Ctx, HTTPUpstreamProfileToolGateway))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u.String(), bytes.NewReader(payloadBytes))
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create request")
@@ -807,21 +962,18 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("X-Api-Key", authToken)
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
-
-	proxyURL, err := account.cellProxyURL()
-	if err != nil {
-		return s.sendErrorAndEnd(c, err.Error())
-	}
+	// Never forward auxiliary request class on a fresh probe session (would 409 turn_interrupted).
+	req.Header.Del("X-Claude-Code-Request-Class")
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", redactCellTestError(err.Error(), account, authToken)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
+		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, redactCellTestError(string(body), account, authToken))
 		return s.sendErrorAndEnd(c, errMsg)
 	}
 
@@ -3567,8 +3719,22 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 	c.Writer.Flush()
 }
 
+func ensureSSEHeaders(c *gin.Context) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	if !strings.Contains(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream") {
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+	}
+	c.Writer.Flush()
+}
+
 // sendErrorAndEnd sends an error event and ends the stream
 func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) error {
+	ensureSSEHeaders(c)
 	logAccountTestError(c, errorMsg)
 	s.sendEvent(c, TestEvent{Type: "error", Error: errorMsg})
 	return fmt.Errorf("%s", errorMsg)

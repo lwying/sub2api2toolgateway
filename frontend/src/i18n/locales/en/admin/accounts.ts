@@ -938,6 +938,8 @@ export default {
         'Model IDs were synced, but no capability metadata could be updated.',
       syncUpstreamModelsMetadataPartial:
         'Some model capabilities were updated; remaining models are still incomplete.',
+      syncUpstreamModelsCellDynamicNotice:
+        'This Cell uses a dynamic subscription catalog (@upstream). Leave the model whitelist empty to automatically follow future models; saving a whitelist turns it into a static model restriction.',
       clearAllModels: 'Clear all models',
       customModelName: 'Custom model name',
       enterCustomModelName: 'Enter custom model name',

@@ -120,6 +120,15 @@
       </button>
     </div>
 
+    <!-- Dynamic Cell @upstream Catalog Notice -->
+    <div
+      v-if="isDynamicCellCatalog"
+      data-testid="cell-upstream-dynamic-notice"
+      class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-300"
+    >
+      {{ t('admin.accounts.syncUpstreamModelsCellDynamicNotice') }}
+    </div>
+
     <!-- Custom Model Input -->
     <div class="mb-3">
       <label class="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.customModelName') }}</label>
@@ -171,6 +180,9 @@ const props = withDefaults(defineProps<{
     type: string
     base_url?: string
     api_key: string
+    model_mapping?: Record<string, string>
+    extra?: Record<string, unknown>
+    proxy_id?: number
   }
   showSyncButton?: boolean
 }>(), { showSyncButton: true })
@@ -189,6 +201,7 @@ const searchQuery = ref('')
 const customModel = ref('')
 const isComposing = ref(false)
 const isSyncingUpstream = ref(false)
+const isDynamicCellCatalog = ref(false)
 let upstreamSyncVersion = 0
 
 watch(
@@ -196,6 +209,7 @@ watch(
   () => {
     upstreamSyncVersion += 1
     isSyncingUpstream.value = false
+    isDynamicCellCatalog.value = false
   }
 )
 
@@ -331,9 +345,11 @@ const syncUpstreamModels = async () => {
     if (!isCurrentSync()) return
 
     if (result.discovery_source === 'configured_fallback') {
+      isDynamicCellCatalog.value = false
       appStore.showWarning(t('admin.accounts.grokModelDiagnostics.configuredFallback'))
       return
     }
+    isDynamicCellCatalog.value = result.discovery_source === 'cell_upstream_dynamic'
 
     const upstreamModels = result.models.map(model => model.trim()).filter(Boolean)
     if (upstreamModels.length === 0) {

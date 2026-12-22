@@ -501,6 +501,12 @@ func (s *UpstreamBillingProbeService) probeAccountWithMode(ctx context.Context, 
 		if loadErr != nil {
 			return nil, loadErr
 		}
+		if account != nil && account.IsToolGateway() {
+			if requireEnabled {
+				return nil, nil
+			}
+			return s.probeLoadedAccount(ctx, account, intervalMinutes)
+		}
 		if !isUpstreamBillingProbeAccount(account) {
 			return nil, ErrUpstreamBillingProbeAccountInvalid
 		}
@@ -630,6 +636,9 @@ var errBillingUnsupported = errors.New("unsupported")
 
 func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account *Account, includeGroup bool, now time.Time) (upstreamBillingReply, error) {
 	var result upstreamBillingReply
+	if account != nil && account.IsToolGateway() {
+		return result, errBillingUnsupported
+	}
 	if s.accountTestService == nil || s.accountTestService.httpUpstream == nil {
 		return result, errors.New("transport_unavailable")
 	}
@@ -1113,7 +1122,7 @@ func IsUpstreamBillingProbeIdentity(platform, accountType string) bool {
 }
 
 func isUpstreamBillingProbeAccount(account *Account) bool {
-	return account != nil && IsUpstreamBillingProbeIdentity(account.Platform, account.Type)
+	return account != nil && !account.IsToolGateway() && IsUpstreamBillingProbeIdentity(account.Platform, account.Type)
 }
 
 // upstreamBillingProbeOfficialAPIDomains lists the root domains of official

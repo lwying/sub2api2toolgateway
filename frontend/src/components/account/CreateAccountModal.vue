@@ -49,7 +49,7 @@
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <label class="input-label mb-0">{{ t('admin.accounts.accountName') }}</label>
           <UpstreamGroupSyncButton
-            v-if="form.type === 'apikey'"
+            v-if="form.type === 'apikey' && !(form.platform === 'anthropic' && toolGatewayEnabled)"
             v-model:name="form.name"
             v-model:notes="form.notes"
             :source="upstreamGroupSource"
@@ -1712,8 +1712,9 @@
           <p v-if="apiKeyHint" class="input-hint">{{ apiKeyHint }}</p>
         </div>
 
-        <!-- 上游倍率自动探测：全部 API-key 平台可用（所在区块已限定 apikey 类型） -->
+        <!-- 上游倍率自动探测：全部 API-key 平台可用（ToolGateway Cell 账号不适用） -->
         <div
+          v-if="!(form.platform === 'anthropic' && toolGatewayEnabled)"
           class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
         >
           <div>
@@ -4960,12 +4961,21 @@ const syncPreviewCredentials = computed(() => {
     allowedModels.value,
     modelMappings.value
   )
+  const extra =
+    form.platform === 'anthropic' && accountCategory.value === 'apikey' && toolGatewayEnabled.value
+      ? {
+          tool_gateway_mode: true,
+          cell_id: resolveToolGatewayCellId(cellId.value, apiKeyValue.value || form.name)
+        }
+      : undefined
   return {
     platform: form.platform,
     type: form.type,
     base_url: previewBaseUrl.value || undefined,
     api_key: apiKeyValue.value,
-    ...(modelMapping ? { model_mapping: modelMapping } : {})
+    ...(modelMapping ? { model_mapping: modelMapping } : {}),
+    ...(extra ? { extra } : {}),
+    ...(form.proxy_id ? { proxy_id: form.proxy_id } : {})
   }
 })
 
@@ -5102,6 +5112,12 @@ const codexFingerprintModeOptions = computed(() => [
 ])
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const toolGatewayEnabled = ref(false)
+watch(toolGatewayEnabled, (enabled) => {
+  if (enabled) {
+    upstreamBillingAutoProbeEnabled.value = false
+    upstreamGroupSyncEnabled.value = false
+  }
+})
 const cellId = ref('')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
@@ -6687,12 +6703,13 @@ const handleSubmit = async () => {
   form.credentials = credentials
   const extra = buildAnthropicExtra(buildOpenAIExtra())
 
+  const isToolGatewaySubmit = form.platform === 'anthropic' && toolGatewayEnabled.value
   await doCreateAccount({
     ...form,
     group_ids: form.group_ids,
     extra: withUpstreamRequestIdHeader(extra),
-    upstream_billing_probe_enabled: upstreamBillingAutoProbeEnabled.value,
-    upstream_billing_group_sync_enabled: upstreamGroupSyncEnabled.value,
+    upstream_billing_probe_enabled: isToolGatewaySubmit ? false : upstreamBillingAutoProbeEnabled.value,
+    upstream_billing_group_sync_enabled: isToolGatewaySubmit ? false : upstreamGroupSyncEnabled.value,
     auto_pause_on_expired: autoPauseOnExpired.value
   })
 }

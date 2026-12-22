@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
@@ -26,6 +27,8 @@ const (
 	UpstreamModelMetadataExtraKey             = "upstream_model_metadata"
 	UpstreamModelMetadataIncompleteCode       = "upstream_model_metadata_incomplete"
 	UpstreamModelMetadataPartialCode          = "upstream_model_metadata_partial"
+	UpstreamModelCellDynamicCatalogCode       = "cell_upstream_dynamic_catalog"
+	DiscoverySourceCellUpstreamDynamic        = "cell_upstream_dynamic"
 
 	vertexPublisherModelsPageSize    = 300
 	vertexPublisherModelsMaxPages    = 20
@@ -261,6 +264,23 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		return nil, newUpstreamModelSyncInternalError("Failed to save upstream model catalog", saveErr)
 	}
 	catalog := &UpstreamModelCatalog{Models: models, Metadata: make(map[string]UpstreamModelMetadata)}
+	if account != nil && account.IsToolGateway() && liveListAvailable {
+		if isCellUpstreamDynamicModelList(models) {
+			if ca := account.toCellGatewayAccount(); ca != nil {
+				if expanded := ca.ListingModelIDs(); len(expanded) > 0 {
+					models = expanded
+					catalog.Models = expanded
+				}
+			}
+			catalog.DiscoverySource = DiscoverySourceCellUpstreamDynamic
+			catalog.Warnings = append(catalog.Warnings, UpstreamModelSyncWarning{
+				Code:    UpstreamModelCellDynamicCatalogCode,
+				Message: "This Cell uses a dynamic subscription catalog (@upstream). Leave the model whitelist empty to automatically follow future models; saving a whitelist turns it into a static model restriction.",
+			})
+		} else {
+			catalog.DiscoverySource = "upstream"
+		}
+	}
 	if account != nil && account.IsGrok() {
 		if grokObservation != nil && grokObservation.Attempt.Status == grokCatalogStatusConfiguredFallback {
 			catalog.DiscoverySource = "configured_fallback"
@@ -289,7 +309,18 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	capabilityIDs := capabilitySyncModelIDs(enrichIDs)
 
 	source := "upstream"
-	if upstreamCatalogNeedsRegistry(capabilityIDs, catalog.Metadata) {
+	if account != nil && account.IsToolGateway() {
+		// ToolGateway Cells run on private intranets; never call public models.dev.
+		// Fill complete built-in Claude metadata so capability snapshots succeed cleanly.
+		for _, modelID := range enrichIDs {
+			fallback := builtInClaudeUpstreamModelMetadata(modelID)
+			merged, changed := mergeUpstreamModelMetadata(catalog.Metadata[modelID], fallback)
+			catalog.Metadata[modelID] = merged
+			if changed {
+				source = "builtin_claude"
+			}
+		}
+	} else if upstreamCatalogNeedsRegistry(capabilityIDs, catalog.Metadata) {
 		if registryMetadata, registryErr := s.fetchModelsDevMetadata(ctx, account, enrichIDs); registryErr == nil {
 			for modelID, fallback := range registryMetadata {
 				current := catalog.Metadata[modelID]
@@ -880,7 +911,19 @@ func (s *AccountTestService) keepGrokCatalogFailure(ctx context.Context, account
 
 // readUpstreamModelsResponse 发送模型列表请求并读取受限大小的响应体；非 2xx 返回带状态码的同步错误。
 func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, account *Account) ([]byte, error) {
-	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	var (
+		resp *http.Response
+		err  error
+	)
+	if account != nil && account.IsToolGateway() {
+		proxyURL, proxyErr := account.cellProxyURL()
+		if proxyErr != nil {
+			return nil, newUpstreamModelSyncConfigError(proxyErr.Error(), proxyErr)
+		}
+		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	} else {
+		resp, err = s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	}
 	if err != nil {
 		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
@@ -1002,6 +1045,8 @@ func listVertexGeminiPublisherModels(location string, fetchPage func(page int, l
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
 	switch {
+	case account.IsToolGateway():
+		return s.buildToolGatewayUpstreamModelsRequest(ctx, account)
 	case account.Platform == PlatformAntigravity:
 		return s.buildAntigravityAPIKeyModelsRequest(ctx, account)
 	case account.IsGrok():
@@ -1100,6 +1145,97 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 	}
 	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
+}
+
+func (s *AccountTestService) buildToolGatewayUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	u, err := account.cellOrigin()
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError(err.Error(), err)
+	}
+	normalizedBaseURL, err := s.validateUpstreamBaseURL(u.String())
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid ToolGateway base URL", err)
+	}
+	authToken, err := account.resolveCellAPIKey(s.cfg)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError(err.Error(), err)
+	}
+	authToken = strings.TrimSpace(authToken)
+	if authToken == "" {
+		return nil, newUpstreamModelSyncConfigError("No Cell API key is available", nil)
+	}
+	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileToolGateway))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, buildV1ModelsURL(normalizedBaseURL), nil)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid ToolGateway model list URL", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("Authorization", "Bearer "+authToken)
+	req.Header.Set("X-Api-Key", authToken)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	return req, nil
+}
+
+// isCellUpstreamDynamicModelList reports whether a Cell GET /v1/models response
+// represents @upstream dynamic mode (short-alias advertisement with optional
+// single fixed runtime default model).
+func isCellUpstreamDynamicModelList(models []string) bool {
+	if len(models) == 0 {
+		return false
+	}
+	shortAliases := map[string]struct{}{
+		"haiku":  {},
+		"sonnet": {},
+		"opus":   {},
+		"fable":  {},
+	}
+	seenAlias := make(map[string]struct{}, len(shortAliases))
+	concreteCount := 0
+	for _, raw := range models {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if id == "" {
+			continue
+		}
+		if _, ok := shortAliases[id]; ok {
+			seenAlias[id] = struct{}{}
+			continue
+		}
+		concreteCount++
+	}
+	if len(seenAlias) > 0 && concreteCount == 0 {
+		return true
+	}
+	return len(seenAlias) == len(shortAliases) && concreteCount == 1
+}
+
+func builtInClaudeUpstreamModelMetadata(modelID string) UpstreamModelMetadata {
+	trimmed := strings.TrimSpace(modelID)
+	canonical := cellgateway.NormalizeCapabilityModel(trimmed)
+	if canonical == "" {
+		canonical = trimmed
+	}
+	reasoning := true
+	contextWindow := int64(200000)
+	maxContextWindow := int64(1000000)
+	maxOutputTokens := int64(64000)
+	lower := strings.ToLower(canonical)
+	if strings.Contains(lower, "-5-") || strings.HasSuffix(lower, "-5") || strings.Contains(lower, "fable") || strings.Contains(lower, "opus-4-6") || strings.Contains(lower, "opus-4-7") || strings.Contains(lower, "opus-4-8") {
+		contextWindow = 1000000
+		maxContextWindow = 1000000
+		maxOutputTokens = 128000
+	}
+	return UpstreamModelMetadata{
+		ID:                       trimmed,
+		DisplayName:              trimmed,
+		Reasoning:                &reasoning,
+		DefaultReasoningLevel:    "medium",
+		SupportedReasoningLevels: []string{"low", "medium", "high"},
+		InputModalities:          []string{"text", "image"},
+		ContextWindow:            contextWindow,
+		MaxContextWindow:         maxContextWindow,
+		MaxOutputTokens:          maxOutputTokens,
+	}
 }
 
 func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {

@@ -277,7 +277,19 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await wrapper.get('[data-testid="account-base-url"]').setValue('https://node.example:8443')
     await wrapper.get('#create-account-form').trigger('submit.prevent')
     await flushPromises()
-    expect(createAccountMock.mock.calls[0][0]).toMatchObject({extra:{tool_gateway_mode:true, cell_id:'cell-01'},credentials:{base_url:'https://node.example:8443',api_key:'test-cell-key'}})
+    expect(createAccountMock.mock.calls[0][0]).toMatchObject({
+      extra: { tool_gateway_mode: true, cell_id: 'cell-01' },
+      credentials: { base_url: 'https://node.example:8443', api_key: 'test-cell-key' },
+      upstream_billing_probe_enabled: false
+    })
+    expect(wrapper.find('[data-testid="upstream-billing-auto-probe"]').exists()).toBe(false)
+    const selectorProps = wrapper.findComponent(ModelWhitelistSelectorStub).props() as {
+      syncCredentials?: { extra?: Record<string, unknown>; proxy_id?: number }
+    }
+    expect(selectorProps.syncCredentials?.extra).toMatchObject({
+      tool_gateway_mode: true,
+      cell_id: 'cell-01'
+    })
     wrapper.unmount()
   })
 

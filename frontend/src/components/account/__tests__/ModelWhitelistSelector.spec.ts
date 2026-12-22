@@ -628,4 +628,34 @@ describe('ModelWhitelistSelector', () => {
     expect(showSuccess).not.toHaveBeenCalled()
     expect(showWarning).not.toHaveBeenCalled()
   })
+
+  it('renders the dynamic @upstream catalog notice when discovery_source is cell_upstream_dynamic and forwards extra and proxy_id on preview', async () => {
+    syncUpstreamModelsPreview.mockResolvedValue({
+      models: ['claude-sonnet-5-6', 'claude-opus-5-6'],
+      discovery_source: 'cell_upstream_dynamic'
+    })
+    const previewCredentials = {
+      platform: 'anthropic',
+      type: 'apikey',
+      base_url: 'https://cell.internal:8443',
+      api_key: 'cell-key',
+      proxy_id: 7,
+      extra: { tool_gateway_mode: true, cell_id: 'cell-01' }
+    }
+    const wrapper = mountSelector({
+      platform: 'anthropic',
+      syncCredentials: previewCredentials
+    })
+
+    expect(wrapper.find('[data-testid="cell-upstream-dynamic-notice"]').exists()).toBe(false)
+    await syncButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(syncUpstreamModelsPreview).toHaveBeenCalledWith(previewCredentials)
+    expect(wrapper.get('[data-testid="cell-upstream-dynamic-notice"]').text()).toContain(
+      'admin.accounts.syncUpstreamModelsCellDynamicNotice'
+    )
+    expect(wrapper.emitted('update:modelValue')).toEqual([[['claude-sonnet-5-6', 'claude-opus-5-6']]])
+    wrapper.unmount()
+  })
 })
