@@ -788,10 +788,23 @@ func toolGatewayStage1SupportsModel(account *Account, rawModels []string, isDyna
 	return false
 }
 
+func resolveToolGatewayMappedModel(account *Account, model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || account == nil {
+		return trimmed
+	}
+	if ca := account.toCellGatewayAccount(); ca != nil {
+		if mapped, ok := ca.ResolveMappedModelNormalized(trimmed); ok && strings.TrimSpace(mapped) != "" {
+			return strings.TrimSpace(mapped)
+		}
+	}
+	return account.GetMappedModel(trimmed)
+}
+
 func selectToolGatewayTestModel(account *Account, rawModels []string, isDynamic bool, explicitModelID string) (string, error) {
 	trimmed := strings.TrimSpace(explicitModelID)
 	if trimmed != "" {
-		mapped := account.GetMappedModel(trimmed)
+		mapped := resolveToolGatewayMappedModel(account, trimmed)
 		if !toolGatewayStage1SupportsModel(account, rawModels, isDynamic, trimmed, mapped) {
 			return "", fmt.Errorf("Model %q is not supported by this Cell", trimmed)
 		}
@@ -800,7 +813,7 @@ func selectToolGatewayTestModel(account *Account, rawModels []string, isDynamic 
 
 	// Default preference: claude-sonnet-5-5 when supported by Stage 1 (or @upstream dynamic mode).
 	defaultCandidate := "claude-sonnet-5-5"
-	defaultMapped := account.GetMappedModel(defaultCandidate)
+	defaultMapped := resolveToolGatewayMappedModel(account, defaultCandidate)
 	if toolGatewayStage1SupportsModel(account, rawModels, isDynamic, defaultCandidate, defaultMapped) {
 		return defaultMapped, nil
 	}
@@ -818,13 +831,13 @@ func selectToolGatewayTestModel(account *Account, rawModels []string, isDynamic 
 		if candidate == "" || cellgateway.IsRetiredModel(candidate) {
 			continue
 		}
-		mapped := account.GetMappedModel(candidate)
+		mapped := resolveToolGatewayMappedModel(account, candidate)
 		if cellgateway.IsRetiredModel(mapped) || !account.IsModelSupported(candidate) {
 			continue
 		}
 		return mapped, nil
 	}
-	return "", errors.New("Cell returned no supported non-retired test model")
+	return "", errors.New("cell returned no supported non-retired test model")
 }
 
 func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
@@ -866,7 +879,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 	// Stage 1: Control-plane & model catalog preflight (GET /v1/models, zero executor launch).
 	stage1Ctx, stage1Cancel := context.WithTimeout(ctx, toolGatewayStage1Timeout)
 	defer stage1Cancel()
-	stage1ReqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(stage1Ctx, HTTPUpstreamProfileToolGateway))
+	stage1ReqCtx := prepareToolGatewayOutboundContext(stage1Ctx, s.cfg, u)
 	stage1Req, err := http.NewRequestWithContext(stage1ReqCtx, http.MethodGet, buildV1ModelsURL(normalizedOrigin), nil)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Stage 1 model list request")
@@ -950,7 +963,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
-	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(stage2Ctx, HTTPUpstreamProfileToolGateway))
+	reqCtx := prepareToolGatewayOutboundContext(stage2Ctx, s.cfg, u)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u.String(), bytes.NewReader(payloadBytes))
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create request")

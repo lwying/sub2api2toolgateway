@@ -234,7 +234,9 @@ func newC56T04Config(caFile string) *config.Config {
 	cfg.Totp.EncryptionKey = strings.Repeat("0123456789abcdef", 4)
 	cfg.Totp.EncryptionKeyConfigured = true
 	cfg.Gateway.ToolGatewayCAFile = caFile
-	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.Enabled = true
+	cfg.Security.URLAllowlist.AllowPrivateHosts = true
+	cfg.Security.URLAllowlist.UpstreamHosts = []string{"127.0.0.1"}
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = false
 	return cfg
 }
@@ -638,4 +640,98 @@ func TestC56T04_UpstreamBillingProbe_ToolGatewayShortCircuitsUnsupported(t *test
 	acc.Extra[service.UpstreamBillingProbeEnabledExtraKey] = true
 	require.NoError(t, probeSvc.RunDue(context.Background()))
 	require.Equal(t, int32(0), hits.Load())
+}
+
+func TestC56T04_AdminToolGatewayEnforcesEZL01PublicHostsOnly(t *testing.T) {
+	var hits atomic.Int32
+	cellSrv, caFile := startSelfSignedCellServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	// Deliberately disable URLAllowlist (no explicit private-node opt-in): EZL-01
+	// must still attach WithHTTPUpstreamPublicHostsOnly and block 127.0.0.1 at dial time.
+	cfg := newC56T04Config(caFile)
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowPrivateHosts = false
+	cfg.Security.URLAllowlist.UpstreamHosts = nil
+
+	acc, _ := sealCellAccount(t, cfg, 501, cellSrv.URL, "cell-ezl01", "agw_secret_ezl01_006", "login", "pro", nil)
+	router, _, _ := setupC56T04Router(cfg, map[int64]*service.Account{501: acc}, nil)
+
+	// 1. SyncUpstreamModelsPreview targeting loopback without explicit allowlist opt-in must be blocked before reaching Cell.
+	previewBody, err := json.Marshal(map[string]any{
+		"platform": "anthropic",
+		"type":     "apikey",
+		"credentials": map[string]any{
+			"base_url": cellSrv.URL,
+			"api_key":  "agw_secret_ezl01_006",
+		},
+		"extra": map[string]any{
+			"tool_gateway_mode": true,
+			"cell_id":           "cell-ezl01",
+			"auth_mode":         "login",
+			"subscription_type": "pro",
+		},
+	})
+	require.NoError(t, err)
+	recPrev := httptest.NewRecorder()
+	reqPrev := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/sync-upstream-models-preview", bytes.NewReader(previewBody))
+	reqPrev.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recPrev, reqPrev)
+	require.NotEqual(t, http.StatusOK, recPrev.Code, "preview must block private host without explicit EZL-01 opt-in: %s", recPrev.Body.String())
+	require.Equal(t, int32(0), hits.Load(), "blocked preview must not dial private Cell")
+
+	// 2. TestAccountConnection targeting loopback without explicit opt-in must emit SSE error with zero hits.
+	recTest := httptest.NewRecorder()
+	reqTest := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/501/test", bytes.NewBufferString(`{}`))
+	reqTest.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recTest, reqTest)
+	require.Contains(t, recTest.Header().Get("Content-Type"), "text/event-stream")
+	require.Contains(t, recTest.Body.String(), `"type":"error"`)
+	require.Equal(t, int32(0), hits.Load(), "blocked test connection must not dial private Cell")
+}
+
+func TestC56T04_TestToolGatewayConnection_NonIdentityNormalizedModelMapping(t *testing.T) {
+	const cellSecret = "agw_secret_normmap_007"
+	var stage2Models []string
+	var mu sync.Mutex
+
+	cellSrv, caFile := startSelfSignedCellServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-5-5"}]}`))
+		case "/v1/messages":
+			raw, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(raw, &payload)
+			mu.Lock()
+			stage2Models = append(stage2Models, payload["model"].(string))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_nm\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\"}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+		}
+	}))
+
+	cfg := newC56T04Config(caFile)
+	acc, _ := sealCellAccount(t, cfg, 502, cellSrv.URL, "cell-normmap", cellSecret, "env", "", nil)
+	acc.Credentials["model_mapping"] = map[string]any{
+		"claude-sonnet-5-6": "claude-sonnet-5-5",
+	}
+	router, _, _ := setupC56T04Router(cfg, map[int64]*service.Account{502: acc}, nil)
+
+	for _, requested := range []string{"claude-sonnet-5.6", "claude-sonnet-5-6-20261222"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/502/test", bytes.NewBufferString(`{"model_id":"`+requested+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, "requested=%s body=%s", requested, rec.Body.String())
+		require.Contains(t, rec.Body.String(), `"type":"test_complete"`, "requested=%s body=%s", requested, rec.Body.String())
+		require.Contains(t, rec.Body.String(), `"success":true`, "requested=%s body=%s", requested, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"claude-sonnet-5-5", "claude-sonnet-5-5"}, stage2Models)
 }

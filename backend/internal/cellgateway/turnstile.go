@@ -1265,7 +1265,7 @@ func (g *Gateway) isBoundPostEligible(
 		if IsRetiredModel(trimmed) {
 			return false
 		}
-		if mapped, ok := acc.ResolveMappedModel(trimmed); ok && IsRetiredModel(mapped) {
+		if mapped, ok := acc.ResolveMappedModelNormalized(trimmed); ok && IsRetiredModel(mapped) {
 			return false
 		}
 		if len(acc.ModelMapping()) > 0 && !acc.IsModelSupported(trimmed) {

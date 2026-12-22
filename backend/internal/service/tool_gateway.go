@@ -223,6 +223,33 @@ func cellOpsRequestID(headers http.Header) string {
 	return strings.TrimSpace(headers.Get("x-request-id"))
 }
 
+// prepareToolGatewayOutboundContext enforces EZL-01 outbound transport hygiene
+// (ToolGateway TLS profile, disabled redirects, and dial-time public-host-only
+// SSRF/DNS-rebinding protection unless targetURL is an explicitly allowlisted
+// private/loopback Node Ingress IP) uniformly across data-plane forwarding,
+// admin upstream model sync/preview, and two-stage connection testing.
+func prepareToolGatewayOutboundContext(ctx context.Context, cfg *config.Config, targetURL *url.URL) context.Context {
+	privateNode := false
+	if targetURL != nil {
+		hostname := targetURL.Hostname()
+		if ip, ipErr := netip.ParseAddr(hostname); ipErr == nil {
+			ip = ip.Unmap()
+			if (ip.IsPrivate() || ip.IsLoopback()) && cfg != nil && cfg.Security.URLAllowlist.Enabled && cfg.Security.URLAllowlist.AllowPrivateHosts {
+				for _, host := range cfg.Security.URLAllowlist.UpstreamHosts {
+					if stringsEqualFoldTrim(host, hostname) {
+						privateNode = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !privateNode {
+		ctx = WithHTTPUpstreamPublicHostsOnly(ctx)
+	}
+	return WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileToolGateway))
+}
+
 func (s *GatewayService) recordCellOpsUpstreamError(c *gin.Context, a *Account, statusCode int, headers http.Header, body []byte, kind, overrideMsg string) {
 	if c == nil || statusCode < 400 {
 		return

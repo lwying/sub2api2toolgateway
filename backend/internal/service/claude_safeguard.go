@@ -10,7 +10,10 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const maxModerationCategoryRunes = 64
+const (
+	maxModerationCategoryRunes   = 64
+	claudeSafeguardClientMessage = "Request blocked by safety policy"
+)
 
 var claudeRefusalMarkerBytes = []byte("refusal")
 
@@ -399,7 +402,7 @@ func MarkCellSafeguardError(c *gin.Context, platform string, statusCode int, pay
 				Action:         ContentModerationActionClaudeSafeguard,
 				Category:       ContentModerationActionClaudeSafeguard,
 				Provider:       effectiveClaudeSafeguardProvider(platform),
-				Message:        "Request blocked by safety policy",
+				Message:        claudeSafeguardClientMessage,
 				Body:           sanitizeClaudeSafeguardBodyForMark(payload),
 				UpstreamStatus: statusCode,
 			}

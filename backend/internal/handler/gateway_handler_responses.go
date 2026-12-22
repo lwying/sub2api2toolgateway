@@ -138,7 +138,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	if !enforceGroupClientOS(c, apiKey.Group, body, h.responsesErrorResponse) {
 		return
 	}
-	requestCtx = c.Request.Context()
 	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ImageGenerationPermissionMessage())
 		return

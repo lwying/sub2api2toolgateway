@@ -1164,7 +1164,7 @@ func (s *AccountTestService) buildToolGatewayUpstreamModelsRequest(ctx context.C
 	if authToken == "" {
 		return nil, newUpstreamModelSyncConfigError("No Cell API key is available", nil)
 	}
-	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileToolGateway))
+	reqCtx := prepareToolGatewayOutboundContext(ctx, s.cfg, u)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, buildV1ModelsURL(normalizedBaseURL), nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid ToolGateway model list URL", err)

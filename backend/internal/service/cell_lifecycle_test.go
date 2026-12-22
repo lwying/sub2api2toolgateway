@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -512,6 +513,30 @@ func (*cellScheduledResultRepo) PruneOldResults(context.Context, int64, int) err
 	return nil
 }
 
+type cellTwoStageTestUpstream struct {
+	*anthropicHTTPUpstreamRecorder
+	modelsJSON string
+}
+
+func (u *cellTwoStageTestUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	if req != nil && req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/models") {
+		body := u.modelsJSON
+		if body == "" {
+			body = `{"data":[{"id":"claude-sonnet-5-6"},{"id":"claude-sonnet-5-5"},{"id":"claude-sonnet-4-5"}]}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	}
+	return u.anthropicHTTPUpstreamRecorder.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+func (u *cellTwoStageTestUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
 func TestCellScheduledSuccessfulTestRecoversUpstream(t *testing.T) {
 	for _, autoRecover := range []bool{true, false} {
 		a := lifecycleTestAccount()
@@ -531,10 +556,12 @@ func TestCellScheduledSuccessfulTestRecoversUpstream(t *testing.T) {
 		ledger := cellgateway.NewMemCellLedgerAdapter()
 		ledger.PutAccount(*a.toCellGatewayAccount())
 		repo := &cellLifecycleTestRepo{account: a}
-		upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
-			StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
-			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"message_start\",\"message\":{\"id\":\"probe\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")),
-		}}
+		upstream := &cellTwoStageTestUpstream{
+			anthropicHTTPUpstreamRecorder: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+				Body: io.NopCloser(strings.NewReader("data: {\"type\":\"message_start\",\"message\":{\"id\":\"probe\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")),
+			}},
+		}
 		plans := cellScheduledPlanRepo{}
 		results := &cellScheduledResultRepo{}
 		rateLimitSvc := &RateLimitService{accountRepo: repo}
@@ -612,15 +639,17 @@ func TestCellConnectionRejectsMissingProxyAndEmptySSE(t *testing.T) {
 			case "truncated message":
 				stream += "data: {\"type\":\"message_start\",\"message\":{\"id\":\"probe\"}}\n\n"
 			}
-			up := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
-				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
-				Body: io.NopCloser(strings.NewReader(stream)),
-			}}
+			up := &cellTwoStageTestUpstream{
+				anthropicHTTPUpstreamRecorder: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(stream)),
+				}},
+			}
 			svc := &AccountTestService{accountRepo: &cellLifecycleTestRepo{account: a}, cfg: &config.Config{}, httpUpstream: up}
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/admin/accounts/1/test", nil)
-			require.Error(t, svc.TestAccountConnection(c, a.ID, "claude-sonnet-4-5", "", AccountTestModeDefault))
+			require.Error(t, svc.TestAccountConnection(c, a.ID, "claude-sonnet-5-5", "", AccountTestModeDefault))
 			require.NotContains(t, w.Body.String(), `"success":true`)
 			if kind == "expired proxy" || kind == "unloaded proxy" {
 				require.Nil(t, up.lastReq)

@@ -205,7 +205,11 @@ const isDynamicCellCatalog = ref(false)
 let upstreamSyncVersion = 0
 
 watch(
-  () => props.accountId,
+  [
+    () => props.accountId,
+    () => props.platform,
+    () => Boolean(props.syncCredentials?.extra?.tool_gateway_mode),
+  ],
   () => {
     upstreamSyncVersion += 1
     isSyncingUpstream.value = false

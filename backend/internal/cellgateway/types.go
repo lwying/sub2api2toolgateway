@@ -330,7 +330,7 @@ func (a *CellAccount) modelRateLimitKeys(requestedModel string) []string {
 		return nil
 	}
 	keys := []string{trimmed, strings.ToLower(trimmed)}
-	if mapped, ok := a.ResolveMappedModel(trimmed); ok && mapped != "" {
+	if mapped, ok := a.ResolveMappedModelNormalized(trimmed); ok && mapped != "" {
 		keys = append(keys, mapped, strings.ToLower(mapped))
 	}
 	if fam := modelFamily(trimmed); fam != "" {

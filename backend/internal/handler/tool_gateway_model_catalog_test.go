@@ -106,8 +106,10 @@ func TestToolGatewayModels_ProCatalogPrunesAndPreservesDisplayMetadata(t *testin
 		"claude-opus-4-6",
 		"claude-opus-4-7",
 		"claude-opus-4-8",
+		"claude-opus-5-6",
 		"claude-opus-5-5",
 		"claude-opus-5",
+		"claude-sonnet-5-6",
 		"claude-sonnet-5-5",
 		"claude-sonnet-5",
 		"claude-haiku-5-5",
@@ -157,8 +159,10 @@ func TestToolGatewayModels_MaxExtraUsageAndMixedEnvCatalog(t *testing.T) {
 			"claude-opus-4-6",
 			"claude-opus-4-7",
 			"claude-opus-4-8",
+			"claude-opus-5-6",
 			"claude-opus-5-5",
 			"claude-opus-5",
+			"claude-sonnet-5-6",
 			"claude-sonnet-5-5",
 			"claude-sonnet-5",
 			"claude-haiku-5-5",
@@ -455,8 +459,10 @@ func TestToolGatewayModels_Sonnet46CutoffAndCodexModelsAndLongContextExpansion(t
 		resp := callModelsEndpointForCatalogTest(t, h, &service.Group{ID: groupID, Platform: service.PlatformAnthropic})
 		ids := catalogItemIDs(resp.Data)
 		require.NotContains(t, ids, "claude-sonnet-4-6")
+		require.Contains(t, ids, "claude-opus-5-6")
+		require.Contains(t, ids, "claude-sonnet-5-6")
 		require.Contains(t, ids, "claude-sonnet-5-5")
-		require.Len(t, ids, 8)
+		require.Len(t, ids, 10)
 	})
 
 	t.Run("CodexModels prunes Pro ToolGateway catalog and respects ModelAllowlist", func(t *testing.T) {
@@ -681,7 +687,7 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 			{"pro_dated_sonnet55", `{"model":"claude-sonnet-5-5-20260928","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`},
 			{"pro_dated_opus46", `{"model":"claude-opus-4-6-20260206","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`},
 			{"pro_short_sonnet", `{"model":"sonnet","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
-			{"pro_short_opus", `{"model":"opus","max_tokens":4096,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+			{"pro_short_opus", `{"model":"opus","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
 			{"pro_short_haiku", `{"model":"haiku","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`},
 		} {
 			w, hits := runLoginPost(t, []*service.Account{&proCell}, "sess-login-"+tc.name, tc.body)

@@ -220,6 +220,13 @@ func normalizedModelCandidates(raw string) []string {
 	return out
 }
 
+// ResolveMappedModelNormalized matches requestedModel against static
+// model_mapping using normalized candidates (stripping [1m]/[1M], converting
+// dotted aliases like 5.6 -> 5-6, and stripping -YYYYMMDD snapshots).
+func (a *CellAccount) ResolveMappedModelNormalized(requestedModel string) (string, bool) {
+	return a.resolveMappedModelNormalized(requestedModel)
+}
+
 func (a *CellAccount) resolveMappedModelNormalized(requestedModel string) (string, bool) {
 	if a == nil {
 		return "", false

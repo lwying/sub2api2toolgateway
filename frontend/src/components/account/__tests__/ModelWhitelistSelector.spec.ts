@@ -656,6 +656,27 @@ describe('ModelWhitelistSelector', () => {
       'admin.accounts.syncUpstreamModelsCellDynamicNotice'
     )
     expect(wrapper.emitted('update:modelValue')).toEqual([[['claude-sonnet-5-6', 'claude-opus-5-6']]])
+
+    // Toggling off tool_gateway_mode in create-modal preview mode (accountId stays undefined) must clear the notice.
+    await wrapper.setProps({
+      syncCredentials: {
+        ...previewCredentials,
+        extra: { tool_gateway_mode: false }
+      }
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="cell-upstream-dynamic-notice"]').exists()).toBe(false)
+
+    // Re-trigger preview, then switch platform -> notice must also clear.
+    await wrapper.setProps({ syncCredentials: previewCredentials })
+    await syncButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="cell-upstream-dynamic-notice"]').exists()).toBe(true)
+
+    await wrapper.setProps({ platform: 'openai' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="cell-upstream-dynamic-notice"]').exists()).toBe(false)
+
     wrapper.unmount()
   })
 })

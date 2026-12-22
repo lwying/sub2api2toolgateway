@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"sync"
 	"time"
 
@@ -498,8 +497,14 @@ func (s *GatewayService) BuildCellSegmentHooks(
 				hostAcc = getHost(context.Background(), ev.AccountID, nil)
 			}
 			if ev.Kind == "failover_exhausted" {
+				safeguardMatched := (ev.StatusCode == http.StatusBadRequest || ev.StatusCode == http.StatusForbidden) &&
+					MarkCellSafeguardError(c, PlatformAnthropic, ev.StatusCode, ev.Body, nil)
 				if c.GetInt(OpsUpstreamStatusCodeKey) == 0 && ev.StatusCode > 0 {
-					setOpsUpstreamError(c, ev.StatusCode, extractUpstreamErrorMessage(ev.Body), "")
+					msg := extractUpstreamErrorMessage(ev.Body)
+					if safeguardMatched {
+						msg = claudeSafeguardClientMessage
+					}
+					setOpsUpstreamError(c, ev.StatusCode, msg, "")
 				}
 				return
 			}
@@ -507,10 +512,12 @@ func (s *GatewayService) BuildCellSegmentHooks(
 				setOpsUpstreamError(c, 0, ev.Message, "")
 				return
 			}
-			if ev.StatusCode == http.StatusBadRequest || ev.StatusCode == http.StatusForbidden {
-				MarkCellSafeguardError(c, PlatformAnthropic, ev.StatusCode, ev.Body, nil)
+			overrideMsg := ev.Message
+			if (ev.StatusCode == http.StatusBadRequest || ev.StatusCode == http.StatusForbidden) &&
+				MarkCellSafeguardError(c, PlatformAnthropic, ev.StatusCode, ev.Body, nil) {
+				overrideMsg = claudeSafeguardClientMessage
 			}
-			s.recordCellOpsUpstreamError(c, hostAcc, ev.StatusCode, ev.Headers, ev.Body, ev.Kind, ev.Message)
+			s.recordCellOpsUpstreamError(c, hostAcc, ev.StatusCode, ev.Headers, ev.Body, ev.Kind, overrideMsg)
 		},
 		OnResponsePayload: func(statusCode int, payload []byte, usage *cellgateway.BillingUsage) {
 			if c == nil || len(payload) == 0 {
@@ -577,22 +584,7 @@ func (s *GatewayService) doCellIngress(
 	if _, err := s.validateUpstreamBaseURL(originURL); err != nil {
 		return nil, fmt.Errorf("%w: %w", cellgateway.ErrCellPreSendRejected, err)
 	}
-	hostname := httpReq.URL.Hostname()
-	ip, ipErr := netip.ParseAddr(hostname)
-	ip = ip.Unmap()
-	privateNode := false
-	if ipErr == nil && (ip.IsPrivate() || ip.IsLoopback()) && s.cfg != nil && s.cfg.Security.URLAllowlist.Enabled && s.cfg.Security.URLAllowlist.AllowPrivateHosts {
-		for _, host := range s.cfg.Security.URLAllowlist.UpstreamHosts {
-			if stringsEqualFoldTrim(host, hostname) {
-				privateNode = true
-				break
-			}
-		}
-	}
-	if !privateNode {
-		ctx = WithHTTPUpstreamPublicHostsOnly(ctx)
-	}
-	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileToolGateway))
+	ctx = prepareToolGatewayOutboundContext(ctx, s.cfg, httpReq.URL)
 	reqWithCtx := httpReq.WithContext(ctx)
 
 	proxy, err := a.cellProxyURL()
