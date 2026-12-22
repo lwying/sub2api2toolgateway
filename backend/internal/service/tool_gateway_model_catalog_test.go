@@ -402,7 +402,9 @@ func TestToolGatewayCatalog_Sonnet46PermanentlyRetired(t *testing.T) {
 	// without any clock cutoff scaffolding.
 	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
 	require.NotContains(t, models, "claude-sonnet-4-6")
-	require.Len(t, models, 8)
+	require.Contains(t, models, "claude-opus-5-6")
+	require.Contains(t, models, "claude-sonnet-5-6")
+	require.Len(t, models, 10)
 	for _, cell := range []Account{proCell, envCell} {
 		require.False(t, cell.IsModelSupported("claude-sonnet-4-6"))
 		require.False(t, cell.IsModelSupported("claude-sonnet-4.6"))
