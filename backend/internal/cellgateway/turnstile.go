@@ -142,21 +142,23 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 	}
 
 	var platformThreshold int
-	if req.Hooks.PlatformSchedulingThreshold != nil {
+	platformThresholdSet := req.Hooks.PlatformSchedulingThreshold != nil
+	if platformThresholdSet {
 		platformThreshold = req.Hooks.PlatformSchedulingThreshold(ctx)
 	}
 	post := CellPost{
-		Key:                         SessionKey{Group: groupID, User: req.UserID, ID: sessReq.ID},
-		Model:                       req.Model,
-		CountOnly:                   req.CountOnly,
-		SideRequest:                 !req.CountOnly && (isSubpath || sessReq.SideRequest),
-		SubScope:                    !req.CountOnly && (isSubpath || IsSubScopePayload(req.Header, req.Body)),
-		Continuation:                sessReq.Continuation,
-		HistoryForkSeed:             !req.CountOnly && sessReq.HistoryForkSeed,
-		ToolResult:                  !req.CountOnly && sessReq.ToolResult,
-		StickyPolicy:                stickyPolicy,
-		PlatformSchedulingThreshold: platformThreshold,
-		ClientEcosystem:             ExtractClientEcosystem(req.Header, req.Body),
+		Key:                            SessionKey{Group: groupID, User: req.UserID, ID: sessReq.ID},
+		Model:                          req.Model,
+		CountOnly:                      req.CountOnly,
+		SideRequest:                    !req.CountOnly && (isSubpath || sessReq.SideRequest),
+		SubScope:                       !req.CountOnly && (isSubpath || IsSubScopePayload(req.Header, req.Body)),
+		Continuation:                   sessReq.Continuation,
+		HistoryForkSeed:                !req.CountOnly && sessReq.HistoryForkSeed,
+		ToolResult:                     !req.CountOnly && sessReq.ToolResult,
+		StickyPolicy:                   stickyPolicy,
+		PlatformSchedulingThreshold:    platformThreshold,
+		PlatformSchedulingThresholdSet: platformThresholdSet,
+		ClientEcosystem:                ExtractClientEcosystem(req.Header, req.Body),
 	}
 
 	maxSwitches := req.MaxAccountSwitches
@@ -1319,7 +1321,7 @@ func (g *Gateway) loadOrderedCandidates(
 		affinity = snap.TenantAffinity
 		activity = snap.Activity
 	}
-	now := time.Now()
+	now := g.now()
 	ordered := OrderCandidates(
 		rows,
 		affinity,

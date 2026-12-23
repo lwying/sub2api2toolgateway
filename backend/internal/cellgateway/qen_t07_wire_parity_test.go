@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -296,5 +297,89 @@ func TestQENT07_CrossRepoWireParityAndRollingUpgrade(t *testing.T) {
 		require.Contains(t, w.Body.String(), `"type":"rate_limit_error"`)
 		require.Contains(t, w.Body.String(), ClientRateLimitMessage)
 		require.False(t, containsHan(w.Body.String()))
+	})
+
+	t.Run("sanitization_hardening_400_409_lease_word_boundary_and_malformed_sse", func(t *testing.T) {
+		// 400 containing internal infra tokens ("lease", "witness") must be sanitized, never passed raw.
+		for _, leaked := range []string{"lease expired for cell", "witness fencing mismatch"} {
+			rec := httptest.NewRecorder()
+			WriteClientError(rec, http.StatusBadRequest, nil, []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"`+leaked+`"}}`), false, nil)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.NotContains(t, strings.ToLower(rec.Body.String()), "lease")
+			require.NotContains(t, strings.ToLower(rec.Body.String()), "witness")
+			require.Contains(t, rec.Body.String(), `"Invalid request"`)
+		}
+
+		// Whole-word \blease\b must NOT falsely match ordinary English word "please".
+		recPlease := httptest.NewRecorder()
+		WriteClientError(recPlease, http.StatusBadRequest, nil, []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Invalid messages parameter, please check your input."}}`), false, nil)
+		require.Equal(t, http.StatusBadRequest, recPlease.Code)
+		require.Contains(t, recPlease.Body.String(), "please check your input.")
+
+		// Empty-message 409 conflict_error must emit fallback message rather than passing empty message raw.
+		recEmptyConflict := httptest.NewRecorder()
+		WriteClientError(recEmptyConflict, http.StatusConflict, nil, []byte(`{"type":"error","error":{"type":"conflict_error","message":""}}`), false, nil)
+		require.Equal(t, http.StatusConflict, recEmptyConflict.Code)
+		require.Contains(t, recEmptyConflict.Body.String(), "conversation state conflict")
+
+		// Malformed JSON SSE type:"error" line must be replaced with sanitized generic error frame.
+		recMalformed := httptest.NewRecorder()
+		acc := newQENT01CellAccount(99702, "cell-malformed-sse", "key-malformed", 9902)
+		gw2, _, _ := newQENT01Fixture(t, acc)
+		streamIn := "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"agw internal witness truncated\n\n"
+		res, err := gw2.relayStreamingResponse(context.Background(), SegmentRequest{
+			Response: recMalformed,
+			Body:     []byte(`{"model":"claude-sonnet-5-5","stream":true}`),
+		}, &acc, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     makeQENT01Header("Content-Type", "text/event-stream"),
+			Body:       io.NopCloser(strings.NewReader(streamIn)),
+		}, time.Now(), func() bool { return false })
+		require.Error(t, err)
+		require.True(t, res.streamErrorWritten)
+		require.False(t, res.hasBillableUsage)
+		require.NotContains(t, strings.ToLower(recMalformed.Body.String()), "witness")
+		require.Contains(t, recMalformed.Body.String(), "Service temporarily unavailable")
+
+		// Stream error with ZERO observed tokens followed by abrupt read error (ev.err != nil after sawTerminalEvent)
+		// must keep hasBillableUsage=false (never force-set true after an SSE error frame).
+		recPostErrZero := httptest.NewRecorder()
+		prZero, pwZero := io.Pipe()
+		go func() {
+			_, _ = io.WriteString(pwZero, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"upstream_rate_limited\"}}\n\n")
+			_ = pwZero.CloseWithError(io.ErrUnexpectedEOF)
+		}()
+		resZero, errZero := gw2.relayStreamingResponse(context.Background(), SegmentRequest{
+			Response: recPostErrZero,
+			Body:     []byte(`{"model":"claude-sonnet-5-5","stream":true}`),
+		}, &acc, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     makeQENT01Header("Content-Type", "text/event-stream"),
+			Body:       prZero,
+		}, time.Now(), func() bool { return false })
+		require.NoError(t, errZero)
+		require.True(t, resZero.streamErrorWritten)
+		require.False(t, resZero.hasBillableUsage, "post-terminal read error after zero-usage SSE error must not mark hasBillableUsage=true")
+
+		// Stream error AFTER observed tokens in message_start preserves partial billable usage even if EOF errors afterward.
+		recPostErrPartial := httptest.NewRecorder()
+		prPartial, pwPartial := io.Pipe()
+		go func() {
+			_, _ = io.WriteString(pwPartial, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n")
+			_, _ = io.WriteString(pwPartial, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"upstream_rate_limited\"}}\n\n")
+			_ = pwPartial.CloseWithError(io.ErrUnexpectedEOF)
+		}()
+		resPartial, errPartial := gw2.relayStreamingResponse(context.Background(), SegmentRequest{
+			Response: recPostErrPartial,
+			Body:     []byte(`{"model":"claude-sonnet-5-5","stream":true}`),
+		}, &acc, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     makeQENT01Header("Content-Type", "text/event-stream"),
+			Body:       prPartial,
+		}, time.Now(), func() bool { return false })
+		require.NoError(t, errPartial)
+		require.True(t, resPartial.streamErrorWritten)
+		require.True(t, resPartial.hasBillableUsage)
+		require.Equal(t, 10, resPartial.usage.InputTokens)
 	})
 }

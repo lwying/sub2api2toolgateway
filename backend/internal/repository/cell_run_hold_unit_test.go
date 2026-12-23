@@ -5,9 +5,13 @@ package repository
 import (
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
@@ -360,4 +364,67 @@ func TestCEAT02_CellPinStoreSettleParentToolWaitAndTurn2Clear(t *testing.T) {
 		require.NoError(t, (&cellPinStore{db: db}).Accept(t.Context(), p))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestQENT03_PostgresBeginPassesAccountIDForJitterSeedParity(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	// Pick an account ID whose deterministic jitter differs from accountID=0 when cell_id is absent.
+	resetsAt := time.Now().UTC().Add(-15 * time.Second).Truncate(time.Second)
+	observedAt := resetsAt.Add(-5 * time.Minute)
+	extraMap := map[string]any{
+		"tool_gateway_mode": true,
+		"quota_snapshot": map[string]any{
+			"windows": []any{
+				map[string]any{
+					"kind":        "five_hour",
+					"utilization": 98.0,
+					"freshness":   "fresh",
+					"observed_at": observedAt.Format(time.RFC3339),
+					"resets_at":   resetsAt.Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	var chosenID int64
+	var expectedUntil time.Time
+	_, zeroUntil := cellgateway.EvaluateSchedulingThresholdCooldown(0, nil, extraMap, nil, time.Now().UTC(), 95)
+	for id := int64(1); id <= 50; id++ {
+		active, until := cellgateway.EvaluateSchedulingThresholdCooldown(id, nil, extraMap, nil, time.Now().UTC(), 95)
+		if active && !until.Equal(zeroUntil) {
+			chosenID = id
+			expectedUntil = until
+			break
+		}
+	}
+	require.NotZero(t, chosenID, "expected an account ID with distinct deterministic jitter seed from ID=0")
+
+	extraBytes, err := json.Marshal(extraMap)
+	require.NoError(t, err)
+	p := service.CellPost{
+		Key:                         service.CellSessionKey{Group: 1, User: 2, ID: "sess-jitter-parity"},
+		Account:                     chosenID,
+		Target:                      sha256.Sum256([]byte("target-jitter")),
+		Fence:                       "fence-jitter",
+		PlatformSchedulingThreshold: 95,
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
+		"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+		"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+	}).AddRow(2, service.StatusActive, true, false, nil, nil, nil, nil, "",
+		extraBytes, nil, nil, false, false))
+	mock.ExpectRollback()
+
+	err = (&cellPinStore{db: db}).Begin(t.Context(), &p, true)
+	var cdErr *cellgateway.CooldownError
+	require.True(t, errors.As(err, &cdErr), "expected CooldownError, got %v", err)
+	require.Equal(t, "rate_limited", cdErr.State)
+	require.Equal(t, expectedUntil, cdErr.Until, "PG Begin must seed jitter with p.Account (not zero ID)")
+	require.NotEqual(t, zeroUntil, cdErr.Until)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -51,6 +51,7 @@ var (
 	agwHeaderPrefixRe          = regexp.MustCompile(`(?i)x-agw-`)
 	agwTokenRe                 = regexp.MustCompile(`(?i)agw[-_]?`)
 	agwWordRe                  = regexp.MustCompile(`(?i)agw`)
+	internalLeaseWordRe        = regexp.MustCompile(`(?i)\blease\b`)
 	claudeCodeUAVersionPattern = regexp.MustCompile(`(?i)claude-cli/(\d+\.\d+\.\d+)`)
 )
 
@@ -255,7 +256,7 @@ func containsInternalInfraToken(lower string) bool {
 			return true
 		}
 	}
-	return false
+	return internalLeaseWordRe.MatchString(lower)
 }
 
 func containsInternalErrorText(msg string) bool {
@@ -311,7 +312,7 @@ func SanitizeClientErrorWithHeaders(statusCode int, respHeaders http.Header, raw
 			const msg = "Invalid request rejected by upstream"
 			return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
 		}
-		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") && !containsHanRune(string(rawBody)) {
+		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") && !containsHanRune(string(rawBody)) && !containsInternalErrorText(rawErrMsg) && !containsInternalInfraToken(rawLower) {
 			et := rawErrType
 			if et == "" {
 				et = "invalid_request_error"
@@ -323,7 +324,7 @@ func SanitizeClientErrorWithHeaders(statusCode int, respHeaders http.Header, raw
 			return http.StatusBadRequest, et, cm, rawBody, "false"
 		}
 		msg := neutralizeAGWText(rawErrMsg)
-		if msg == "" || containsHanRune(msg) {
+		if msg == "" || containsHanRune(msg) || containsInternalErrorText(msg) || containsInternalInfraToken(strings.ToLower(msg)) {
 			msg = "Invalid request"
 		}
 		return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
@@ -362,7 +363,7 @@ func SanitizeClientErrorWithHeaders(statusCode int, respHeaders http.Header, raw
 		if cm == "" || containsInternalErrorText(cm) {
 			cm = "The request could not be completed due to a conversation state conflict."
 		}
-		if len(trimmedBody) > 0 && json.Valid(rawBody) && rawErrType == et && (rawErrMsg == cm || rawErrMsg == "") && !strings.Contains(rawLower, "agw") && !containsHanRune(string(rawBody)) {
+		if len(trimmedBody) > 0 && json.Valid(rawBody) && rawErrType == et && (rawErrMsg == cm || (rawErrMsg == "" && et != "conflict_error")) && !strings.Contains(rawLower, "agw") && !containsHanRune(string(rawBody)) && !containsInternalInfraToken(rawLower) {
 			return http.StatusConflict, et, cm, rawBody, "false"
 		}
 		msg := neutralizeAGWText(cm)
@@ -1236,6 +1237,7 @@ func (g *Gateway) relayStreamingResponse(
 	skipBlankAfterAGWComment := false
 	clientDisconnected := preDisconnected
 	sawTerminalEvent := false
+	inSSEErrorEvent := false
 	cellReason := ""
 
 	maxLineSize := defaultMaxLineSize
@@ -1380,7 +1382,9 @@ func (g *Gateway) relayStreamingResponse(
 				}
 				if sawTerminalEvent {
 					finalizeOutcome()
-					out.hasBillableUsage = true
+					if !out.streamErrorWritten {
+						out.hasBillableUsage = true
+					}
 					return out, nil
 				}
 				if clientDisconnected {
@@ -1450,6 +1454,10 @@ func (g *Gateway) relayStreamingResponse(
 			if data, isData := extractSSEDataLine(line); isData {
 				trimmed := strings.TrimSpace(data)
 				out.observer.ObserveAnthropic([]byte(trimmed))
+				if inSSEErrorEvent && !json.Valid([]byte(trimmed)) {
+					out.streamErrorWritten = true
+					line = "data: " + string(MarshalAnthropicErrorJSON("api_error", "Service temporarily unavailable"))
+				}
 				switch jGet(trimmed, "type").String() {
 				case "content_block_start":
 					if jGet(trimmed, "content_block.type").String() == "tool_use" {
@@ -1480,6 +1488,8 @@ func (g *Gateway) relayStreamingResponse(
 					out.toolWait = cellReason == "tool_use"
 				case "error":
 					if !json.Valid([]byte(trimmed)) {
+						out.streamErrorWritten = true
+						line = "data: " + string(MarshalAnthropicErrorJSON("api_error", "Service temporarily unavailable"))
 						break
 					}
 					out.streamErrorWritten = true
@@ -1545,10 +1555,15 @@ func (g *Gateway) relayStreamingResponse(
 					evName := strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
 					if strings.EqualFold(evName, "error") {
 						out.streamErrorWritten = true
+						inSSEErrorEvent = true
+					} else {
+						inSSEErrorEvent = false
 					}
 					if isStreamEventTerminal(evName, "") {
 						sawTerminalEvent = true
 					}
+				} else if trimmed == "" {
+					inSSEErrorEvent = false
 				}
 			}
 

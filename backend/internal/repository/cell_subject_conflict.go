@@ -724,6 +724,7 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 			}
 		}
 
+		svcAcc := service.Account{Platform: platform, Type: accountType, Extra: extra}
 		outAcc := &cellgateway.CellAccount{
 			ID:                      accountID,
 			Name:                    name,
@@ -735,6 +736,7 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 			Priority:                priority,
 			AutoPauseOnExpired:      autoPauseOnExpired,
 			TempUnschedulableReason: tempUnschedulableReason,
+			QuotaExceeded:           svcAcc.SupportsAccountQuota() && svcAcc.IsQuotaExceeded(),
 			GroupIDs:                append([]int64(nil), groupIDs...),
 			Credentials:             creds,
 			Extra:                   extra,

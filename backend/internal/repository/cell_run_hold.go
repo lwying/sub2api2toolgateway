@@ -70,7 +70,7 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	// Recheck admission and current destination in the same transaction as the hold.
 	// Locking c FOR UPDATE serializes concurrent new-session holds against the effective limit.
 	var maxMainSessions int
-	a := service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+	a := service.Account{ID: p.Account, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
 	var extra, modelMapping []byte
 	var confirmedRun bool
 	var schedulingThreshold []byte

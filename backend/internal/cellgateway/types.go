@@ -172,24 +172,25 @@ type ClientEcosystem struct {
 
 // CellPost describes an admitted HTTP segment reservation in the Cell ledger.
 type CellPost struct {
-	Model                       string
-	ToolResult                  bool
-	ToolWait                    bool
-	PenetratesHardCooldown      bool
-	Continuation                bool
-	HistoryForkSeed             bool
-	Key                         SessionKey
-	Account                     int64
-	Target                      [32]byte
-	Fence                       string
-	CountOnly                   bool
-	New                         bool
-	SideRequest                 bool
-	SubScope                    bool
-	CreatedHold                 bool
-	StickyPolicy                *StickyPolicy
-	PlatformSchedulingThreshold int
-	ClientEcosystem             ClientEcosystem
+	Model                          string
+	ToolResult                     bool
+	ToolWait                       bool
+	PenetratesHardCooldown         bool
+	Continuation                   bool
+	HistoryForkSeed                bool
+	Key                            SessionKey
+	Account                        int64
+	Target                         [32]byte
+	Fence                          string
+	CountOnly                      bool
+	New                            bool
+	SideRequest                    bool
+	SubScope                       bool
+	CreatedHold                    bool
+	StickyPolicy                   *StickyPolicy
+	PlatformSchedulingThreshold    int
+	PlatformSchedulingThresholdSet bool
+	ClientEcosystem                ClientEcosystem
 }
 
 // CanCheckCooldownException reports whether p is a bound tool_result continuation

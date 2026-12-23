@@ -89,7 +89,7 @@ func (a *PostgresRedisCellLedgerAdapter) SelectAndLease(
 	if !req.Bound && req.Post.StickyPolicy == nil && req.Post.Key.Group > 0 {
 		req.Post.StickyPolicy = a.resolveGroupStickyPolicy(ctx, req.Post.Key.Group)
 	}
-	if req.Post.PlatformSchedulingThreshold == 0 {
+	if !req.Post.PlatformSchedulingThresholdSet && req.Post.PlatformSchedulingThreshold == 0 {
 		req.Post.PlatformSchedulingThreshold = a.resolvePlatformSchedulingThreshold(ctx)
 	}
 
@@ -366,6 +366,8 @@ func (a *PostgresRedisCellLedgerAdapter) loadAccountsSQL(ctx context.Context, id
 		if proxyProto != "" && proxyHost != "" && proxyPort > 0 {
 			acc.ProxyURL = formatSQLProxyURL(proxyProto, proxyHost, proxyPort, proxyUser, proxyPass)
 		}
+		svcAcc := service.Account{Platform: acc.Platform, Type: acc.Type, Extra: acc.Extra}
+		acc.QuotaExceeded = svcAcc.SupportsAccountQuota() && svcAcc.IsQuotaExceeded()
 		out = append(out, acc)
 	}
 	if err := rows.Err(); err != nil {
@@ -595,23 +597,24 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 
 func toServiceCellPost(p cellgateway.CellPost) service.CellPost {
 	return service.CellPost{
-		Model:                       p.Model,
-		ToolResult:                  p.ToolResult,
-		ToolWait:                    p.ToolWait,
-		PenetratesHardCooldown:      p.PenetratesHardCooldown,
-		Continuation:                p.Continuation,
-		HistoryForkSeed:             p.HistoryForkSeed,
-		Key:                         service.CellSessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
-		Account:                     p.Account,
-		Target:                      p.Target,
-		Fence:                       p.Fence,
-		CountOnly:                   p.CountOnly,
-		New:                         p.New,
-		SideRequest:                 p.SideRequest,
-		SubScope:                    p.SubScope,
-		CreatedHold:                 p.CreatedHold,
-		StickyPolicy:                p.StickyPolicy,
-		PlatformSchedulingThreshold: p.PlatformSchedulingThreshold,
+		Model:                          p.Model,
+		ToolResult:                     p.ToolResult,
+		ToolWait:                       p.ToolWait,
+		PenetratesHardCooldown:         p.PenetratesHardCooldown,
+		Continuation:                   p.Continuation,
+		HistoryForkSeed:                p.HistoryForkSeed,
+		Key:                            service.CellSessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
+		Account:                        p.Account,
+		Target:                         p.Target,
+		Fence:                          p.Fence,
+		CountOnly:                      p.CountOnly,
+		New:                            p.New,
+		SideRequest:                    p.SideRequest,
+		SubScope:                       p.SubScope,
+		CreatedHold:                    p.CreatedHold,
+		StickyPolicy:                   p.StickyPolicy,
+		PlatformSchedulingThreshold:    p.PlatformSchedulingThreshold,
+		PlatformSchedulingThresholdSet: p.PlatformSchedulingThresholdSet,
 		ClientEcosystem: service.CellClientEcosystem{
 			OS:      service.CellClientOS(p.ClientEcosystem.OS),
 			Surface: service.CellClientSurface(p.ClientEcosystem.Surface),
@@ -621,23 +624,24 @@ func toServiceCellPost(p cellgateway.CellPost) service.CellPost {
 
 func fromServiceCellPost(p service.CellPost) cellgateway.CellPost {
 	return cellgateway.CellPost{
-		Model:                       p.Model,
-		ToolResult:                  p.ToolResult,
-		ToolWait:                    p.ToolWait,
-		PenetratesHardCooldown:      p.PenetratesHardCooldown,
-		Continuation:                p.Continuation,
-		HistoryForkSeed:             p.HistoryForkSeed,
-		Key:                         cellgateway.SessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
-		Account:                     p.Account,
-		Target:                      p.Target,
-		Fence:                       p.Fence,
-		CountOnly:                   p.CountOnly,
-		New:                         p.New,
-		SideRequest:                 p.SideRequest,
-		SubScope:                    p.SubScope,
-		CreatedHold:                 p.CreatedHold,
-		StickyPolicy:                p.StickyPolicy,
-		PlatformSchedulingThreshold: p.PlatformSchedulingThreshold,
+		Model:                          p.Model,
+		ToolResult:                     p.ToolResult,
+		ToolWait:                       p.ToolWait,
+		PenetratesHardCooldown:         p.PenetratesHardCooldown,
+		Continuation:                   p.Continuation,
+		HistoryForkSeed:                p.HistoryForkSeed,
+		Key:                            cellgateway.SessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
+		Account:                        p.Account,
+		Target:                         p.Target,
+		Fence:                          p.Fence,
+		CountOnly:                      p.CountOnly,
+		New:                            p.New,
+		SideRequest:                    p.SideRequest,
+		SubScope:                       p.SubScope,
+		CreatedHold:                    p.CreatedHold,
+		StickyPolicy:                   p.StickyPolicy,
+		PlatformSchedulingThreshold:    p.PlatformSchedulingThreshold,
+		PlatformSchedulingThresholdSet: p.PlatformSchedulingThresholdSet,
 		ClientEcosystem: cellgateway.ClientEcosystem{
 			OS:      cellgateway.ClientOS(p.ClientEcosystem.OS),
 			Surface: cellgateway.ClientSurface(p.ClientEcosystem.Surface),
