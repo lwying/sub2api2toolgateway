@@ -191,7 +191,7 @@ func TestDPRT02ZeroBillablePreventsDisplayFallbackAndPreservesContextUI(t *testi
 				Body:       io.NopCloser(strings.NewReader(seg3SSE)),
 			}, nil
 		})
-		require.Error(t, err, "error SSE without message_stop returns incomplete stream error")
+		require.NoError(t, err, "complete in-band SSE error frame is a valid terminal stream event")
 		require.True(t, handled)
 		require.Equal(t, http.StatusOK, w3.Code)
 		require.NotNil(t, r3, "streaming error tail still emits billing receipt; explicit zero comment must prevent display fallback")

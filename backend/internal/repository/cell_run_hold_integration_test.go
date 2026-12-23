@@ -322,7 +322,7 @@ func TestCellPublicPlatformDispatchRejectsPinnedHistory(t *testing.T) {
 		w := httptest.NewRecorder()
 		engine.ServeHTTP(w, req)
 		require.Equal(t, 503, w.Code, w.Body.String())
-		require.Contains(t, w.Body.String(), "专属运行容器")
+		require.Contains(t, w.Body.String(), "Service temporarily unavailable. Please retry later or start a new conversation.")
 	}
 }
 

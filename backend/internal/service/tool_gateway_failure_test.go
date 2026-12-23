@@ -132,7 +132,7 @@ func TestToolGatewayBillsAbortedStreamAndMultiHopBillableUsage(t *testing.T) {
 
 		handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", true, false, 0)
 		require.True(t, handled)
-		require.Error(t, err)
+		require.NoError(t, err, "complete in-band SSE error frame is a valid terminal stream event")
 		require.NotNil(t, res, "aborted Cell stream that emitted agw-billable-usage must return billable BillingReceipt")
 		require.Equal(t, 4, res.Usage.InputTokens)
 		require.Equal(t, 1115, res.Usage.OutputTokens)
@@ -391,7 +391,7 @@ func TestToolGatewayCacheTTLOverrideAppliesToStreamNonStreamAndPartialUsage(t *t
 			wireServiceTestTurnstile(svc, ledger, a)
 			handled, res, _, err := runServiceTurnstile(context.Background(), svc, c, nil, []byte(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "claude-sonnet-5-5", true, false, 0)
 			require.True(t, handled)
-			require.Error(t, err)
+			require.NoError(t, err, "complete in-band SSE error frame is a valid terminal stream event")
 			require.NotNil(t, res)
 			require.Equal(t, tc.want5m, res.Usage.CacheCreation5mTokens)
 			require.Equal(t, tc.want1h, res.Usage.CacheCreation1hTokens)

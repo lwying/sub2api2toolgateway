@@ -34,7 +34,7 @@ func TestToolGatewayForwardsRetryControlHeadersOnCellJSONErrors(t *testing.T) {
 		})
 		w := f.post("/v1/messages", cellRequest)
 		require.Equal(t, http.StatusConflict, w.Code)
-		require.Equal(t, payload, w.Body.String())
+		require.JSONEq(t, `{"type":"error","error":{"type":"conflict_error","message":"turn_interrupted"}}`, w.Body.String())
 		require.Equal(t, "false", w.Header().Get("X-Should-Retry"))
 		require.Empty(t, w.Header().Get("X-AGW-Operation-Id"))
 		require.Equal(t, "req_op-409", w.Header().Get("x-request-id"))

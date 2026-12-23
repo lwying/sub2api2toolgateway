@@ -53,6 +53,15 @@ func (g *Gateway) downstreamRetryAfterMaxSeconds() int {
 	return defaultRetryAfterMaxSeconds
 }
 
+func (g *Gateway) now() time.Time {
+	if g != nil && g.ledger != nil {
+		if cp, ok := g.ledger.(interface{ Now() time.Time }); ok {
+			return cp.Now()
+		}
+	}
+	return time.Now()
+}
+
 // HandleSegment executes the unified Cell Turnstile data-plane pipeline for
 // POST /v1/messages, /v1/messages/*, and /v1/messages/count_tokens.
 //
@@ -803,7 +812,8 @@ func (g *Gateway) executeMessagesOnLease(
 		case "refused_before_start":
 			d, fErr := disp.SettleBeforeBind(cellCtx)
 			disposition = d
-			if fErr == nil && !clientCanceled() && post.New && retryableStatus {
+			refusedRetryable := retryableStatus || resp.StatusCode == http.StatusGatewayTimeout
+			if fErr == nil && !clientCanceled() && post.New && refusedRetryable {
 				body, rErr := readErrorBody()
 				if rErr != nil {
 					return disposition, nil, false, rErr
@@ -1467,13 +1477,13 @@ func (g *Gateway) writeSelectionError(req SegmentRequest, err error) {
 	switch {
 	case errors.As(err, &cooldown):
 		var hdr http.Header
-		if seconds := cooldown.RetryAfterSeconds(g.downstreamRetryAfterMaxSeconds()); seconds > 0 {
+		if seconds := cooldown.RetryAfterSecondsAt(g.now(), g.downstreamRetryAfterMaxSeconds()); seconds > 0 {
 			hdr = http.Header{"Retry-After": {strconv.Itoa(seconds)}}
 		}
 		if cooldown.State == "overloaded" {
-			g.writeTurnstileError(req, 529, "overloaded_error", err.Error(), hdr)
+			g.writeTurnstileError(req, 529, "overloaded_error", ClientOverloadedMessage, hdr)
 		} else {
-			g.writeTurnstileError(req, http.StatusTooManyRequests, "rate_limit_error", err.Error(), hdr)
+			g.writeTurnstileError(req, http.StatusTooManyRequests, "rate_limit_error", ClientRateLimitMessage, hdr)
 		}
 	case errors.Is(err, ErrClientOSNotAllowed):
 		if req.Hooks.OnClientBusinessLimited != nil {

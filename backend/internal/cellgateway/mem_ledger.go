@@ -128,6 +128,13 @@ func (m *MemCellLedgerAdapter) now() time.Time {
 	return time.Now()
 }
 
+// Now returns the adapter's current clock time safely under m.mu.
+func (m *MemCellLedgerAdapter) Now() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.now()
+}
+
 // SetNow overrides the internal clock used by MemCellLedgerAdapter.
 func (m *MemCellLedgerAdapter) SetNow(fn func() time.Time) {
 	m.mu.Lock()

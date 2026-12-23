@@ -30,8 +30,15 @@ const (
 	MaxAccountNameLen = 100
 )
 
+const (
+	ClientRateLimitMessage          = "Current account has reached its rate limit. Please try starting a new conversation."
+	ClientOverloadedMessage         = "Upstream service is temporarily overloaded. Please retry later."
+	ClientServiceUnavailableMessage = "Service temporarily unavailable. Please retry later or start a new conversation."
+	ClientSessionBusyMessage        = "Another request is currently in progress for this conversation. Please wait a moment and retry."
+)
+
 var (
-	ErrCellUnavailable        = errors.New("当前会话绑定的专属运行容器正在维护或网络保护中，请稍后重试或新建对话")
+	ErrCellUnavailable        = errors.New(ClientServiceUnavailableMessage) //nolint:staticcheck // user-facing client sentence intentionally ends with a period
 	ErrCellBusy               = errors.New("all dedicated cells are busy")
 	ErrCellSessionOwner       = errors.New("conversation not resumable")
 	ErrInvalidCellSession     = errors.New("invalid conversation identifier")
@@ -49,15 +56,26 @@ type CooldownError struct {
 	Until time.Time
 }
 
-func (e *CooldownError) Error() string { return ErrCellUnavailable.Error() }
+func (e *CooldownError) Error() string {
+	if e != nil && e.State == "overloaded" {
+		return ClientOverloadedMessage
+	}
+	return ClientRateLimitMessage
+}
+
 func (e *CooldownError) Unwrap() error { return ErrCellUnavailable }
 
 // RetryAfterSeconds converts time.Until(e.Until) into whole positive seconds capped by maxSeconds.
 func (e *CooldownError) RetryAfterSeconds(maxSeconds int) int {
-	if e == nil {
+	return e.RetryAfterSecondsAt(time.Now(), maxSeconds)
+}
+
+// RetryAfterSecondsAt converts e.Until.Sub(now) into whole positive seconds capped by maxSeconds.
+func (e *CooldownError) RetryAfterSecondsAt(now time.Time, maxSeconds int) int {
+	if e == nil || e.Until.IsZero() {
 		return 0
 	}
-	delay := time.Until(e.Until)
+	delay := e.Until.Sub(now)
 	if delay <= 0 {
 		return 0
 	}

@@ -331,7 +331,7 @@ func TestToolGatewayWaitPreservesHTTPStatus(t *testing.T) {
 	f.handler.concurrencyHelper = NewConcurrencyHelper(service.NewConcurrencyService(&cellContendedUserSlot{}), SSEPingFormatClaude, time.Millisecond)
 	w := f.post("/v1/messages", strings.Replace(cellRequest, `"max_tokens":64`, `"max_tokens":64,"stream":true`, 1))
 	require.Equal(t, 409, w.Code)
-	require.Equal(t, payload, w.Body.String())
+	require.JSONEq(t, `{"type":"error","error":{"type":"conflict_error","message":"Another request is currently in progress for this conversation. Please wait a moment and retry."}}`, w.Body.String())
 	require.Empty(t, w.Result().Header.Get("X-AGW-Operation-Id"))
 	require.Equal(t, "req_op-busy", w.Result().Header.Get("x-request-id"))
 }
@@ -469,7 +469,9 @@ func TestToolGatewayHandlerBillsAbortedStreamNon2xxAndSkipsReplayDoubleCharge(t 
 		out := w.Body.String()
 		require.NotContains(t, out, "agw-billable-usage")
 		require.NotContains(t, out, "Upstream request failed", "must not append duplicate fallback SSE error after Cell error")
-		require.Contains(t, out, "turn_interrupted")
+		require.Contains(t, out, `"type":"error"`)
+		require.Contains(t, out, "Service temporarily unavailable")
+		require.NotContains(t, out, "turn_interrupted", "must sanitize internal api_error machine codes in SSE error frames")
 		require.Len(t, f.usage.created, 1)
 		row := <-f.usage.created
 		require.Equal(t, 4, row.InputTokens)

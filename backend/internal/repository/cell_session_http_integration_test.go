@@ -129,7 +129,7 @@ func TestCellRoutingHTTPRecoveryAndDrain(t *testing.T) {
 	require.NoError(t, err)
 	w = post(session, "assistant")
 	require.Equal(t, 503, w.Code)
-	require.Contains(t, w.Body.String(), "专属运行容器")
+	require.Contains(t, w.Body.String(), "Service temporarily unavailable. Please retry later or start a new conversation.")
 	w = post(uuid.NewString(), "assistant")
 	require.Equal(t, 400, w.Code)
 	require.Contains(t, w.Body.String(), "conversation_not_resumable")

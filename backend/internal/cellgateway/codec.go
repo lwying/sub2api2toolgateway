@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 )
@@ -34,6 +35,7 @@ const (
 	TurnTerminalHeader               = "X-AGW-Turn-Terminal"
 	IngressAuthRefusedHeader         = "X-AGW-Ingress-Auth-Refused"
 	OperationIDHeader                = "X-AGW-Operation-Id"
+	ErrorCodeHeader                  = "X-AGW-Error-Code"
 	defaultMaxLineSize               = 10 << 20
 	defaultSSEQueueMaxBytes          = 8 << 20
 	defaultSSEEventMaxLines          = 4096
@@ -216,25 +218,100 @@ func EndsTurn(reason string) bool {
 	}
 }
 
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsInternalInfraToken(lower string) bool {
+	for _, tok := range []string{
+		"agw",
+		"env_unsafe",
+		"egress_",
+		"witness",
+		"fencing",
+		"commit_unknown",
+		"gateway_draining",
+		"ownership_lost",
+		"capacity_exceeded",
+		"storage_unavailable",
+		"storage_inconsistent",
+		"storage_contention",
+		"storage_reserve_unavailable",
+		"upstream_egress_challenged",
+		"upstream_auth_unavailable",
+		"upstream_account_unavailable",
+		"upstream_server_error",
+		"runtime_unavailable",
+		"tenant_not_ready",
+		"cell_route_unavailable",
+		"node_ingress",
+	} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsInternalErrorText(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	if containsHanRune(msg) {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	if containsInternalInfraToken(lower) {
+		return true
+	}
+	for _, tok := range []string{
+		"upstream_rate_limited",
+		"upstream_overloaded",
+		"upstream_safeguard_refused",
+		"upstream_invalid_request",
+		"tool_result_expired",
+	} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // SanitizeClientError maps an internal Cell HTTP error status & body into a zero-leak external response.
 func SanitizeClientError(statusCode int, rawBody []byte) (clientStatus int, errType, clientMsg string, clientBody []byte, defaultShouldRetry string) {
+	return SanitizeClientErrorWithHeaders(statusCode, nil, rawBody)
+}
+
+// SanitizeClientErrorWithHeaders maps an internal Cell HTTP error status, headers (including X-AGW-Error-Code),
+// and body into a zero-leak external response.
+func SanitizeClientErrorWithHeaders(statusCode int, respHeaders http.Header, rawBody []byte) (clientStatus int, errType, clientMsg string, clientBody []byte, defaultShouldRetry string) {
 	const genericUnavailable = "Service temporarily unavailable"
 	rawErrType := strings.TrimSpace(jGetBytes(rawBody, "error.type").String())
 	rawErrMsg := strings.TrimSpace(jGetBytes(rawBody, "error.message").String())
 	rawLower := strings.ToLower(string(rawBody))
 	trimmedBody := bytes.TrimSpace(rawBody)
+	errCode := ""
+	if respHeaders != nil {
+		errCode = strings.ToLower(strings.TrimSpace(respHeaders.Get(ErrorCodeHeader)))
+	}
 
 	switch statusCode {
 	case http.StatusBadRequest:
-		if strings.EqualFold(rawErrMsg, "upstream_safeguard_refused") {
+		if strings.EqualFold(rawErrMsg, "upstream_safeguard_refused") || errCode == "upstream_safeguard_refused" {
 			const msg = "Request blocked by safety policy"
 			return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
 		}
-		if strings.EqualFold(rawErrMsg, "upstream_invalid_request") {
+		if strings.EqualFold(rawErrMsg, "upstream_invalid_request") || errCode == "upstream_invalid_request" {
 			const msg = "Invalid request rejected by upstream"
 			return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
 		}
-		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") {
+		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") && !containsHanRune(string(rawBody)) {
 			et := rawErrType
 			if et == "" {
 				et = "invalid_request_error"
@@ -246,7 +323,7 @@ func SanitizeClientError(statusCode int, rawBody []byte) (clientStatus int, errT
 			return http.StatusBadRequest, et, cm, rawBody, "false"
 		}
 		msg := neutralizeAGWText(rawErrMsg)
-		if msg == "" {
+		if msg == "" || containsHanRune(msg) {
 			msg = "Invalid request"
 		}
 		return http.StatusBadRequest, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
@@ -259,50 +336,116 @@ func SanitizeClientError(statusCode int, rawBody []byte) (clientStatus int, errT
 		return http.StatusForbidden, "permission_error", msg, MarshalAnthropicErrorJSON("permission_error", msg), "false"
 
 	case http.StatusNotFound:
-		if IsModelNotFoundBody(rawBody) {
+		if IsModelNotFoundBody(rawBody) || errCode == "model_not_found" {
 			return http.StatusNotFound, "not_found_error", "model_not_found", MarshalAnthropicErrorJSON("not_found_error", "model_not_found"), ""
 		}
 		return http.StatusNotFound, "not_found_error", "Route unavailable", MarshalAnthropicErrorJSON("not_found_error", "Route unavailable"), ""
 
+	case http.StatusMethodNotAllowed:
+		const msg = "HTTP method not allowed for this endpoint."
+		return http.StatusMethodNotAllowed, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
+
 	case http.StatusConflict:
-		if strings.Contains(rawLower, "env_unsafe") {
+		if errCode == "env_unsafe" || strings.Contains(rawLower, "env_unsafe") {
 			return http.StatusServiceUnavailable, "api_error", genericUnavailable, MarshalAnthropicErrorJSON("api_error", genericUnavailable), "false"
 		}
 		lowerMsg := strings.ToLower(rawErrMsg)
 		lowerErrField := strings.ToLower(strings.TrimSpace(jGetBytes(rawBody, "error").String()))
-		retryDefault := "false"
-		if strings.Contains(lowerMsg, "session_busy") || lowerMsg == "busy" || lowerErrField == "busy" {
-			retryDefault = ""
+		if errCode == "session_busy" || strings.Contains(lowerMsg, "session_busy") || lowerMsg == "busy" || lowerErrField == "busy" {
+			return http.StatusConflict, "conflict_error", ClientSessionBusyMessage, MarshalAnthropicErrorJSON("conflict_error", ClientSessionBusyMessage), ""
 		}
 		et := rawErrType
-		if et == "" {
-			et = "invalid_request_error"
+		if et == "" || et == "invalid_request_error" {
+			et = "conflict_error"
 		}
 		cm := rawErrMsg
-		if cm == "" {
-			cm = "Conflict"
+		if cm == "" || containsInternalErrorText(cm) {
+			cm = "The request could not be completed due to a conversation state conflict."
 		}
-		if len(trimmedBody) > 0 && json.Valid(rawBody) && !strings.Contains(rawLower, "agw") {
-			return http.StatusConflict, et, cm, rawBody, retryDefault
+		if len(trimmedBody) > 0 && json.Valid(rawBody) && rawErrType == et && (rawErrMsg == cm || rawErrMsg == "") && !strings.Contains(rawLower, "agw") && !containsHanRune(string(rawBody)) {
+			return http.StatusConflict, et, cm, rawBody, "false"
 		}
 		msg := neutralizeAGWText(cm)
-		return http.StatusConflict, et, msg, MarshalAnthropicErrorJSON(et, msg), retryDefault
+		if msg == "" || containsHanRune(msg) {
+			msg = "The request could not be completed due to a conversation state conflict."
+		}
+		return http.StatusConflict, et, msg, MarshalAnthropicErrorJSON(et, msg), "false"
+
+	case http.StatusGone:
+		const defaultGone = "The tool execution window has expired and can no longer be resumed. Please send a new message to continue."
+		msg := rawErrMsg
+		if msg == "" || containsInternalErrorText(msg) {
+			msg = defaultGone
+		}
+		return http.StatusGone, "invalid_request_error", msg, MarshalAnthropicErrorJSON("invalid_request_error", msg), "false"
 
 	case http.StatusRequestEntityTooLarge:
 		const msg = "Request exceeds maximum allowed size"
 		return http.StatusRequestEntityTooLarge, "request_too_large", msg, MarshalAnthropicErrorJSON("request_too_large", msg), "false"
 
 	case http.StatusTooManyRequests:
-		const msg = "Rate limit exceeded, please retry later"
-		return http.StatusTooManyRequests, "rate_limit_error", msg, MarshalAnthropicErrorJSON("rate_limit_error", msg), ""
+		return http.StatusTooManyRequests, "rate_limit_error", ClientRateLimitMessage, MarshalAnthropicErrorJSON("rate_limit_error", ClientRateLimitMessage), ""
+
+	case http.StatusBadGateway:
+		const msg = "Upstream service returned an invalid response. Please retry."
+		return http.StatusBadGateway, "api_error", msg, MarshalAnthropicErrorJSON("api_error", msg), ""
+
+	case http.StatusGatewayTimeout:
+		const msg = "Gateway timed out waiting for upstream response. Please retry."
+		return http.StatusGatewayTimeout, "timeout_error", msg, MarshalAnthropicErrorJSON("timeout_error", msg), ""
 
 	case 529:
-		const msg = "Upstream service overloaded, please retry later"
-		return 529, "overloaded_error", msg, MarshalAnthropicErrorJSON("overloaded_error", msg), ""
+		return 529, "overloaded_error", ClientOverloadedMessage, MarshalAnthropicErrorJSON("overloaded_error", ClientOverloadedMessage), ""
 
 	default:
-		return http.StatusServiceUnavailable, "api_error", genericUnavailable, MarshalAnthropicErrorJSON("api_error", genericUnavailable), ""
+		retryDefault := ""
+		if errCode == "env_unsafe" || errCode == "upstream_egress_challenged" || errCode == "commit_unknown" || errCode == "stop_unconfirmed" || strings.Contains(rawLower, "env_unsafe") {
+			retryDefault = "false"
+		}
+		return http.StatusServiceUnavailable, "api_error", genericUnavailable, MarshalAnthropicErrorJSON("api_error", genericUnavailable), retryDefault
 	}
+}
+
+func sanitizeStreamErrorFrame(trimmed string) (statusCode int, errType, errMsg string, clientBody []byte) {
+	rawErrType := strings.TrimSpace(jGet(trimmed, "error.type").String())
+	rawErrMsg := strings.TrimSpace(jGet(trimmed, "error.message").String())
+	lowerType := strings.ToLower(rawErrType)
+	lowerMsg := strings.ToLower(rawErrMsg)
+
+	var inferredStatus int
+	switch {
+	case lowerType == "rate_limit_error" || strings.Contains(lowerMsg, "upstream_rate_limited") || strings.Contains(lowerMsg, "rate_limit_exceeded"):
+		inferredStatus = http.StatusTooManyRequests
+	case lowerType == "overloaded_error" || strings.Contains(lowerMsg, "upstream_overloaded"):
+		inferredStatus = 529
+	case strings.EqualFold(rawErrMsg, "upstream_safeguard_refused"):
+		inferredStatus = http.StatusBadRequest
+	case IsModelNotFoundBody([]byte(trimmed)):
+		inferredStatus = http.StatusNotFound
+	case containsInternalInfraToken(lowerMsg):
+		inferredStatus = http.StatusServiceUnavailable
+	case lowerType == "invalid_request_error":
+		inferredStatus = http.StatusBadRequest
+	case lowerType == "request_too_large":
+		inferredStatus = http.StatusRequestEntityTooLarge
+	case lowerType == "permission_error":
+		inferredStatus = http.StatusForbidden
+	case lowerType == "not_found_error":
+		inferredStatus = http.StatusNotFound
+	case lowerType == "conflict_error":
+		inferredStatus = http.StatusConflict
+	case lowerType == "timeout_error":
+		inferredStatus = http.StatusGatewayTimeout
+	case lowerType == "authentication_error":
+		inferredStatus = http.StatusUnauthorized
+	case lowerType == "api_error":
+		inferredStatus = http.StatusServiceUnavailable
+	default:
+		inferredStatus = http.StatusBadGateway
+	}
+
+	statusCode, errType, errMsg, clientBody, _ = SanitizeClientErrorWithHeaders(inferredStatus, nil, []byte(trimmed))
+	return statusCode, errType, errMsg, clientBody
 }
 
 // WriteClientError writes a sanitized JSON or SSE error to w without Gin dependencies.
@@ -318,7 +461,7 @@ func WriteClientError(
 		return
 	}
 	StripOutboundAGWHeaders(w.Header())
-	clientStatus, errType, clientMsg, clientBody, defaultShouldRetry := SanitizeClientError(statusCode, rawBody)
+	clientStatus, errType, clientMsg, clientBody, defaultShouldRetry := SanitizeClientErrorWithHeaders(statusCode, respHeaders, rawBody)
 
 	if streamStarted {
 		if onStreamError != nil {
@@ -707,7 +850,11 @@ func isStreamEventTerminal(evName, trimmedData string) bool {
 	if trimmedData == "[DONE]" {
 		return true
 	}
-	return jGet(trimmedData, "type").String() == "message_stop"
+	t := jGet(trimmedData, "type").String()
+	if t == "message_stop" {
+		return true
+	}
+	return t == "error" && json.Valid([]byte(trimmedData))
 }
 
 func shouldUseNoopDeltaKeepalive(userAgent string) bool {
@@ -1222,7 +1369,9 @@ func (g *Gateway) relayStreamingResponse(
 					}
 					return out, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
-				out.hasBillableUsage = true
+				if !out.streamErrorWritten {
+					out.hasBillableUsage = true
+				}
 				return out, nil
 			}
 			if ev.err != nil {
@@ -1330,6 +1479,9 @@ func (g *Gateway) relayStreamingResponse(
 					out.turnTerminal = EndsTurn(cellReason)
 					out.toolWait = cellReason == "tool_use"
 				case "error":
+					if !json.Valid([]byte(trimmed)) {
+						break
+					}
 					out.streamErrorWritten = true
 					if IsModelNotFoundBody([]byte(trimmed)) {
 						out.streamModelNotFound = true
@@ -1341,20 +1493,10 @@ func (g *Gateway) relayStreamingResponse(
 						}
 						req.Hooks.OnResponsePayload(http.StatusOK, []byte(trimmed), &uCopy)
 					}
-					errType := strings.TrimSpace(jGet(trimmed, "error.type").String())
-					if errType == "" {
-						errType = "upstream_error"
-					}
-					errMsg := strings.TrimSpace(jGet(trimmed, "error.message").String())
-					if strings.EqualFold(errMsg, "upstream_safeguard_refused") {
-						errType = "invalid_request_error"
-						errMsg = "Request blocked by safety policy"
-						line = "data: " + string(MarshalAnthropicErrorJSON(errType, errMsg))
-					} else if errMsg == "" {
-						errMsg = "Upstream request failed"
-					}
+					mappedStatus, errType, errMsg, sanitizedBody := sanitizeStreamErrorFrame(trimmed)
+					line = "data: " + string(sanitizedBody)
 					if req.Hooks.OnStreamError != nil {
-						req.Hooks.OnStreamError(errType, errMsg, http.StatusBadGateway)
+						req.Hooks.OnStreamError(errType, errMsg, mappedStatus)
 					}
 				}
 				if useNoopDeltaKeepalive {
