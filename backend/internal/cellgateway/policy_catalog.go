@@ -469,7 +469,7 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 	if id == "" || !utf8.ValidString(id) || len(id) > 256 || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
 		return SessionRequest{}, errors.New("invalid conversation identifier")
 	}
-	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false)}
+	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false) || IsEphemeralSideQuery(header, body)}
 	isCompaction := IsOfficialCompactionRequest(body)
 	isPreservedContinuation := !isCompaction && IsPreservedCompactionContinuationRequest(body)
 	turns := trimTrailingSystemTurns(jGetBytes(body, "messages").Array())
@@ -620,6 +620,111 @@ func IsExplicitSubScopeHeader(header http.Header) bool {
 		headerHasValue(header, "X-AGW-Branch")
 }
 
+const sideQueryBetaToken = "claude-code-side-query-2026-09-29"
+
+func hasSideQueryBeta(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	for _, raw := range header.Values("Anthropic-Beta") {
+		for _, tok := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), sideQueryBetaToken) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsEphemeralSideQuery reports whether (header, body) is an ephemeral side query
+// (/btw or multi-turn toolless /recap) that must bypass main-turn locking and
+// preserve any active parent tool_wait run_hold:
+//  1. Anthropic-Beta includes claude-code-side-query-2026-09-29 with missing/empty tools
+//     and a final non-system user message carrying no tool_result/tool_use blocks; OR
+//  2. Multi-turn request with missing/empty tools whose final message (after stripping
+//     trailing role:"system" rows) is a plain user message with no tool_result/tool_use,
+//     even when earlier turns contain paired historical tool_use/tool_result blocks.
+//
+// Official compaction requests remain excluded so they follow their dedicated settlement path.
+func IsEphemeralSideQuery(header http.Header, body []byte) bool {
+	if !jValidBytes(body) || IsOfficialCompactionRequest(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages", "tools") {
+		return false
+	}
+	if tools := root.Get("tools"); tools.Exists() {
+		if !tools.IsArray() || len(tools.Array()) > 0 {
+			return false
+		}
+	}
+	msgs := root.Get("messages")
+	if !msgs.IsArray() {
+		return false
+	}
+	allTurns := msgs.Array()
+	if len(allTurns) == 0 {
+		return false
+	}
+	firstRole := ""
+	hasAssistant := false
+	for _, turn := range allTurns {
+		if !turn.IsObject() || hasAmbiguousJSONFields(turn, "role", "content") {
+			return false
+		}
+		role := turn.Get("role").String()
+		content := turn.Get("content")
+		switch role {
+		case "user", "assistant", "system":
+		default:
+			return false
+		}
+		if content.Type != jString && !content.IsArray() {
+			return false
+		}
+		if firstRole == "" && role != "system" {
+			if role != "user" {
+				return false
+			}
+			firstRole = role
+		}
+		if role == "assistant" {
+			hasAssistant = true
+		}
+		if content.IsArray() {
+			for _, block := range content.Array() {
+				if !block.IsObject() || block.Get("type").Type != jString || hasAmbiguousJSONFields(block, "type") {
+					return false
+				}
+			}
+		}
+	}
+	if firstRole != "user" {
+		return false
+	}
+	turns := trimTrailingSystemTurns(allTurns)
+	if len(turns) == 0 {
+		return false
+	}
+	last := turns[len(turns)-1]
+	if last.Get("role").String() != "user" {
+		return false
+	}
+	if content := last.Get("content"); content.IsArray() {
+		for _, block := range content.Array() {
+			switch block.Get("type").String() {
+			case "tool_result", "tool_use":
+				return false
+			}
+		}
+	}
+	if hasSideQueryBeta(header) {
+		return true
+	}
+	return len(turns) >= 2 && hasAssistant
+}
+
 // IsSubScopePayload reports whether header/body represents a sub-scope or auxiliary side payload.
 func IsSubScopePayload(header http.Header, body []byte) bool {
 	reqClass := ""
@@ -629,6 +734,7 @@ func IsSubScopePayload(header http.Header, body []byte) bool {
 	return IsExplicitSubScopeHeader(header) ||
 		reqClass == "auxiliary" ||
 		IsOfficialCompactionRequest(body) ||
+		IsEphemeralSideQuery(header, body) ||
 		IsToollessSideRequest(body) ||
 		isNativeWebSearchRequest(body) ||
 		isAutoClassifierRequest(body)
@@ -646,7 +752,7 @@ func ShouldInferAuxiliaryClass(header http.Header, body []byte, isNew, countOnly
 	if IsExplicitSubScopeHeader(header) {
 		return false
 	}
-	if IsOfficialCompactionRequest(body) {
+	if IsOfficialCompactionRequest(body) || IsEphemeralSideQuery(header, body) {
 		return false
 	}
 	return isNativeWebSearchRequest(body) || isSingleTurnAuxiliaryRequest(body) || isAutoClassifierRequest(body)

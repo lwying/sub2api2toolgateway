@@ -107,7 +107,7 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 
 	isSubpath := !req.CountOnly && req.Subpath != ""
 	hasSessionHeader := req.Header != nil && len(req.Header.Values(ClaudeCodeSessionHeader)) > 0
-	syntheticSession := !req.CountOnly && !hasSessionHeader && (isSubpath || IsStatelessSideRequest(req.Body))
+	syntheticSession := !req.CountOnly && !hasSessionHeader && (isSubpath || IsStatelessSideRequest(req.Body) || IsEphemeralSideQuery(req.Header, req.Body))
 	var sessReq SessionRequest
 	if syntheticSession {
 		sessReq = SessionRequest{
