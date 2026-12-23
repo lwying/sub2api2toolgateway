@@ -928,8 +928,8 @@ func IsPreservedCompactionContinuationRequest(body []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	turns := trimTrailingSystemTurns(messages.Array())
-	if len(turns) < 3 {
+	turns, ok := projectConversationTurnsIsomorphic(messages.Array())
+	if !ok || len(turns) < 3 {
 		return false
 	}
 	if !firstUserContainsPreservedCompactionMarker(turns[0]) {
@@ -1066,10 +1066,91 @@ func trimTrailingSystemTurns(turns []jNode) []jNode {
 	return turns[:end]
 }
 
+// projectConversationTurnsIsomorphic validates message-level role:"system" rows
+// against the exact placement and structural invariants enforced by Cell's
+// DecodeClientContext (agent-cli internal/messages/client_context.go) and returns
+// the ordered user/assistant conversation projection with legal system rows stripped:
+//   - Every message row must be a JSON object with unique keys and valid role.
+//   - Content-bearing system rows (content != []) are permitted ONLY after a user
+//     message and either before an assistant message or at the end of messages
+//     (content-bearing leading system rows and system rows after assistant fail closed).
+//   - Effort-only system rows (content == [] with output_config) are permitted at
+//     index 0, after user, or after a non-tool_use assistant message, and NEVER
+//     between an assistant(tool_use) message and its user(tool_result).
+func projectConversationTurnsIsomorphic(raw []jNode) ([]jNode, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	projected := make([]jNode, 0, len(raw))
+	for _, row := range raw {
+		if !row.IsObject() || hasDuplicateObjectKeys(row) || hasAmbiguousJSONFields(row, "role", "content", "output_config") {
+			return nil, false
+		}
+		roleNode := row.Get("role")
+		if roleNode.Type != jString {
+			return nil, false
+		}
+		switch roleNode.String() {
+		case "system":
+			validFields := true
+			row.ForEach(func(k, _ jNode) bool {
+				if k.Str != "role" && k.Str != "content" && k.Str != "output_config" {
+					validFields = false
+					return false
+				}
+				return true
+			})
+			if !validFields {
+				return nil, false
+			}
+			content := row.Get("content")
+			if !content.Exists() || content.Type == jNull || (content.Type != jString && !content.IsArray()) {
+				return nil, false
+			}
+			isEmpty := content.IsArray() && len(content.Array()) == 0
+			if isEmpty && !row.Get("output_config").IsObject() {
+				return nil, false
+			}
+		case "user", "assistant":
+			projected = append(projected, row)
+		default:
+			return nil, false
+		}
+	}
+	for i := 0; i < len(raw); {
+		if raw[i].Get("role").String() != "system" {
+			i++
+			continue
+		}
+		start := i
+		hasContent := false
+		for i < len(raw) && raw[i].Get("role").String() == "system" {
+			c := raw[i].Get("content")
+			isEmpty := c.IsArray() && len(c.Array()) == 0
+			hasContent = hasContent || !isEmpty
+			i++
+		}
+		if hasContent {
+			if start == 0 || raw[start-1].Get("role").String() != "user" || (i < len(raw) && raw[i].Get("role").String() != "assistant") {
+				return nil, false
+			}
+		} else if start > 0 && raw[start-1].Get("role").String() == "assistant" {
+			if prevContent := raw[start-1].Get("content"); prevContent.IsArray() {
+				for _, blk := range prevContent.Array() {
+					if blk.IsObject() && blk.Get("type").String() == "tool_use" {
+						return nil, false
+					}
+				}
+			}
+		}
+	}
+	return projected, len(projected) > 0
+}
+
 // IsOfficialCompactionRequest implements the exact structural isomorphic recognizer
 // shared with agent-cli (CEA-01 Decision 1) for official Claude Code forked-compaction
 // requests (both pure-text and post-tool-use [tool_result..., text..., prompt] forms,
-// including requests carrying trailing role: "system" ClientContext rows).
+// including requests carrying legal leading/mid-conversation/trailing role: "system" rows).
 func IsOfficialCompactionRequest(body []byte) bool {
 	if !jValidBytes(body) {
 		return false
@@ -1082,8 +1163,8 @@ func IsOfficialCompactionRequest(body []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	turns := trimTrailingSystemTurns(messages.Array())
-	if len(turns) == 0 {
+	turns, ok := projectConversationTurnsIsomorphic(messages.Array())
+	if !ok || len(turns) == 0 {
 		return false
 	}
 	last := turns[len(turns)-1]
