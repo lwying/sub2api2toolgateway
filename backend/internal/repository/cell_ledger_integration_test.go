@@ -346,3 +346,200 @@ func TestPostgresRedisSyncNodeBatchZero40P01DeadlockUnderCrossGroupContention(t 
 		require.LessOrEqual(t, activeCount, 1, "at most 1 simultaneously active slot allowed for subject_hash %s", h)
 	}
 }
+
+func TestQENT03_PostgresBeginQuotaHardCapAndTempUnschedImmunity(t *testing.T) {
+	ctx := context.Background()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
+
+	var createdRedisKeys []string
+	t.Cleanup(func() {
+		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if len(createdRedisKeys) > 0 {
+			_ = integrationRedis.Del(cCtx, createdRedisKeys...).Err()
+		}
+		_, _ = integrationDB.ExecContext(cCtx, `DELETE FROM settings WHERE key = $1`, cellgateway.SettingKeyAccountSchedulingThresholds)
+	})
+
+	g := mustCreateGroup(t, integrationEntClient, &service.Group{
+		Name:           "tg-qen-t03-pg-" + uuid.NewString()[:8],
+		Platform:       service.PlatformAnthropic,
+		RateMultiplier: 1,
+	})
+	cleanup.groupIDs = append(cleanup.groupIDs, g.ID)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	resetAt := now.Add(2 * time.Hour)
+	ledger := NewPostgresRedisCellLedgerAdapter(integrationEntClient, integrationDB, integrationRedis, nil)
+
+	acc := mustCreateAccount(t, integrationEntClient, &service.Account{
+		Name:        "node-qen-pg/cell-01-" + uuid.NewString()[:6],
+		Platform:    service.PlatformAnthropic,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 4,
+		Credentials: map[string]any{
+			"api_key":  "cell-pg-key-" + uuid.NewString()[:8],
+			"base_url": "https://node-pg.example:8443",
+		},
+		Extra: map[string]any{
+			"tool_gateway_mode": true,
+			"node_id":           "node-qen-pg",
+			"cell_id":           "cell-pg-01",
+			"auth_mode":         "login",
+			"max_scopes":        4,
+			"max_main_sessions": 4,
+			"quota_snapshot": map[string]any{
+				"windows": []any{
+					map[string]any{
+						"kind":        "five_hour",
+						"utilization": 50.0,
+						"freshness":   "fresh",
+						"observed_at": now.Format(time.RFC3339Nano),
+						"resets_at":   resetAt.Format(time.RFC3339Nano),
+					},
+				},
+			},
+		},
+	})
+	cleanup.accountIDs = append(cleanup.accountIDs, acc.ID)
+	_, err := integrationDB.ExecContext(ctx, `INSERT INTO account_groups(account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, acc.ID, g.ID)
+	require.NoError(t, err)
+	createdRedisKeys = append(createdRedisKeys, cellgateway.StickyLatchKey(acc.ID, g.ID))
+
+	_, err = ledger.AdmitCell(ctx, acc.ID)
+	require.NoError(t, err)
+	loaded, err := ledger.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	target := loaded.TargetDigest()
+
+	// Seed platform threshold {"anthropic":95} in PostgreSQL settings table.
+	_, err = integrationDB.ExecContext(ctx, `INSERT INTO settings(key, value, updated_at)
+		VALUES ($1, $2, now())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+		cellgateway.SettingKeyAccountSchedulingThresholds, `{"anthropic":95}`)
+	require.NoError(t, err)
+
+	// Pin two sessions at 50%: one idle, one in active tool_wait.
+	sidIdle := "pg-qen-idle-" + uuid.NewString()[:8]
+	sidTW := "pg-qen-tw-" + uuid.NewString()[:8]
+	createdRedisKeys = append(createdRedisKeys, fmt.Sprintf("tg_pin:%d:%s", g.ID, sidIdle), fmt.Sprintf("tg_pin:%d:%s", g.ID, sidTW))
+
+	require.NoError(t, ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidIdle}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5"},
+		Bound: false,
+	}, func(c context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		accSeg, aErr := seg.MarkDispatched().Accept(c)
+		require.NoError(t, aErr)
+		return accSeg.CompleteTurnTerminal(c)
+	}))
+
+	require.NoError(t, ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidTW}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5"},
+		Bound: false,
+	}, func(c context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		accSeg, aErr := seg.MarkDispatched().Accept(c)
+		require.NoError(t, aErr)
+		return accSeg.CompleteToolWait(c)
+	}))
+
+	// Update quota_snapshot to 96% AND inject a legacy JSON account_scheduling_threshold temp_unschedulable_reason row.
+	legacyReason := `{"source":"account_scheduling_threshold","platform":"anthropic","threshold_percent":95}`
+	newExtra, err := json.Marshal(map[string]any{
+		"tool_gateway_mode": true,
+		"node_id":           "node-qen-pg",
+		"cell_id":           "cell-pg-01",
+		"auth_mode":         "login",
+		"max_scopes":        4,
+		"max_main_sessions": 4,
+		"quota_snapshot": map[string]any{
+			"windows": []any{
+				map[string]any{
+					"kind":        "five_hour",
+					"utilization": 96.0,
+					"freshness":   "fresh",
+					"observed_at": now.Format(time.RFC3339Nano),
+					"resets_at":   resetAt.Format(time.RFC3339Nano),
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx,
+		`UPDATE accounts SET extra = $1, temp_unschedulable_until = $2, temp_unschedulable_reason = $3 WHERE id = $4`,
+		newExtra, resetAt, legacyReason, acc.ID)
+	require.NoError(t, err)
+
+	// Verify Projections #1 (loadAccountsSQL) and #3 (SetCellSchedulable) preserve TempUnschedulableReason.
+	loadedAfter, err := ledger.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, legacyReason, loadedAfter.TempUnschedulableReason)
+	outAcc, isCell, err := ledger.SetCellSchedulable(ctx, acc.ID, true)
+	require.NoError(t, err)
+	require.True(t, isCell)
+	require.Equal(t, legacyReason, outAcc.TempUnschedulableReason)
+
+	// 1. Fresh session (!bound) MUST return ErrCellUnavailable (NOT *CooldownError).
+	freshErr := ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: "pg-fresh-" + uuid.NewString()[:8]}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5"},
+		Bound: false,
+	}, func(_ context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		return seg.AbortBeforeSend(), nil
+	})
+	require.ErrorIs(t, freshErr, cellgateway.ErrCellUnavailable)
+	var freshCD *cellgateway.CooldownError
+	require.False(t, errors.As(freshErr, &freshCD))
+
+	// 2. Bound non-tool request MUST return *CooldownError{State: "rate_limited"} (429), immune to legacy JSON temp_unschedulable_reason.
+	boundErr := ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidIdle}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5"},
+		Bound: true,
+	}, func(_ context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		return seg.AbortBeforeSend(), nil
+	})
+	var boundCD *cellgateway.CooldownError
+	require.ErrorAs(t, boundErr, &boundCD)
+	require.Equal(t, "rate_limited", boundCD.State)
+	require.WithinDuration(t, resetAt, boundCD.Until, time.Second)
+
+	// 3. Confirmed active tool_wait tool_result MUST penetrate 96% hard cap AND legacy JSON temp_unschedulable_reason!
+	var penetrated bool
+	penErr := ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidTW}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5", ToolResult: true},
+		Bound: true,
+	}, func(c context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		penetrated = seg.Post().PenetratesHardCooldown
+		accSeg, aErr := seg.MarkDispatched().Accept(c)
+		require.NoError(t, aErr)
+		return accSeg.CompleteTurnTerminal(c)
+	})
+	require.NoError(t, penErr)
+	require.True(t, penetrated)
+
+	// 4. Setting per-account credentials.account_scheduling_threshold = 100 immediately restores BOTH fresh and bound!
+	_, err = integrationDB.ExecContext(ctx,
+		`UPDATE accounts SET credentials = credentials || '{"account_scheduling_threshold":100}'::jsonb WHERE id = $1`, acc.ID)
+	require.NoError(t, err)
+	require.NoError(t, ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidIdle}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5"},
+		Bound: true,
+	}, func(_ context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		return seg.AbortBeforeSend(), nil
+	}))
+
+	// 5. Non-threshold ops temp_unschedulable_reason MUST still reject as ErrCellUnavailable (NOT *CooldownError).
+	_, err = integrationDB.ExecContext(ctx,
+		`UPDATE accounts SET temp_unschedulable_reason = '{"source":"manual_ops","error_message":"maintenance"}' WHERE id = $1`, acc.ID)
+	require.NoError(t, err)
+	opsErr := ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidIdle}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5"},
+		Bound: true,
+	}, func(_ context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		return seg.AbortBeforeSend(), nil
+	})
+	require.ErrorIs(t, opsErr, cellgateway.ErrCellUnavailable)
+	var opsCD *cellgateway.CooldownError
+	require.False(t, errors.As(opsErr, &opsCD))
+}

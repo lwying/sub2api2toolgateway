@@ -1,9 +1,7 @@
 package service
 
 import (
-	"context"
 	"encoding/hex"
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
@@ -27,13 +25,30 @@ func (a *Account) CellRouteAuthFailed() bool {
 	return failed
 }
 
-func cellCooldown(health map[string]any, now time.Time) bool {
-	if health["state"] != "cooldown" && health["state"] != "rate_limited" && health["state"] != "overloaded" {
-		return false
+func serviceCellPostToCellGateway(p CellPost) cellgateway.CellPost {
+	return cellgateway.CellPost{
+		Model:                       p.Model,
+		ToolResult:                  p.ToolResult,
+		ToolWait:                    p.ToolWait,
+		PenetratesHardCooldown:      p.PenetratesHardCooldown,
+		Continuation:                p.Continuation,
+		HistoryForkSeed:             p.HistoryForkSeed,
+		Key:                         cellgateway.SessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
+		Account:                     p.Account,
+		Target:                      p.Target,
+		Fence:                       p.Fence,
+		CountOnly:                   p.CountOnly,
+		New:                         p.New,
+		SideRequest:                 p.SideRequest,
+		SubScope:                    p.SubScope,
+		CreatedHold:                 p.CreatedHold,
+		StickyPolicy:                p.StickyPolicy,
+		PlatformSchedulingThreshold: p.PlatformSchedulingThreshold,
+		ClientEcosystem: cellgateway.ClientEcosystem{
+			OS:      cellgateway.ClientOS(p.ClientEcosystem.OS),
+			Surface: cellgateway.ClientSurface(p.ClientEcosystem.Surface),
+		},
 	}
-	raw, _ := health["until"].(string)
-	until, err := time.Parse(time.RFC3339Nano, raw)
-	return err != nil || now.Before(until)
 }
 
 // CellAdmits uses active Run evidence recorded by the row-locked Begin.
@@ -43,94 +58,24 @@ func (a *Account) CellAdmits(p CellPost, now time.Time) bool {
 
 // CellAdmitsWithGroupLatch evaluates row-locked Cell admission including the
 // per-(account, group) Redis hysteresis latch tg_sticky:<acc>:<grp>.
+// Delegates to cellgateway.CellAccount.Admits as the single source of truth
+// while preserving SupportsAccountQuota() && IsQuotaExceeded() via toCellGatewayAccount().
 func (a *Account) CellAdmitsWithGroupLatch(p CellPost, now time.Time, wasGroupSticky bool) bool {
-	return a.cellAdmitsPostWithLatch(p, now, wasGroupSticky) &&
-		(p.PenetratesHardCooldown || (a.CellNodeSchedulable() && !a.CellHardCooldown(p.Model, now)))
+	return a.toCellGatewayAccount().Admits(serviceCellPostToCellGateway(p), now, wasGroupSticky)
 }
 
-func (a *Account) cellAdmitsPostWithLatch(p CellPost, now time.Time, wasGroupSticky bool) bool {
-	if !a.IsToolGateway() || !a.IsActive() || !a.Schedulable || a.CellRouteAuthFailed() ||
-		(a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt)) {
-		return false
-	}
-	if !a.CellNodeSchedulable() && (!p.canCheckCooldownException() || !IsCellContinuationSyncReasonAllowed(a.CellNodeReason())) {
-		return false
-	}
-	if a.CellDuplicateSubjectConflict() || a.CellNonResidentialTestBlocked() {
-		return false
-	}
-	health, _ := a.Extra["upstream_health"].(map[string]any)
-	identity := a.cellIdentityState()
-	switch identity {
-	case "identity_changed", "duplicate_subject", "signed_out":
-		return false
-	}
-	if health["state"] == "action_required" || a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
-		return false
-	}
-	if p.New && p.HistoryForkSeed && !cellgateway.SupportsHistoryForkExtra(a.Extra) {
-		return false
-	}
-	if p.New && a.CellStickyOnlyForGroup(now, p.StickyPolicy, wasGroupSticky) {
-		return false
-	}
-	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {
-		return false
-	}
-	return true
+// CellAdmitsPostWithLatch evaluates the non-cooldown Cell eligibility gate via cellgateway.
+func (a *Account) CellAdmitsPostWithLatch(p CellPost, now time.Time, wasGroupSticky bool) bool {
+	return a.toCellGatewayAccount().AdmitsPost(serviceCellPostToCellGateway(p), now, wasGroupSticky)
 }
 
 func (a *Account) CellHardCooldown(requestedModel string, now time.Time) bool {
-	state, _ := a.cellHardCooldown(requestedModel, now)
-	return state != ""
+	return a.toCellGatewayAccount().HardCooldown(requestedModel, now)
 }
 
-func (a *Account) cellHardCooldown(requestedModel string, now time.Time) (string, time.Time) {
-	health, _ := a.Extra["upstream_health"].(map[string]any)
-	models, _ := health["model_cooldowns"].(map[string]any)
-	model, _ := models[requestedModel].(map[string]any)
-	family, _ := models[cellModelFamily(requestedModel)].(map[string]any)
-	for _, cooldown := range []map[string]any{health, model, family} {
-		if cellCooldown(cooldown, now) {
-			raw, _ := cooldown["until"].(string)
-			until, _ := time.Parse(time.RFC3339Nano, raw)
-			state, _ := cooldown["state"].(string)
-			reason, _ := cooldown["reason_code"].(string)
-			if state == "cooldown" {
-				switch reason {
-				case "rate_limit", "rate_limited":
-					state = "rate_limited"
-				case "overloaded":
-					state = "overloaded"
-				}
-			}
-			return state, until
-		}
-	}
-	if hasNonEmptyMapValue(a.Extra, modelRateLimitsKey) {
-		for _, key := range a.modelRateLimitKeysForRequest(context.Background(), requestedModel) {
-			if reset := a.modelRateLimitResetAt(key); reset != nil && now.Before(*reset) {
-				return "rate_limited", *reset
-			}
-		}
-	}
-	if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) {
-		return "rate_limited", *a.RateLimitResetAt
-	}
-	if a.OverloadUntil != nil && now.Before(*a.OverloadUntil) {
-		return "overloaded", *a.OverloadUntil
-	}
-	return "", time.Time{}
-}
-
-func cellModelFamily(model string) string {
-	model = strings.ToLower(model)
-	for _, family := range []string{"opus", "sonnet", "haiku"} {
-		if strings.Contains(model, family) {
-			return family
-		}
-	}
-	return ""
+// CellHardCooldownDetailWithThreshold delegates to cellgateway.CellAccount.HardCooldownDetailWithThreshold.
+func (a *Account) CellHardCooldownDetailWithThreshold(requestedModel string, now time.Time, platformThreshold int) (string, time.Time) {
+	return a.toCellGatewayAccount().HardCooldownDetailWithThreshold(requestedModel, now, platformThreshold)
 }
 
 func (a *Account) CellTargetFingerprint() string {

@@ -55,7 +55,7 @@ func EvaluateAccountSchedulingThreshold(account *Account, thresholds map[string]
 	case PlatformOpenAI:
 		winner = pickLatestResetSchedulingCandidate(openAIThresholdCandidates(account, now), threshold, now)
 	case PlatformAnthropic:
-		winner = pickLatestResetSchedulingCandidate(anthropicThresholdCandidates(account), threshold, now)
+		winner = pickLatestResetSchedulingCandidate(anthropicThresholdCandidates(account, now), threshold, now)
 	case PlatformGrok:
 		winner = pickLatestResetSchedulingCandidate(grokThresholdCandidates(account), threshold, now)
 	case PlatformKimi, PlatformZhipu, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode:
@@ -289,9 +289,13 @@ func openAIThresholdCandidate(extra map[string]any, window string, now time.Time
 	}
 }
 
-func anthropicThresholdCandidates(account *Account) []*accountSchedulingThresholdCandidate {
+func anthropicThresholdCandidates(account *Account, now time.Time) []*accountSchedulingThresholdCandidate {
 	if account == nil {
 		return nil
+	}
+
+	if account.IsToolGateway() {
+		return toolGatewayQuotaThresholdCandidates(account, now)
 	}
 
 	var candidates []*accountSchedulingThresholdCandidate
@@ -307,6 +311,64 @@ func anthropicThresholdCandidates(account *Account) []*accountSchedulingThreshol
 			window:      "7d",
 			usedPercent: usedPercent,
 			until:       parseSchedulingResetAt(account.Extra["passive_usage_7d_reset"]),
+		})
+	}
+	return candidates
+}
+
+func toolGatewayQuotaThresholdCandidates(account *Account, now time.Time) []*accountSchedulingThresholdCandidate {
+	if account == nil || len(account.Extra) == 0 {
+		return nil
+	}
+	quota, _ := account.Extra["quota_snapshot"].(map[string]any)
+	windows, _ := quota["windows"].([]any)
+	if len(windows) == 0 {
+		return nil
+	}
+	var candidates []*accountSchedulingThresholdCandidate
+	for _, rawWin := range windows {
+		w, ok := rawWin.(map[string]any)
+		if !ok {
+			continue
+		}
+		kind, _ := w["kind"].(string)
+		kind = strings.ToLower(strings.TrimSpace(kind))
+		scope, _ := w["scope"].(string)
+		if strings.TrimSpace(scope) != "" {
+			continue
+		}
+		var winName string
+		switch kind {
+		case "five_hour":
+			winName = "5h"
+		case "seven_day":
+			winName = "7d"
+		default:
+			continue
+		}
+		freshness, _ := w["freshness"].(string)
+		freshness = strings.ToLower(strings.TrimSpace(freshness))
+		var observedAt time.Time
+		if rawObs, ok := w["observed_at"].(string); ok && strings.TrimSpace(rawObs) != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawObs)); err == nil {
+				observedAt = parsed
+			}
+		}
+		if observedAt.IsZero() || (freshness != "" && freshness != "fresh") {
+			continue
+		}
+		until := parseSchedulingResetAt(w["resets_at"])
+		if until != nil && !until.After(now) && observedAt.Before(*until) {
+			continue
+		}
+		usedPercent := schedulingPercentValue(w["utilization"])
+		if usedPercent <= 0 {
+			continue
+		}
+		candidates = append(candidates, &accountSchedulingThresholdCandidate{
+			window:      winName,
+			usedPercent: usedPercent,
+			until:       until,
 		})
 	}
 	return candidates

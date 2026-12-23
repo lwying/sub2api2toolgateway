@@ -73,17 +73,18 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	a := service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
 	var extra, modelMapping []byte
 	var confirmedRun bool
+	var schedulingThreshold []byte
 	err = tx.QueryRowContext(ctx, `SELECT LEAST(capacity.max_scopes,
 		CASE WHEN (a.extra->>'max_main_sessions') ~ '^[0-9]+$' THEN
 			COALESCE(NULLIF(LEAST((a.extra->>'max_main_sessions')::numeric, 64), 0), capacity.max_scopes)
 		ELSE capacity.max_scopes END),
-	a.status,a.schedulable,a.auto_pause_on_expired,a.expires_at,a.rate_limit_reset_at,a.overload_until,a.temp_unschedulable_until,a.extra,a.credentials->'model_mapping',
+	a.status,a.schedulable,a.auto_pause_on_expired,a.expires_at,a.rate_limit_reset_at,a.overload_until,a.temp_unschedulable_until,COALESCE(a.temp_unschedulable_reason,''),a.extra,a.credentials->'model_mapping',a.credentials->'account_scheduling_threshold',
 	EXISTS(SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$4 AND h.session_digest=$5 AND NOT h.provisional AND NOT h.terminal_seen AND h.tool_wait),
 	EXISTS(SELECT 1 FROM tool_gateway_run_holds h WHERE h.account_id=a.id AND h.target_digest=c.target_digest AND h.group_id=g.group_id AND h.user_id=$4 AND h.session_digest=$5 AND NOT h.provisional AND NOT h.terminal_seen AND h.accepted_order>0)
  FROM tool_gateway_cell_admissions c JOIN accounts a ON a.id=c.account_id JOIN account_groups g ON g.account_id=a.id
  CROSS JOIN LATERAL (SELECT GREATEST(1, CASE WHEN (a.extra->>'max_scopes') ~ '^[0-9]+$' THEN LEAST((a.extra->>'max_scopes')::int, 64) ELSE 1 END) AS max_scopes) capacity
  WHERE c.account_id=$1 AND g.group_id=$2 AND c.target_digest=$3 AND c.target_digest=tool_gateway_target_digest(a.credentials,a.extra) AND a.deleted_at IS NULL AND `+sqlCellMember+` FOR UPDATE OF c FOR SHARE OF a,g`, p.Account, p.Key.Group, p.Target[:], p.Key.User, d[:]).Scan(
-		&maxMainSessions, &a.Status, &a.Schedulable, &a.AutoPauseOnExpired, &a.ExpiresAt, &a.RateLimitResetAt, &a.OverloadUntil, &a.TempUnschedulableUntil, &extra, &modelMapping, &p.ToolWait, &confirmedRun)
+		&maxMainSessions, &a.Status, &a.Schedulable, &a.AutoPauseOnExpired, &a.ExpiresAt, &a.RateLimitResetAt, &a.OverloadUntil, &a.TempUnschedulableUntil, &a.TempUnschedulableReason, &extra, &modelMapping, &schedulingThreshold, &p.ToolWait, &confirmedRun)
 	if errors.Is(err, sql.ErrNoRows) {
 		return service.ErrCellUnavailable
 	}
@@ -93,12 +94,22 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	if err := json.Unmarshal(extra, &a.Extra); err != nil {
 		return err
 	}
-	if len(modelMapping) > 0 {
-		var mapping any
-		if err := json.Unmarshal(modelMapping, &mapping); err != nil {
-			return err
+	if len(modelMapping) > 0 || len(schedulingThreshold) > 0 {
+		a.Credentials = map[string]any{}
+		if len(modelMapping) > 0 {
+			var mapping any
+			if err := json.Unmarshal(modelMapping, &mapping); err != nil {
+				return err
+			}
+			a.Credentials["model_mapping"] = mapping
 		}
-		a.Credentials = map[string]any{"model_mapping": mapping}
+		if len(schedulingThreshold) > 0 {
+			var thresholdVal any
+			if err := json.Unmarshal(schedulingThreshold, &thresholdVal); err != nil {
+				return err
+			}
+			a.Credentials["account_scheduling_threshold"] = thresholdVal
+		}
 	}
 	p.New = !bound
 	now := time.Now()
@@ -107,8 +118,19 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	if p.New {
 		wasGroupSticky, _ = s.IsGroupStickyLatched(ctx, p.Account, p.Key.Group)
 	}
-	if !a.CellAdmitsWithGroupLatch(p, now, wasGroupSticky) {
+	if !a.CellAdmitsPostWithLatch(p, now, wasGroupSticky) {
 		return service.ErrCellUnavailable
+	}
+	if !p.PenetratesHardCooldown {
+		if !a.CellNodeSchedulable() {
+			return service.ErrCellUnavailable
+		}
+		if cdState, cdUntil := a.CellHardCooldownDetailWithThreshold(p.Model, now, p.PlatformSchedulingThreshold); cdState != "" {
+			if bound && (cdState == "rate_limited" || cdState == "overloaded") {
+				return &cellgateway.CooldownError{State: cdState, Until: cdUntil}
+			}
+			return service.ErrCellUnavailable
+		}
 	}
 	var owner int64
 	err = tx.QueryRowContext(ctx, `SELECT user_id FROM tool_gateway_session_owners WHERE session_digest=$1`, d[:]).Scan(&owner)

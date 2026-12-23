@@ -86,21 +86,22 @@ type memTransition struct {
 // MemCellLedgerAdapter is a stateful concurrency-safe in-memory implementation
 // of CellLedgerPort for -tags=unit tests (satisfying RunCellLedgerContractSuite).
 type MemCellLedgerAdapter struct {
-	mu                  sync.Mutex
-	nowFn               func() time.Time
-	nextAccountID       int64
-	nextGroupID         int64
-	nextPostOrdinal     int64
-	groups              map[int64]*MemGroup
-	accounts            map[int64]*CellAccount
-	admissions          map[int64][32]byte
-	owners              map[[32]byte]int64
-	bindings            map[string]*memSessionBinding
-	holds               map[string]*memRunHold
-	posts               map[string]*memRunPost
-	stickyLatches       map[string]memStickyLatch
-	groupStickyPolicies map[string]StickyPolicy
-	projectionErr       error
+	mu                           sync.Mutex
+	nowFn                        func() time.Time
+	nextAccountID                int64
+	nextGroupID                  int64
+	nextPostOrdinal              int64
+	groups                       map[int64]*MemGroup
+	accounts                     map[int64]*CellAccount
+	admissions                   map[int64][32]byte
+	owners                       map[[32]byte]int64
+	bindings                     map[string]*memSessionBinding
+	holds                        map[string]*memRunHold
+	posts                        map[string]*memRunPost
+	stickyLatches                map[string]memStickyLatch
+	groupStickyPolicies          map[string]StickyPolicy
+	platformSchedulingThresholds map[string]int
+	projectionErr                error
 }
 
 // NewMemCellLedgerAdapter constructs a ready-to-use MemCellLedgerAdapter.
@@ -154,6 +155,36 @@ func (m *MemCellLedgerAdapter) SetGroupStickyPoliciesJSON(raw string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.groupStickyPolicies = ParseGroupStickyPoliciesJSON(raw)
+}
+
+// SetPlatformSchedulingThreshold configures a platform-level scheduling threshold (1..100, or 0 to clear).
+func (m *MemCellLedgerAdapter) SetPlatformSchedulingThreshold(platform string, threshold int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.platformSchedulingThresholds == nil {
+		m.platformSchedulingThresholds = make(map[string]int)
+	}
+	key := strings.ToLower(strings.TrimSpace(platform))
+	if threshold <= 0 {
+		delete(m.platformSchedulingThresholds, key)
+		return
+	}
+	m.platformSchedulingThresholds[key] = threshold
+}
+
+// SetPlatformSchedulingThresholdsJSON configures platform scheduling thresholds from raw JSON.
+func (m *MemCellLedgerAdapter) SetPlatformSchedulingThresholdsJSON(raw string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pct := ParsePlatformSchedulingThresholdJSON(raw, domain.PlatformAnthropic)
+	if m.platformSchedulingThresholds == nil {
+		m.platformSchedulingThresholds = make(map[string]int)
+	}
+	if pct <= 0 {
+		delete(m.platformSchedulingThresholds, domain.PlatformAnthropic)
+		return
+	}
+	m.platformSchedulingThresholds[domain.PlatformAnthropic] = pct
 }
 
 // PutGroup registers or updates a traffic group in memory.
@@ -844,9 +875,23 @@ func (m *MemCellLedgerAdapter) beginLease(p CellPost, bound bool) (CellPost, Cel
 		stickyPolicy = ResolveGroupStickyPolicyFromSources(m.groupStickyPolicies, p.Key.Group, desc)
 		p.StickyPolicy = stickyPolicy
 	}
+	if p.PlatformSchedulingThreshold == 0 && len(m.platformSchedulingThresholds) > 0 {
+		p.PlatformSchedulingThreshold = m.platformSchedulingThresholds[domain.PlatformAnthropic]
+	}
 	wasGroupSticky := m.isGroupStickyLatchedLocked(acc.ID, p.Key.Group, now)
-	if !acc.Admits(p, now, wasGroupSticky) {
+	if !acc.admitsPost(p, now, wasGroupSticky) {
 		return p, CellAccount{}, ErrCellUnavailable
+	}
+	if !p.PenetratesHardCooldown {
+		if !NodeSchedulable(acc.Extra) {
+			return p, CellAccount{}, ErrCellUnavailable
+		}
+		if cdState, cdUntil := acc.HardCooldownDetailWithThreshold(p.Model, now, p.PlatformSchedulingThreshold); cdState != "" {
+			if bound && (cdState == "rate_limited" || cdState == "overloaded") {
+				return p, CellAccount{}, &CooldownError{State: cdState, Until: cdUntil}
+			}
+			return p, CellAccount{}, ErrCellUnavailable
+		}
 	}
 
 	if owner, hasOwner := m.owners[d]; hasOwner && owner != p.Key.User {

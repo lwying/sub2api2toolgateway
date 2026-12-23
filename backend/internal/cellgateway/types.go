@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -171,23 +172,24 @@ type ClientEcosystem struct {
 
 // CellPost describes an admitted HTTP segment reservation in the Cell ledger.
 type CellPost struct {
-	Model                  string
-	ToolResult             bool
-	ToolWait               bool
-	PenetratesHardCooldown bool
-	Continuation           bool
-	HistoryForkSeed        bool
-	Key                    SessionKey
-	Account                int64
-	Target                 [32]byte
-	Fence                  string
-	CountOnly              bool
-	New                    bool
-	SideRequest            bool
-	SubScope               bool
-	CreatedHold            bool
-	StickyPolicy           *StickyPolicy
-	ClientEcosystem        ClientEcosystem
+	Model                       string
+	ToolResult                  bool
+	ToolWait                    bool
+	PenetratesHardCooldown      bool
+	Continuation                bool
+	HistoryForkSeed             bool
+	Key                         SessionKey
+	Account                     int64
+	Target                      [32]byte
+	Fence                       string
+	CountOnly                   bool
+	New                         bool
+	SideRequest                 bool
+	SubScope                    bool
+	CreatedHold                 bool
+	StickyPolicy                *StickyPolicy
+	PlatformSchedulingThreshold int
+	ClientEcosystem             ClientEcosystem
 }
 
 // CanCheckCooldownException reports whether p is a bound tool_result continuation
@@ -198,23 +200,25 @@ func (p CellPost) CanCheckCooldownException() bool {
 
 // CellAccount is the Gin-free, service-free domain representation of a Cell account.
 type CellAccount struct {
-	ID                     int64
-	Name                   string
-	Platform               string
-	Type                   string
-	Status                 string
-	Schedulable            bool
-	Concurrency            int
-	Priority               int
-	AutoPauseOnExpired     bool
-	ExpiresAt              *time.Time
-	RateLimitResetAt       *time.Time
-	OverloadUntil          *time.Time
-	TempUnschedulableUntil *time.Time
-	ProxyURL               string
-	GroupIDs               []int64
-	Credentials            map[string]any
-	Extra                  map[string]any
+	ID                      int64
+	Name                    string
+	Platform                string
+	Type                    string
+	Status                  string
+	Schedulable             bool
+	Concurrency             int
+	Priority                int
+	AutoPauseOnExpired      bool
+	ExpiresAt               *time.Time
+	RateLimitResetAt        *time.Time
+	OverloadUntil           *time.Time
+	TempUnschedulableUntil  *time.Time
+	TempUnschedulableReason string
+	QuotaExceeded           bool
+	ProxyURL                string
+	GroupIDs                []int64
+	Credentials             map[string]any
+	Extra                   map[string]any
 }
 
 // IsToolGateway reports whether a is an opt-in Anthropic APIKey ToolGateway Cell account.
@@ -289,16 +293,68 @@ func ComputeTargetDigestHex(origin, cellID, apiKey string) string {
 
 // HardCooldown reports whether a is in hard cooldown for requestedModel at now.
 func (a *CellAccount) HardCooldown(requestedModel string, now time.Time) bool {
-	state, _ := a.HardCooldownDetail(requestedModel, now)
+	return a.HardCooldownWithThreshold(requestedModel, now, 0)
+}
+
+// HardCooldownWithThreshold reports whether a is in hard cooldown (including
+// account/platform scheduling threshold) for requestedModel at now.
+func (a *CellAccount) HardCooldownWithThreshold(requestedModel string, now time.Time, platformThreshold int) bool {
+	state, _ := a.HardCooldownDetailWithThreshold(requestedModel, now, platformThreshold)
 	return state != ""
 }
 
 // HardCooldownDetail returns the active cooldown state ("rate_limited", "overloaded", "cooldown", etc.)
 // and recovery deadline for requestedModel at now, or ("", zero) when not cooling down.
 func (a *CellAccount) HardCooldownDetail(requestedModel string, now time.Time) (string, time.Time) {
+	return a.HardCooldownDetailWithThreshold(requestedModel, now, 0)
+}
+
+// HardCooldownDetailWithThreshold merges upstream/model cooldowns with the read-only
+// subscription account_scheduling_threshold hard cap, returning the active cooldown
+// state and latest effective recovery deadline.
+func (a *CellAccount) HardCooldownDetailWithThreshold(requestedModel string, now time.Time, platformThreshold int) (string, time.Time) {
 	if a == nil {
 		return "", time.Time{}
 	}
+	baseState, baseUntil := a.baseHardCooldownDetail(requestedModel, now)
+	threshActive, threshUntil := EvaluateSchedulingThresholdCooldown(
+		a.ID,
+		a.Credentials,
+		a.Extra,
+		a.requestedModelFamilies(requestedModel),
+		now,
+		platformThreshold,
+	)
+	if !threshActive {
+		return baseState, baseUntil
+	}
+	if baseState == "" {
+		return "rate_limited", threshUntil
+	}
+	if threshUntil.After(baseUntil) {
+		return "rate_limited", threshUntil
+	}
+	return baseState, baseUntil
+}
+
+func (a *CellAccount) requestedModelFamilies(requestedModel string) []string {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" {
+		return nil
+	}
+	var out []string
+	if fam := modelFamily(trimmed); fam != "" {
+		out = append(out, fam)
+	}
+	if mapped, ok := a.ResolveMappedModelNormalized(trimmed); ok && mapped != "" {
+		if fam := modelFamily(mapped); fam != "" && (len(out) == 0 || out[0] != fam) {
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
+func (a *CellAccount) baseHardCooldownDetail(requestedModel string, now time.Time) (string, time.Time) {
 	health, _ := a.Extra["upstream_health"].(map[string]any)
 	models, _ := health["model_cooldowns"].(map[string]any)
 	model, _ := models[requestedModel].(map[string]any)
@@ -453,7 +509,7 @@ func (a *CellAccount) ResolveMappedModel(requestedModel string) (string, bool) {
 
 func modelFamily(model string) string {
 	lower := strings.ToLower(model)
-	for _, f := range []string{"opus", "sonnet", "haiku"} {
+	for _, f := range []string{"opus", "sonnet", "haiku", "fable"} {
 		if strings.Contains(lower, f) {
 			return f
 		}
@@ -461,11 +517,36 @@ func modelFamily(model string) string {
 	return ""
 }
 
+// IsAccountSchedulingThresholdTempReason reports whether rawReason came from
+// account_scheduling_threshold (JSON payload {"source":"account_scheduling_threshold",...}
+// or legacy bare string). Such legacy rows never hard-reject ToolGateway Cells as 503.
+func IsAccountSchedulingThresholdTempReason(rawReason string) bool {
+	trimmed := strings.TrimSpace(rawReason)
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "account_scheduling_threshold") {
+		return true
+	}
+	var payload struct {
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(payload.Source), "account_scheduling_threshold")
+}
+
 // Admits evaluates row-locked Cell admission for p at now, incorporating Query 2
 // traffic-group Sticky-only evaluation with wasGroupSticky when p.New is true.
 func (a *CellAccount) Admits(p CellPost, now time.Time, wasGroupSticky bool) bool {
 	return a.admitsPost(p, now, wasGroupSticky) &&
-		(p.PenetratesHardCooldown || (NodeSchedulable(a.Extra) && !a.HardCooldown(p.Model, now)))
+		(p.PenetratesHardCooldown || (NodeSchedulable(a.Extra) && !a.HardCooldownWithThreshold(p.Model, now, p.PlatformSchedulingThreshold)))
+}
+
+// AdmitsPost evaluates the non-cooldown Cell eligibility gate for p at now.
+func (a *CellAccount) AdmitsPost(p CellPost, now time.Time, wasGroupSticky bool) bool {
+	return a.admitsPost(p, now, wasGroupSticky)
 }
 
 // SupportsHistoryForkExtra reports whether a Cell's Extra metadata allows
@@ -509,7 +590,11 @@ func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool)
 	case "identity_changed", "duplicate_subject", "signed_out":
 		return false
 	}
-	if health["state"] == "action_required" || (a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil)) {
+	if health["state"] == "action_required" ||
+		(a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) && !IsAccountSchedulingThresholdTempReason(a.TempUnschedulableReason)) {
+		return false
+	}
+	if a.QuotaExceeded {
 		return false
 	}
 	if p.New && p.HistoryForkSeed && !a.SupportsHistoryFork() {
@@ -749,6 +834,7 @@ type UpstreamErrorEvent struct {
 type SegmentHooks struct {
 	ValidateGroupAndPlatform      func(ctx context.Context, groupID int64, model string) (context.Context, error)
 	GroupStickyPolicy             func(ctx context.Context, groupID int64) *StickyPolicy
+	PlatformSchedulingThreshold   func(ctx context.Context) int
 	ListCandidateAccounts         func(ctx context.Context, groupID int64, model string) ([]CellAccount, bool, error)
 	ResolveAuthoritativeAccount   func(ctx context.Context, accountID int64) (*CellAccount, bool, error)
 	IsAccountHostEligible         func(ctx context.Context, account *CellAccount, groupID int64, model string, isNew bool) bool

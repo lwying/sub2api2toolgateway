@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,9 +42,13 @@ const (
 	NodeStickyEnterExtraKey = "node_sticky_only_enter_percent"
 	NodeStickyExitExtraKey  = "node_sticky_only_exit_percent"
 
-	DuplicateSubjectReason        = "duplicate_subject_fingerprint"
-	NonResidentialTestProdReason  = "non_residential_test_in_prod_group"
-	SettingKeyGroupStickyPolicies = "tool_gateway_group_sticky_policies"
+	DuplicateSubjectReason                = "duplicate_subject_fingerprint"
+	NonResidentialTestProdReason          = "non_residential_test_in_prod_group"
+	SettingKeyGroupStickyPolicies         = "tool_gateway_group_sticky_policies"
+	SettingKeyAccountSchedulingThresholds = "account_scheduling_thresholds"
+
+	accountSchedulingThresholdCredentialKey = "account_scheduling_threshold"
+	defaultSchedulingThresholdCooldown      = 5 * time.Minute
 )
 
 // StickyPolicy configures the Sticky-only utilization enter and hysteresis exit thresholds.
@@ -444,6 +449,209 @@ func EvaluateStickyWindows(extra map[string]any, seed string, now time.Time, pol
 		return true
 	}
 	return false
+}
+
+// ParseAccountSchedulingThresholdValue parses a scheduling threshold percent (1..100).
+func ParseAccountSchedulingThresholdValue(raw any) (int, bool) {
+	var value int
+	switch v := raw.(type) {
+	case int:
+		value = v
+	case int64:
+		value = int(v)
+	case float64:
+		value = int(math.Round(v))
+	case float32:
+		value = int(math.Round(float64(v)))
+	case json.Number:
+		parsed, err := v.Float64()
+		if err != nil {
+			return 0, false
+		}
+		value = int(math.Round(parsed))
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return 0, false
+		}
+		if parsed, err := strconv.Atoi(trimmed); err == nil {
+			value = parsed
+			break
+		}
+		parsedFloat, floatErr := strconv.ParseFloat(trimmed, 64)
+		if floatErr != nil {
+			return 0, false
+		}
+		value = int(math.Round(parsedFloat))
+	default:
+		return 0, false
+	}
+	if value < 1 || value > 100 {
+		return 0, false
+	}
+	return value, true
+}
+
+// ParsePlatformSchedulingThresholdJSON extracts a platform's scheduling threshold (1..100)
+// from a JSON object setting such as {"anthropic":95,"openai":90}, returning 0 if unset/invalid.
+func ParsePlatformSchedulingThresholdJSON(raw, platform string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return 0
+	}
+	target := strings.ToLower(strings.TrimSpace(platform))
+	for k, v := range parsed {
+		if strings.ToLower(strings.TrimSpace(k)) == target {
+			if pct, ok := ParseAccountSchedulingThresholdValue(v); ok {
+				return pct
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+// ResolveEffectiveSchedulingThreshold resolves account-level override > platform default.
+// Returns 0 when neither is configured. Values >= 100 disable hard-cap blocking.
+func ResolveEffectiveSchedulingThreshold(credentials map[string]any, platformThreshold int) int {
+	if credentials != nil {
+		if raw, exists := credentials[accountSchedulingThresholdCredentialKey]; exists && raw != nil {
+			if pct, ok := ParseAccountSchedulingThresholdValue(raw); ok {
+				return pct
+			}
+		}
+	}
+	if platformThreshold >= 1 && platformThreshold <= 100 {
+		return platformThreshold
+	}
+	return 0
+}
+
+func modelWeeklyScopeFamily(scope string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(scope))
+	if trimmed == "" {
+		return ""
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		part := strings.TrimSpace(seg)
+		if part == "" || strings.HasPrefix(part, "surface:") {
+			continue
+		}
+		if fam := modelFamily(part); fam != "" {
+			return fam
+		}
+	}
+	return ""
+}
+
+// EvaluateSchedulingThresholdCooldown evaluates whether a subscription Cell's quota_snapshot.windows
+// has reached the effective account_scheduling_threshold (Tier 2 hard cap above 85% Sticky-only).
+// During a [resets_at, resets_at+jitter) hold without a post-reset observation, the returned deadline
+// is resets_at.Add(jitter) so Retry-After remains strictly positive.
+func EvaluateSchedulingThresholdCooldown(
+	accountID int64,
+	credentials map[string]any,
+	extra map[string]any,
+	modelFamilies []string,
+	now time.Time,
+	platformThreshold int,
+) (bool, time.Time) {
+	threshold := ResolveEffectiveSchedulingThreshold(credentials, platformThreshold)
+	if threshold <= 0 || threshold >= 100 {
+		return false, time.Time{}
+	}
+	if len(extra) == 0 {
+		return false, time.Time{}
+	}
+	quota, _ := extra["quota_snapshot"].(map[string]any)
+	windows, _ := quota["windows"].([]any)
+	if len(windows) == 0 {
+		return false, time.Time{}
+	}
+
+	jitter := StickyResetJitter(StickySeed(accountID, extra))
+	breached := false
+	var latestUntil time.Time
+	recordBreach := func(until time.Time) {
+		breached = true
+		if until.After(latestUntil) {
+			latestUntil = until
+		}
+	}
+
+	for _, rawWin := range windows {
+		w, ok := rawWin.(map[string]any)
+		if !ok {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(stringFromAny(w["kind"])))
+		scope := strings.ToLower(strings.TrimSpace(stringFromAny(w["scope"])))
+		switch kind {
+		case "five_hour", "seven_day":
+			if scope != "" {
+				continue
+			}
+		case "model_weekly":
+			fam := modelWeeklyScopeFamily(scope)
+			if fam == "" || !slices.Contains(modelFamilies, fam) {
+				continue
+			}
+		default:
+			// Ignore "overage" (including normalized seven_day_overage_included) and unknown kinds.
+			continue
+		}
+
+		freshness := strings.ToLower(strings.TrimSpace(stringFromAny(w["freshness"])))
+		var observedAt time.Time
+		if rawObs := strings.TrimSpace(stringFromAny(w["observed_at"])); rawObs != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, rawObs); err == nil {
+				observedAt = parsed
+			}
+		}
+		var resetsAt *time.Time
+		if rawReset := strings.TrimSpace(stringFromAny(w["resets_at"])); rawReset != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, rawReset); err == nil {
+				resetsAt = &parsed
+			}
+		}
+		util, hasUtil := ToFloat64(w["utilization"])
+
+		if resetsAt != nil && !resetsAt.After(now) {
+			if !observedAt.IsZero() && !observedAt.Before(*resetsAt) && (freshness == "" || freshness == "fresh") && hasUtil {
+				if util >= float64(threshold) {
+					recordBreach(now.Add(defaultSchedulingThresholdCooldown))
+				}
+				continue
+			}
+			releaseAt := resetsAt.Add(jitter)
+			if now.Before(releaseAt) && hasUtil && util >= float64(threshold) {
+				recordBreach(releaseAt)
+			}
+			continue
+		}
+
+		if observedAt.IsZero() || (freshness != "" && freshness != "fresh") || !hasUtil {
+			continue
+		}
+		if util >= float64(threshold) {
+			candUntil := now.Add(defaultSchedulingThresholdCooldown)
+			if resetsAt != nil && resetsAt.After(now) {
+				candUntil = *resetsAt
+			}
+			recordBreach(candUntil)
+		}
+	}
+
+	return breached, latestUntil
+}
+
+func stringFromAny(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 // EvaluateIntrinsicStickyOnly evaluates Query 1 (Intrinsic Cell Lifecycle Projection).

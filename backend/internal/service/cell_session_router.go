@@ -224,23 +224,24 @@ func accountFromCellGateway(ca *cellgateway.CellAccount) *Account {
 		groups = append(groups, AccountGroup{AccountID: ca.ID, GroupID: gid})
 	}
 	return &Account{
-		ID:                     ca.ID,
-		Name:                   ca.Name,
-		Platform:               ca.Platform,
-		Type:                   ca.Type,
-		Status:                 ca.Status,
-		Schedulable:            ca.Schedulable,
-		Concurrency:            ca.Concurrency,
-		Priority:               ca.Priority,
-		AutoPauseOnExpired:     ca.AutoPauseOnExpired,
-		ExpiresAt:              ca.ExpiresAt,
-		RateLimitResetAt:       ca.RateLimitResetAt,
-		OverloadUntil:          ca.OverloadUntil,
-		TempUnschedulableUntil: ca.TempUnschedulableUntil,
-		GroupIDs:               append([]int64(nil), ca.GroupIDs...),
-		AccountGroups:          groups,
-		Credentials:            ca.Credentials,
-		Extra:                  ca.Extra,
+		ID:                      ca.ID,
+		Name:                    ca.Name,
+		Platform:                ca.Platform,
+		Type:                    ca.Type,
+		Status:                  ca.Status,
+		Schedulable:             ca.Schedulable,
+		Concurrency:             ca.Concurrency,
+		Priority:                ca.Priority,
+		AutoPauseOnExpired:      ca.AutoPauseOnExpired,
+		ExpiresAt:               ca.ExpiresAt,
+		RateLimitResetAt:        ca.RateLimitResetAt,
+		OverloadUntil:           ca.OverloadUntil,
+		TempUnschedulableUntil:  ca.TempUnschedulableUntil,
+		TempUnschedulableReason: ca.TempUnschedulableReason,
+		GroupIDs:                append([]int64(nil), ca.GroupIDs...),
+		AccountGroups:           groups,
+		Credentials:             ca.Credentials,
+		Extra:                   ca.Extra,
 	}
 }
 
@@ -367,6 +368,12 @@ func (s *GatewayService) BuildCellSegmentHooks(
 		GroupStickyPolicy: func(ctx context.Context, groupID int64) *cellgateway.StickyPolicy {
 			return s.resolveCellStickyPolicy(ctx, groupID)
 		},
+		PlatformSchedulingThreshold: func(ctx context.Context) int {
+			if s == nil || s.settingService == nil {
+				return 0
+			}
+			return s.settingService.GetAccountSchedulingThresholds(ctx)[PlatformAnthropic]
+		},
 		ListCandidateAccounts: func(ctx context.Context, groupID int64, _ string) ([]cellgateway.CellAccount, bool, error) {
 			if s == nil || (s.schedulerSnapshot == nil && s.accountRepo == nil) {
 				return nil, false, nil
@@ -423,6 +430,7 @@ func (s *GatewayService) BuildCellSegmentHooks(
 			merged.RateLimitResetAt = cellAcc.RateLimitResetAt
 			merged.OverloadUntil = cellAcc.OverloadUntil
 			merged.TempUnschedulableUntil = cellAcc.TempUnschedulableUntil
+			merged.TempUnschedulableReason = cellAcc.TempUnschedulableReason
 			if isNew && s.isCellModelNotFoundCooledDown(merged.ID, model, time.Now()) {
 				return false
 			}

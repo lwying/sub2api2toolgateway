@@ -141,17 +141,22 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 		stickyPolicy = req.Hooks.GroupStickyPolicy(ctx, groupID)
 	}
 
+	var platformThreshold int
+	if req.Hooks.PlatformSchedulingThreshold != nil {
+		platformThreshold = req.Hooks.PlatformSchedulingThreshold(ctx)
+	}
 	post := CellPost{
-		Key:             SessionKey{Group: groupID, User: req.UserID, ID: sessReq.ID},
-		Model:           req.Model,
-		CountOnly:       req.CountOnly,
-		SideRequest:     !req.CountOnly && (isSubpath || sessReq.SideRequest),
-		SubScope:        !req.CountOnly && (isSubpath || IsSubScopePayload(req.Header, req.Body)),
-		Continuation:    sessReq.Continuation,
-		HistoryForkSeed: !req.CountOnly && sessReq.HistoryForkSeed,
-		ToolResult:      !req.CountOnly && sessReq.ToolResult,
-		StickyPolicy:    stickyPolicy,
-		ClientEcosystem: ExtractClientEcosystem(req.Header, req.Body),
+		Key:                         SessionKey{Group: groupID, User: req.UserID, ID: sessReq.ID},
+		Model:                       req.Model,
+		CountOnly:                   req.CountOnly,
+		SideRequest:                 !req.CountOnly && (isSubpath || sessReq.SideRequest),
+		SubScope:                    !req.CountOnly && (isSubpath || IsSubScopePayload(req.Header, req.Body)),
+		Continuation:                sessReq.Continuation,
+		HistoryForkSeed:             !req.CountOnly && sessReq.HistoryForkSeed,
+		ToolResult:                  !req.CountOnly && sessReq.ToolResult,
+		StickyPolicy:                stickyPolicy,
+		PlatformSchedulingThreshold: platformThreshold,
+		ClientEcosystem:             ExtractClientEcosystem(req.Header, req.Body),
 	}
 
 	maxSwitches := req.MaxAccountSwitches
@@ -312,7 +317,7 @@ func (g *Gateway) selectAndRunAttempt(
 			}
 
 			waitableCapacity := false
-			now := time.Now()
+			now := g.now()
 			for i := range candidates {
 				cand := &candidates[i]
 				if _, skip := excluded[cand.ID]; skip {
@@ -465,8 +470,8 @@ func (g *Gateway) runBoundAttempt(
 	boundPost.Account = acc.ID
 	boundPost.Target = acc.TargetDigest()
 
-	now := time.Now()
-	cdState, cdUntil := acc.HardCooldownDetail(boundPost.Model, now)
+	now := g.now()
+	cdState, cdUntil := acc.HardCooldownDetailWithThreshold(boundPost.Model, now, boundPost.PlatformSchedulingThreshold)
 	if !g.isBoundPostEligible(ctx, req, acc, boundPost, now) {
 		return nil, false, ErrCellUnavailable
 	}

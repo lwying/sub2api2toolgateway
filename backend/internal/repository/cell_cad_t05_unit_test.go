@@ -186,11 +186,11 @@ func TestSetCellSchedulableLocksSubjectHashBeforeForUpdateAndAutoRecoversSoleSur
 		WithArgs(int64(101)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"name", "platform", "type", "status", "schedulable", "concurrency", "priority",
-			"auto_pause_on_expired", "expires_at", "rate_limit_reset_at", "overload_until", "temp_unschedulable_until",
+			"auto_pause_on_expired", "expires_at", "rate_limit_reset_at", "overload_until", "temp_unschedulable_until", "temp_unschedulable_reason",
 			"credentials", "extra", "groups",
 		}).AddRow(
 			"slot-a", "anthropic", "apikey", "active", false, 2, 0,
-			false, nil, nil, nil, nil,
+			false, nil, nil, nil, nil, "",
 			[]byte(`{"base_url":"https://node-a.example","api_key":"k"}`), []byte(extra101), "{10}",
 		))
 	// 4. Disable 101 and clear its conflict marker
@@ -402,11 +402,11 @@ func TestSetCellSchedulableFailsClosedOnAdvisoryLockRetryExhaustion(t *testing.T
 			WithArgs(int64(101)).
 			WillReturnRows(sqlmock.NewRows([]string{
 				"name", "platform", "type", "status", "schedulable", "concurrency", "priority",
-				"auto_pause_on_expired", "expires_at", "rate_limit_reset_at", "overload_until", "temp_unschedulable_until",
+				"auto_pause_on_expired", "expires_at", "rate_limit_reset_at", "overload_until", "temp_unschedulable_until", "temp_unschedulable_reason",
 				"credentials", "extra", "groups",
 			}).AddRow(
 				"slot-a", "anthropic", "apikey", "active", false, 2, 0,
-				false, nil, nil, nil, nil,
+				false, nil, nil, nil, nil, "",
 				[]byte(`{"base_url":"https://node-a.example","api_key":"k"}`), []byte(postExtra), "{10}",
 			))
 		mock.ExpectRollback()

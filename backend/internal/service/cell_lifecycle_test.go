@@ -23,7 +23,7 @@ import (
 )
 
 func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
-	return a.cellAdmitsPostWithLatch(p, now, false)
+	return a.CellAdmitsPostWithLatch(p, now, false)
 }
 
 type cellLifecycleTestRepo struct {

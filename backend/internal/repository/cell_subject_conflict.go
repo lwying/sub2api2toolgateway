@@ -515,21 +515,22 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 
 		// Step 3: Lock the target account row FOR UPDATE and re-verify subject_hash.
 		var (
-			name                   string
-			platform               string
-			accountType            string
-			status                 string
-			curSched               bool
-			concurrency            int
-			priority               int
-			autoPauseOnExpired     bool
-			expiresAt              sql.NullTime
-			rateLimitResetAt       sql.NullTime
-			overloadUntil          sql.NullTime
-			tempUnschedulableUntil sql.NullTime
-			rawCreds               []byte
-			rawExtra               []byte
-			groupIDs               pq.Int64Array
+			name                    string
+			platform                string
+			accountType             string
+			status                  string
+			curSched                bool
+			concurrency             int
+			priority                int
+			autoPauseOnExpired      bool
+			expiresAt               sql.NullTime
+			rateLimitResetAt        sql.NullTime
+			overloadUntil           sql.NullTime
+			tempUnschedulableUntil  sql.NullTime
+			tempUnschedulableReason string
+			rawCreds                []byte
+			rawExtra                []byte
+			groupIDs                pq.Int64Array
 		)
 		err = tx.QueryRowContext(ctx, `SELECT
 				a.name,
@@ -544,6 +545,7 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 				a.rate_limit_reset_at,
 				a.overload_until,
 				a.temp_unschedulable_until,
+				COALESCE(a.temp_unschedulable_reason, ''),
 				a.credentials,
 				a.extra,
 				ARRAY(SELECT g.group_id FROM account_groups g WHERE g.account_id = a.id ORDER BY g.group_id)::text
@@ -551,7 +553,7 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 			WHERE a.id = $1 AND a.deleted_at IS NULL
 			FOR UPDATE`, accountID).Scan(
 			&name, &platform, &accountType, &status, &curSched, &concurrency, &priority,
-			&autoPauseOnExpired, &expiresAt, &rateLimitResetAt, &overloadUntil, &tempUnschedulableUntil,
+			&autoPauseOnExpired, &expiresAt, &rateLimitResetAt, &overloadUntil, &tempUnschedulableUntil, &tempUnschedulableReason,
 			&rawCreds, &rawExtra, &groupIDs,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -577,17 +579,18 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 			}
 		}
 		curAcc := &service.Account{
-			ID:                 accountID,
-			Name:               name,
-			Platform:           platform,
-			Type:               accountType,
-			Status:             status,
-			Schedulable:        curSched,
-			Concurrency:        concurrency,
-			Priority:           priority,
-			AutoPauseOnExpired: autoPauseOnExpired,
-			Credentials:        creds,
-			Extra:              extra,
+			ID:                      accountID,
+			Name:                    name,
+			Platform:                platform,
+			Type:                    accountType,
+			Status:                  status,
+			Schedulable:             curSched,
+			Concurrency:             concurrency,
+			Priority:                priority,
+			AutoPauseOnExpired:      autoPauseOnExpired,
+			TempUnschedulableReason: tempUnschedulableReason,
+			Credentials:             creds,
+			Extra:                   extra,
 		}
 		if !curAcc.IsToolGateway() {
 			_ = tx.Rollback()
@@ -722,18 +725,19 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 		}
 
 		outAcc := &cellgateway.CellAccount{
-			ID:                 accountID,
-			Name:               name,
-			Platform:           platform,
-			Type:               accountType,
-			Status:             status,
-			Schedulable:        schedulable,
-			Concurrency:        concurrency,
-			Priority:           priority,
-			AutoPauseOnExpired: autoPauseOnExpired,
-			GroupIDs:           append([]int64(nil), groupIDs...),
-			Credentials:        creds,
-			Extra:              extra,
+			ID:                      accountID,
+			Name:                    name,
+			Platform:                platform,
+			Type:                    accountType,
+			Status:                  status,
+			Schedulable:             schedulable,
+			Concurrency:             concurrency,
+			Priority:                priority,
+			AutoPauseOnExpired:      autoPauseOnExpired,
+			TempUnschedulableReason: tempUnschedulableReason,
+			GroupIDs:                append([]int64(nil), groupIDs...),
+			Credentials:             creds,
+			Extra:                   extra,
 		}
 		if expiresAt.Valid {
 			t := expiresAt.Time

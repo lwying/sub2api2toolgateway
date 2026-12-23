@@ -184,6 +184,11 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 	if s == nil || s.settingService == nil || s.accountRepo == nil || account == nil || account.ID <= 0 {
 		return false
 	}
+	// ToolGateway Cells enforce account_scheduling_threshold read-only in cellgateway
+	// so bound requests return 429 (not 503) and in-flight tool_result continuations penetrate.
+	if account.IsToolGateway() {
+		return false
+	}
 	if !account.IsActive() || !account.Schedulable {
 		return false
 	}

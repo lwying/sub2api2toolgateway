@@ -89,6 +89,9 @@ func (a *PostgresRedisCellLedgerAdapter) SelectAndLease(
 	if !req.Bound && req.Post.StickyPolicy == nil && req.Post.Key.Group > 0 {
 		req.Post.StickyPolicy = a.resolveGroupStickyPolicy(ctx, req.Post.Key.Group)
 	}
+	if req.Post.PlatformSchedulingThreshold == 0 {
+		req.Post.PlatformSchedulingThreshold = a.resolvePlatformSchedulingThreshold(ctx)
+	}
 
 	svcPost := toServiceCellPost(req.Post)
 	if err := a.pins.Begin(ctx, &svcPost, req.Bound); err != nil {
@@ -134,6 +137,18 @@ func (a *PostgresRedisCellLedgerAdapter) resolveGroupStickyPolicy(ctx context.Co
 	var desc string
 	_ = a.db.QueryRowContext(ctx, `SELECT COALESCE(description, '') FROM groups WHERE id = $1 AND deleted_at IS NULL`, groupID).Scan(&desc)
 	return cellgateway.ResolveGroupStickyPolicyFromSources(policies, groupID, desc)
+}
+
+func (a *PostgresRedisCellLedgerAdapter) resolvePlatformSchedulingThreshold(ctx context.Context) int {
+	if a == nil || a.db == nil {
+		return 0
+	}
+	var rawThresholds string
+	err := a.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, cellgateway.SettingKeyAccountSchedulingThresholds).Scan(&rawThresholds)
+	if err != nil || rawThresholds == "" {
+		return 0
+	}
+	return cellgateway.ParsePlatformSchedulingThresholdJSON(rawThresholds, "anthropic")
 }
 
 // SnapshotFleet reads group mode, session route, candidate accounts, affinity, activity, and sticky latches.
@@ -277,6 +292,7 @@ func (a *PostgresRedisCellLedgerAdapter) loadAccountsSQL(ctx context.Context, id
 			a.rate_limit_reset_at,
 			a.overload_until,
 			a.temp_unschedulable_until,
+			COALESCE(a.temp_unschedulable_reason, ''),
 			a.credentials,
 			a.extra,
 			ARRAY(SELECT g.group_id FROM account_groups g WHERE g.account_id = a.id ORDER BY g.group_id)::text,
@@ -312,7 +328,7 @@ func (a *PostgresRedisCellLedgerAdapter) loadAccountsSQL(ctx context.Context, id
 		if err := rows.Scan(
 			&acc.ID, &acc.Name, &acc.Platform, &acc.Type, &acc.Status, &acc.Schedulable,
 			&acc.Concurrency, &acc.Priority, &acc.AutoPauseOnExpired,
-			&expiresAt, &rateLimitResetAt, &overloadUntil, &tempUnschedulableUntil,
+			&expiresAt, &rateLimitResetAt, &overloadUntil, &tempUnschedulableUntil, &acc.TempUnschedulableReason,
 			&rawCreds, &rawExtra, &groupIDs,
 			&proxyProto, &proxyHost, &proxyPort, &proxyUser, &proxyPass,
 		); err != nil {
@@ -579,22 +595,23 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 
 func toServiceCellPost(p cellgateway.CellPost) service.CellPost {
 	return service.CellPost{
-		Model:                  p.Model,
-		ToolResult:             p.ToolResult,
-		ToolWait:               p.ToolWait,
-		PenetratesHardCooldown: p.PenetratesHardCooldown,
-		Continuation:           p.Continuation,
-		HistoryForkSeed:        p.HistoryForkSeed,
-		Key:                    service.CellSessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
-		Account:                p.Account,
-		Target:                 p.Target,
-		Fence:                  p.Fence,
-		CountOnly:              p.CountOnly,
-		New:                    p.New,
-		SideRequest:            p.SideRequest,
-		SubScope:               p.SubScope,
-		CreatedHold:            p.CreatedHold,
-		StickyPolicy:           p.StickyPolicy,
+		Model:                       p.Model,
+		ToolResult:                  p.ToolResult,
+		ToolWait:                    p.ToolWait,
+		PenetratesHardCooldown:      p.PenetratesHardCooldown,
+		Continuation:                p.Continuation,
+		HistoryForkSeed:             p.HistoryForkSeed,
+		Key:                         service.CellSessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
+		Account:                     p.Account,
+		Target:                      p.Target,
+		Fence:                       p.Fence,
+		CountOnly:                   p.CountOnly,
+		New:                         p.New,
+		SideRequest:                 p.SideRequest,
+		SubScope:                    p.SubScope,
+		CreatedHold:                 p.CreatedHold,
+		StickyPolicy:                p.StickyPolicy,
+		PlatformSchedulingThreshold: p.PlatformSchedulingThreshold,
 		ClientEcosystem: service.CellClientEcosystem{
 			OS:      service.CellClientOS(p.ClientEcosystem.OS),
 			Surface: service.CellClientSurface(p.ClientEcosystem.Surface),
@@ -604,22 +621,23 @@ func toServiceCellPost(p cellgateway.CellPost) service.CellPost {
 
 func fromServiceCellPost(p service.CellPost) cellgateway.CellPost {
 	return cellgateway.CellPost{
-		Model:                  p.Model,
-		ToolResult:             p.ToolResult,
-		ToolWait:               p.ToolWait,
-		PenetratesHardCooldown: p.PenetratesHardCooldown,
-		Continuation:           p.Continuation,
-		HistoryForkSeed:        p.HistoryForkSeed,
-		Key:                    cellgateway.SessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
-		Account:                p.Account,
-		Target:                 p.Target,
-		Fence:                  p.Fence,
-		CountOnly:              p.CountOnly,
-		New:                    p.New,
-		SideRequest:            p.SideRequest,
-		SubScope:               p.SubScope,
-		CreatedHold:            p.CreatedHold,
-		StickyPolicy:           p.StickyPolicy,
+		Model:                       p.Model,
+		ToolResult:                  p.ToolResult,
+		ToolWait:                    p.ToolWait,
+		PenetratesHardCooldown:      p.PenetratesHardCooldown,
+		Continuation:                p.Continuation,
+		HistoryForkSeed:             p.HistoryForkSeed,
+		Key:                         cellgateway.SessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
+		Account:                     p.Account,
+		Target:                      p.Target,
+		Fence:                       p.Fence,
+		CountOnly:                   p.CountOnly,
+		New:                         p.New,
+		SideRequest:                 p.SideRequest,
+		SubScope:                    p.SubScope,
+		CreatedHold:                 p.CreatedHold,
+		StickyPolicy:                p.StickyPolicy,
+		PlatformSchedulingThreshold: p.PlatformSchedulingThreshold,
 		ClientEcosystem: cellgateway.ClientEcosystem{
 			OS:      cellgateway.ClientOS(p.ClientEcosystem.OS),
 			Surface: cellgateway.ClientSurface(p.ClientEcosystem.Surface),

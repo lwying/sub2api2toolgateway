@@ -47,9 +47,9 @@ func TestCellBeginRechecksCooldownEvidence(t *testing.T) {
 			}
 			mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
 				"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
-				"overload", "temp_unsched", "extra", "model_mapping", "tool_wait", "confirmed",
-			}).AddRow(1, service.StatusActive, true, false, nil, nil, nil, nil,
-				[]byte(extra), nil, tc.waiting, tc.confirmed))
+				"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+			}).AddRow(1, service.StatusActive, true, false, nil, nil, nil, nil, "",
+				[]byte(extra), nil, nil, tc.waiting, tc.confirmed))
 			if tc.allowed {
 				mock.ExpectQuery("SELECT user_id FROM tool_gateway_session_owners").
 					WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(p.Key.User))
@@ -342,13 +342,13 @@ func TestCEAT02_CellPinStoreSettleParentToolWaitAndTurn2Clear(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
 		p := service.CellPost{
-			Key:        service.CellSessionKey{Group: 11, User: 22, ID: "sess-turn2-pg"},
-			Account:    33,
-			Target:     sha256.Sum256([]byte("target-pg")),
-			Fence:      "turn2-fence",
-			ToolResult: false,
-			SubScope:   false,
-			New:        true,
+			Key:         service.CellSessionKey{Group: 11, User: 22, ID: "sess-turn2-pg"},
+			Account:     33,
+			Target:      sha256.Sum256([]byte("target-pg")),
+			Fence:       "turn2-fence",
+			ToolResult:  false,
+			SubScope:    false,
+			New:         true,
 			SideRequest: true,
 		}
 		mock.ExpectBegin()
