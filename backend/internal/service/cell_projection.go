@@ -39,6 +39,8 @@ func (c ToolGatewaySyncCellInput) toCellGateway() cellgateway.NodeSyncCellInput 
 		Reason:                   c.Reason,
 		FreshEmptyVolume:         c.FreshEmptyVolume,
 		NonResidentialTest:       c.NonResidentialTest,
+		HistoryFork:              c.HistoryFork,
+		MainOnly:                 c.MainOnly,
 		StickyOnlyEnterPercent:   c.StickyOnlyEnterPercent,
 		StickyOnlyExitPercent:    c.StickyOnlyExitPercent,
 	}

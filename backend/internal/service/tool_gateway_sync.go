@@ -42,6 +42,8 @@ type ToolGatewaySyncCellInput struct {
 	Reason                   string         `json:"reason,omitempty"`
 	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
 	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
+	HistoryFork              *bool          `json:"history_fork,omitempty"`
+	MainOnly                 *bool          `json:"main_only,omitempty"`
 	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
 	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
 }

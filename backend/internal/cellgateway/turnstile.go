@@ -139,6 +139,7 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 		SideRequest:     !req.CountOnly && (isSubpath || sessReq.SideRequest),
 		SubScope:        !req.CountOnly && (isSubpath || IsSubScopePayload(req.Header, req.Body)),
 		Continuation:    sessReq.Continuation,
+		HistoryForkSeed: !req.CountOnly && sessReq.HistoryForkSeed,
 		ToolResult:      !req.CountOnly && sessReq.ToolResult,
 		StickyPolicy:    stickyPolicy,
 		ClientEcosystem: ExtractClientEcosystem(req.Header, req.Body),
@@ -269,7 +270,7 @@ func (g *Gateway) selectAndRunAttempt(
 				}
 				return g.runBoundAttempt(ctx, req, post, winner, isSubpath)
 			}
-			if post.Continuation && !post.SideRequest {
+			if post.Continuation && !post.SideRequest && !post.HistoryForkSeed {
 				return nil, false, ErrCellSessionOwner
 			}
 		}

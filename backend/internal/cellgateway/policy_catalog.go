@@ -450,10 +450,11 @@ func (t *modelNotFoundTracker) IsCooledDown(accountID int64, model string, now t
 
 // SessionRequest carries read-only routing facts parsed from an inbound Messages request.
 type SessionRequest struct {
-	ToolResult   bool
-	ID           string
-	Continuation bool
-	SideRequest  bool
+	ToolResult      bool
+	ID              string
+	Continuation    bool
+	SideRequest     bool
+	HistoryForkSeed bool
 }
 
 // ParseSessionRequest parses X-Claude-Code-Session-Id and read-only turn facts from body.
@@ -497,7 +498,125 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 		}
 		return !r.Continuation
 	})
+	r.HistoryForkSeed = r.Continuation && !r.SideRequest && !r.ToolResult && IsValidClosedHistoryForkStart(body)
 	return r, nil
+}
+
+// IsValidClosedHistoryForkStart reports whether body carries a valid closed
+// multi-turn history eligible to seed a brand-new unbound session_id (/fork):
+//   - Valid JSON with at least one assistant turn, starting on a user turn;
+//   - After stripping trailing role:"system" rows, the final turn is a plain
+//     user message with zero tool_result/tool_use blocks;
+//   - Not an official compaction request;
+//   - Every historical assistant tool_use id is paired 1:1 with a tool_result
+//     in the immediately following non-system user message, with zero dangling
+//     tool_use calls and zero orphaned/mismatched tool_result blocks.
+func IsValidClosedHistoryForkStart(body []byte) bool {
+	if !jValidBytes(body) || IsOfficialCompactionRequest(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages") {
+		return false
+	}
+	msgs := root.Get("messages")
+	if !msgs.IsArray() {
+		return false
+	}
+	turns := trimTrailingSystemTurns(msgs.Array())
+	if len(turns) < 2 {
+		return false
+	}
+	firstRole := ""
+	hasAssistant := false
+	pendingToolUses := make(map[string]struct{})
+
+	for idx, turn := range turns {
+		if !turn.IsObject() || hasAmbiguousJSONFields(turn, "role", "content") {
+			return false
+		}
+		role := turn.Get("role").String()
+		content := turn.Get("content")
+		if content.Type != jString && !content.IsArray() {
+			return false
+		}
+		switch role {
+		case "system":
+			continue
+		case "assistant":
+			if firstRole == "" || len(pendingToolUses) > 0 {
+				return false
+			}
+			hasAssistant = true
+			if content.IsArray() {
+				for _, block := range content.Array() {
+					if !block.IsObject() || block.Get("type").Type != jString || hasAmbiguousJSONFields(block, "type", "id", "tool_use_id") {
+						return false
+					}
+					switch block.Get("type").String() {
+					case "tool_result":
+						return false
+					case "tool_use":
+						id := strings.TrimSpace(block.Get("id").String())
+						if id == "" {
+							return false
+						}
+						if _, dup := pendingToolUses[id]; dup {
+							return false
+						}
+						pendingToolUses[id] = struct{}{}
+					}
+				}
+			}
+		case "user":
+			if firstRole == "" {
+				firstRole = "user"
+			}
+			seenResults := make(map[string]struct{})
+			if content.IsArray() {
+				for _, block := range content.Array() {
+					if !block.IsObject() || block.Get("type").Type != jString || hasAmbiguousJSONFields(block, "type", "id", "tool_use_id") {
+						return false
+					}
+					switch block.Get("type").String() {
+					case "tool_use":
+						return false
+					case "tool_result":
+						if idx == len(turns)-1 {
+							return false
+						}
+						id := strings.TrimSpace(block.Get("tool_use_id").String())
+						if id == "" {
+							return false
+						}
+						if _, dup := seenResults[id]; dup {
+							return false
+						}
+						seenResults[id] = struct{}{}
+					}
+				}
+			}
+			if len(pendingToolUses) > 0 {
+				if len(seenResults) != len(pendingToolUses) {
+					return false
+				}
+				for id := range pendingToolUses {
+					if _, ok := seenResults[id]; !ok {
+						return false
+					}
+				}
+				clear(pendingToolUses)
+			} else if len(seenResults) > 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if firstRole != "user" || !hasAssistant || len(pendingToolUses) > 0 {
+		return false
+	}
+	return turns[len(turns)-1].Get("role").String() == "user"
 }
 
 // IsStatelessSideRequest reports whether body is a well-formed tool-less side request eligible for synthetic session routing.

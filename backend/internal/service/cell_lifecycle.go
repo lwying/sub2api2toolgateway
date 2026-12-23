@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 )
 
 // CellNodeSchedulable defaults to true for manually registered and legacy Cells.
@@ -64,6 +66,9 @@ func (a *Account) cellAdmitsPostWithLatch(p CellPost, now time.Time, wasGroupSti
 		return false
 	}
 	if health["state"] == "action_required" || a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
+		return false
+	}
+	if p.New && p.HistoryForkSeed && !cellgateway.SupportsHistoryForkExtra(a.Extra) {
 		return false
 	}
 	if p.New && a.CellStickyOnlyForGroup(now, p.StickyPolicy, wasGroupSticky) {

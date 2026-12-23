@@ -28,6 +28,7 @@ type CellPost struct {
 	ToolWait               bool // Observed hold, rechecked under lock by Begin.
 	PenetratesHardCooldown bool // Set by Begin after validating an active Run.
 	Continuation           bool
+	HistoryForkSeed        bool
 	Key                    CellSessionKey
 	Account                int64
 	Target                 [32]byte

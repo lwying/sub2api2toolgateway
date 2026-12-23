@@ -789,6 +789,7 @@ var ManagedExtraKeys = []string{
 	"subject_hash", "identity_state", "upstream_health", "quota_snapshot", "reset_credits",
 	"route_auth_failed", "route_auth_failed_at", "state_transitions",
 	"non_residential_test", "non_residential_test_blocked",
+	"history_fork", "main_only",
 	"duplicate_subject_conflict", "duplicate_subject_conflict_at", "duplicate_subject_conflict_reason",
 	"sticky_only_active",
 	NodeStickyEnterExtraKey, NodeStickyExitExtraKey,

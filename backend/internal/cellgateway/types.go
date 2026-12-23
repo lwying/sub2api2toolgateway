@@ -158,6 +158,7 @@ type CellPost struct {
 	ToolWait               bool
 	PenetratesHardCooldown bool
 	Continuation           bool
+	HistoryForkSeed        bool
 	Key                    SessionKey
 	Account                int64
 	Target                 [32]byte
@@ -449,6 +450,31 @@ func (a *CellAccount) Admits(p CellPost, now time.Time, wasGroupSticky bool) boo
 		(p.PenetratesHardCooldown || (NodeSchedulable(a.Extra) && !a.HardCooldown(p.Model, now)))
 }
 
+// SupportsHistoryForkExtra reports whether a Cell's Extra metadata allows
+// history-seeded /fork session starts. Legacy nodes that omit history_fork and
+// main_only default to true for rolling-upgrade backward compatibility.
+func SupportsHistoryForkExtra(extra map[string]any) bool {
+	if ExtraBool(extra, "main_only") {
+		return false
+	}
+	if extra != nil {
+		if raw, exists := extra["history_fork"]; exists && raw != nil {
+			if b, ok := raw.(bool); ok {
+				return b
+			}
+		}
+	}
+	return true
+}
+
+// SupportsHistoryFork reports whether this Cell accepts history-seeded /fork starts.
+func (a *CellAccount) SupportsHistoryFork() bool {
+	if a == nil {
+		return false
+	}
+	return SupportsHistoryForkExtra(a.Extra)
+}
+
 func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool) bool {
 	if !a.IsToolGateway() || !a.IsActive() || !a.Schedulable || ExtraBool(a.Extra, "route_auth_failed") ||
 		(a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt)) {
@@ -466,6 +492,9 @@ func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool)
 		return false
 	}
 	if health["state"] == "action_required" || (a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil)) {
+		return false
+	}
+	if p.New && p.HistoryForkSeed && !a.SupportsHistoryFork() {
 		return false
 	}
 	if p.New && EvaluateTrafficGroupStickyOnly(a.ID, a.Extra, now, p.StickyPolicy, wasGroupSticky) {
@@ -542,6 +571,8 @@ type NodeSyncCellInput struct {
 	Reason                   string         `json:"reason,omitempty"`
 	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
 	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
+	HistoryFork              *bool          `json:"history_fork,omitempty"`
+	MainOnly                 *bool          `json:"main_only,omitempty"`
 	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
 	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
 }
@@ -594,6 +625,12 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	}
 	if c.NonResidentialTest != nil {
 		patch["non_residential_test"] = *c.NonResidentialTest
+	}
+	if c.HistoryFork != nil {
+		patch["history_fork"] = *c.HistoryFork
+	}
+	if c.MainOnly != nil {
+		patch["main_only"] = *c.MainOnly
 	}
 	if c.StickyOnlyEnterPercent != nil {
 		patch[NodeStickyEnterExtraKey] = *c.StickyOnlyEnterPercent
