@@ -781,6 +781,7 @@ type BillingUsage struct {
 	CacheCreationInputTokens int
 	CacheCreation5mTokens    int
 	CacheCreation1hTokens    int
+	DurationMs               int64
 }
 
 // HasObservedTokens reports whether any billable token bucket is positive.

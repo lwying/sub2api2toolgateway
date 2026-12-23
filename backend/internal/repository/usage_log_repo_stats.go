@@ -769,6 +769,9 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 		conditions = append(conditions, fmt.Sprintf("created_at < $%d", len(args)+1))
 		args = append(args, *filters.EndTime)
 	}
+	if filters.ExcludeZeroCost {
+		conditions = append(conditions, "(actual_cost > 0 OR total_cost > 0)")
+	}
 
 	query := fmt.Sprintf(`
 		WITH scoped AS (

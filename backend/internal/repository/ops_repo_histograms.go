@@ -35,6 +35,7 @@ FROM usage_logs ul
 ` + join + `
 ` + where + `
 AND ul.duration_ms IS NOT NULL
+AND (ul.actual_cost > 0 OR ul.total_cost > 0)
 GROUP BY 1, 3
 ORDER BY 3 ASC`
 

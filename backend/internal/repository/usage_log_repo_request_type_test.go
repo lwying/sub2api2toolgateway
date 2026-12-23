@@ -489,6 +489,50 @@ func TestUsageLogRepositoryListWithFiltersRequestedModelSource(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryListWithFiltersExcludeZeroCost(t *testing.T) {
+	t.Run("fast pagination appends zero-cost exclusion", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		filters := usagestats.UsageLogFilters{ExcludeZeroCost: true}
+
+		mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(actual_cost > 0 OR total_cost > 0\\) ORDER BY id DESC LIMIT \\$1 OFFSET \\$2").
+			WithArgs(21, 0).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+		logs, page, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 20}, filters)
+		require.NoError(t, err)
+		require.Empty(t, logs)
+		require.NotNil(t, page)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("exact total count and select both exclude zero-cost rows", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		filters := usagestats.UsageLogFilters{
+			UserID:          42,
+			ExcludeZeroCost: true,
+			ExactTotal:      true,
+		}
+
+		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM usage_logs WHERE user_id = \\$1 AND \\(actual_cost > 0 OR total_cost > 0\\)").
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+		mock.ExpectQuery("SELECT .* FROM usage_logs WHERE user_id = \\$1 AND \\(actual_cost > 0 OR total_cost > 0\\) ORDER BY id DESC LIMIT \\$2 OFFSET \\$3").
+			WithArgs(int64(42), 20, 0).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+		logs, page, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 20}, filters)
+		require.NoError(t, err)
+		require.Empty(t, logs)
+		require.NotNil(t, page)
+		require.Equal(t, int64(0), page.Total)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
 func TestUsageLogRepositoryGetUsageTrendWithFiltersRequestTypePriority(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
@@ -593,8 +637,9 @@ func TestUsageLogRepositoryUsageAggregatesFilterNativeCompactionV2(t *testing.T)
 
 func TestShouldUsePreaggregatedTrendRejectsNativeCompactionV2Filter(t *testing.T) {
 	nativeCompactionV2 := true
-	require.True(t, shouldUsePreaggregatedTrend("day", 0, 0, 0, 0, "", nil, nil, nil, "", nil, nil))
-	require.False(t, shouldUsePreaggregatedTrend("day", 0, 0, 0, 0, "", nil, nil, nil, "", nil, &nativeCompactionV2))
+	require.True(t, shouldUsePreaggregatedTrend("day", usagestats.UsageLogFilters{}))
+	require.False(t, shouldUsePreaggregatedTrend("day", usagestats.UsageLogFilters{NativeCompactionV2: &nativeCompactionV2}))
+	require.False(t, shouldUsePreaggregatedTrend("day", usagestats.UsageLogFilters{ExcludeZeroCost: true}))
 }
 
 func TestUsageLogRepositoryGetModelStatsWithFiltersRequestTypePriority(t *testing.T) {
@@ -1251,4 +1296,118 @@ func TestUsageLogRepositoryGetEndpointStatsAccountFilterKeepsActualCost(t *testi
 	require.Equal(t, 2.4, results[0].ActualCost)
 	require.Equal(t, 0.9, results[0].AccountCost)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUsageLogRepositoryGetStatsWithFiltersExcludeZeroCost(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+
+	filters := usagestats.UsageLogFilters{
+		UserID:          7,
+		ExcludeZeroCost: true,
+	}
+
+	mock.ExpectQuery(`(?s)FROM usage_logs\s+WHERE user_id = \$1 AND \(actual_cost > 0 OR total_cost > 0\).*GROUP BY GROUPING SETS`).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"inbound_grouped", "upstream_grouped", "inbound_endpoint", "upstream_endpoint",
+			"requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
+			"cost", "actual_cost", "account_cost", "avg_duration_ms",
+		}).AddRow(1, 1, nil, nil, int64(1), int64(2), int64(15507), int64(5700), int64(572700), 0.453052, 0.453052, 0.453052, 100920.0))
+
+	stats, err := repo.GetStatsWithFilters(context.Background(), filters)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), stats.TotalRequests)
+	require.Equal(t, 100920.0, stats.AverageDurationMs)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestOpsRepositoryGetLatencyHistogramExcludesZeroCost(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &opsRepository{db: db}
+
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	mock.ExpectQuery(`(?s)FROM usage_logs ul.*AND ul\.duration_ms IS NOT NULL\s+AND \(ul\.actual_cost > 0 OR ul\.total_cost > 0\)`).
+		WithArgs(start, end).
+		WillReturnRows(sqlmock.NewRows([]string{"range", "count", "ord"}).
+			AddRow("10000ms+", int64(1), 6))
+
+	res, err := repo.GetLatencyHistogram(context.Background(), &service.OpsDashboardFilter{
+		StartTime: start,
+		EndTime:   end,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.TotalRequests)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUsageLogRepositoryTrendModelAndGroupStatsExcludeZeroCost(t *testing.T) {
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	t.Run("trend_bypasses_preaggregated_and_filters_zero_cost", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		mock.ExpectQuery(`(?s)FROM usage_logs\s+WHERE created_at >= \$1 AND created_at < \$2 AND \(actual_cost > 0 OR total_cost > 0\) GROUP BY date ORDER BY date ASC`).
+			WithArgs(start, end).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"date", "requests", "input_tokens", "output_tokens",
+				"cache_creation_tokens", "cache_read_tokens", "total_tokens",
+				"cost", "actual_cost",
+			}).AddRow("2026-12-23", int64(1), int64(2), int64(100), int64(0), int64(0), int64(102), 0.25, 0.25))
+
+		trend, err := repo.GetUsageTrendWithUsageFilters(context.Background(), start, end, "day", usagestats.UsageLogFilters{
+			ExcludeZeroCost: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, trend, 1)
+		require.Equal(t, int64(1), trend[0].Requests)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("model_stats_filters_zero_cost", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		mock.ExpectQuery(`(?s)FROM usage_logs\s+WHERE created_at >= \$1 AND created_at < \$2\s+AND user_id = \$3 AND \(actual_cost > 0 OR total_cost > 0\) GROUP BY`).
+			WithArgs(start, end, int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"model", "requests", "input_tokens", "output_tokens",
+				"cache_creation_tokens", "cache_read_tokens", "total_tokens",
+				"cost", "actual_cost", "account_cost",
+			}).AddRow("claude-opus-5-6", int64(1), int64(2), int64(100), int64(0), int64(0), int64(102), 0.25, 0.25, 0.25))
+
+		models, err := repo.GetModelStatsWithUsageFiltersBySource(context.Background(), start, end, usagestats.UsageLogFilters{
+			UserID:          42,
+			ExcludeZeroCost: true,
+		}, usagestats.ModelSourceRequested)
+		require.NoError(t, err)
+		require.Len(t, models, 1)
+		require.Equal(t, int64(1), models[0].Requests)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("group_stats_filters_zero_cost", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		mock.ExpectQuery(`(?s)FROM usage_logs ul.*WHERE ul\.created_at >= \$1 AND ul\.created_at < \$2\s+AND ul\.user_id = \$3 AND \(ul\.actual_cost > 0 OR ul\.total_cost > 0\) GROUP BY ul\.group_id, g\.name`).
+			WithArgs(start, end, int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"group_id", "group_name", "requests", "total_tokens",
+				"cost", "actual_cost", "account_cost",
+			}).AddRow(int64(7), "default", int64(1), int64(102), 0.25, 0.25, 0.25))
+
+		groups, err := repo.GetGroupStatsWithUsageFilters(context.Background(), start, end, usagestats.UsageLogFilters{
+			UserID:          42,
+			ExcludeZeroCost: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Equal(t, int64(1), groups[0].Requests)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

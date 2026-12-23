@@ -688,6 +688,119 @@ func (s *UsageLogRepoSuite) TestListWithFilters() {
 	s.Require().Equal(int64(1), page.Total)
 }
 
+func (s *UsageLogRepoSuite) TestListWithFilters_ExcludeZeroCost() {
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "filters-zero-cost@test.com"})
+	apiKey := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-filters-zero-cost", Name: "k"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "acc-filters-zero-cost"})
+	now := time.Now().UTC()
+
+	// 1. Zero-cost intermediate hop row (should be hidden when ExcludeZeroCost=true)
+	zeroDur := 3320
+	_, err := s.repo.Create(s.ctx, &service.UsageLog{
+		UserID:      user.ID,
+		APIKeyID:    apiKey.ID,
+		AccountID:   account.ID,
+		RequestID:   "req-zero-hop",
+		Model:       "claude-opus-5-6",
+		TotalCost:   0,
+		ActualCost:  0,
+		DurationMs:  &zeroDur,
+		BillingType: service.BillingTypeBalance,
+		CreatedAt:   now,
+	})
+	s.Require().NoError(err)
+	// 2. Normal billed row (should be kept)
+	billedDur := 10000
+	_, err = s.repo.Create(s.ctx, &service.UsageLog{
+		UserID:       user.ID,
+		APIKeyID:     apiKey.ID,
+		AccountID:    account.ID,
+		RequestID:    "req-billed",
+		Model:        "claude-opus-5-6",
+		InputTokens:  10,
+		OutputTokens: 20,
+		TotalCost:    0.25,
+		ActualCost:   0.25,
+		DurationMs:   &billedDur,
+		BillingType:  service.BillingTypeBalance,
+		CreatedAt:    now.Add(time.Second),
+	})
+	s.Require().NoError(err)
+	// 3. Zero-multiplier row with positive TotalCost (should be kept)
+	zeroMultDur := 6000
+	_, err = s.repo.Create(s.ctx, &service.UsageLog{
+		UserID:       user.ID,
+		APIKeyID:     apiKey.ID,
+		AccountID:    account.ID,
+		RequestID:    "req-zero-mult",
+		Model:        "claude-opus-5-6",
+		InputTokens:  10,
+		OutputTokens: 20,
+		TotalCost:    0.15,
+		ActualCost:   0,
+		DurationMs:   &zeroMultDur,
+		BillingType:  service.BillingTypeBalance,
+		CreatedAt:    now.Add(2 * time.Second),
+	})
+	s.Require().NoError(err)
+
+	allLogs, allPage, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, usagestats.UsageLogFilters{
+		UserID: user.ID,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(allLogs, 3)
+	s.Require().Equal(int64(3), allPage.Total)
+
+	filteredLogs, filteredPage, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, usagestats.UsageLogFilters{
+		UserID:          user.ID,
+		ExcludeZeroCost: true,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(filteredLogs, 2)
+	s.Require().Equal(int64(2), filteredPage.Total)
+	for _, row := range filteredLogs {
+		s.Require().True(row.ActualCost > 0 || row.TotalCost > 0)
+	}
+
+	// GetStatsWithFilters symmetrically honors ExcludeZeroCost: request count & avg duration
+	// match the filtered list while total cost & tokens remain identical.
+	allStats, err := s.repo.GetStatsWithFilters(s.ctx, usagestats.UsageLogFilters{UserID: user.ID})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(3), allStats.TotalRequests)
+
+	filteredStats, err := s.repo.GetStatsWithFilters(s.ctx, usagestats.UsageLogFilters{UserID: user.ID, ExcludeZeroCost: true})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(2), filteredStats.TotalRequests)
+	s.Require().InDelta(8000.0, filteredStats.AverageDurationMs, 0.01)
+	s.Require().InDelta(allStats.TotalCost, filteredStats.TotalCost, 1e-6)
+	s.Require().InDelta(allStats.TotalActualCost, filteredStats.TotalActualCost, 1e-6)
+	s.Require().Equal(allStats.TotalTokens, filteredStats.TotalTokens)
+
+	// Trend, model, and group stats queries with UsageLogFilters also honor ExcludeZeroCost.
+	startTime := now.Add(-time.Hour)
+	endTime := now.Add(time.Hour)
+	scopedFilter := usagestats.UsageLogFilters{UserID: user.ID, ExcludeZeroCost: true}
+
+	trend, err := s.repo.GetUsageTrendWithUsageFilters(s.ctx, startTime, endTime, "day", scopedFilter)
+	s.Require().NoError(err)
+	s.Require().Len(trend, 1)
+	s.Require().Equal(int64(2), trend[0].Requests)
+	s.Require().Equal(allStats.TotalTokens, trend[0].TotalTokens)
+	s.Require().InDelta(allStats.TotalActualCost, trend[0].ActualCost, 1e-6)
+
+	models, err := s.repo.GetModelStatsWithUsageFiltersBySource(s.ctx, startTime, endTime, scopedFilter, usagestats.ModelSourceRequested)
+	s.Require().NoError(err)
+	s.Require().Len(models, 1)
+	s.Require().Equal(int64(2), models[0].Requests)
+	s.Require().Equal(allStats.TotalTokens, models[0].TotalTokens)
+
+	groups, err := s.repo.GetGroupStatsWithUsageFilters(s.ctx, startTime, endTime, scopedFilter)
+	s.Require().NoError(err)
+	s.Require().Len(groups, 1)
+	s.Require().Equal(int64(2), groups[0].Requests)
+	s.Require().Equal(allStats.TotalTokens, groups[0].TotalTokens)
+}
+
 // --- GetDashboardStats ---
 
 func (s *UsageLogRepoSuite) TestDashboardStats_TodayTotalsAndPerformance() {

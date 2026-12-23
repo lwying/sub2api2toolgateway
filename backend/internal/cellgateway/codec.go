@@ -365,10 +365,11 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		return nil
 	}
 	var wire struct {
-		InputTokens              *int `json:"input_tokens"`
-		OutputTokens             *int `json:"output_tokens"`
-		CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+		InputTokens              *int   `json:"input_tokens"`
+		OutputTokens             *int   `json:"output_tokens"`
+		CacheReadInputTokens     *int   `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens *int   `json:"cache_creation_input_tokens"`
+		DurationMs               *int64 `json:"duration_ms"`
 		CacheCreation            *struct {
 			Ephemeral5mInputTokens *int `json:"ephemeral_5m_input_tokens"`
 			Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens"`
@@ -381,6 +382,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		return nil
 	}
 	cr, cw, cw5m, cw1h := 0, 0, 0, 0
+	var durationMs int64
 	if wire.CacheReadInputTokens != nil {
 		if *wire.CacheReadInputTokens < 0 {
 			return nil
@@ -392,6 +394,12 @@ func ParseBillableUsage(raw string) *BillingUsage {
 			return nil
 		}
 		cw = *wire.CacheCreationInputTokens
+	}
+	if wire.DurationMs != nil {
+		if *wire.DurationMs < 0 || *wire.DurationMs > 1<<31-1 {
+			return nil
+		}
+		durationMs = *wire.DurationMs
 	}
 	if wire.CacheCreation != nil {
 		if wire.CacheCreation.Ephemeral5mInputTokens != nil {
@@ -417,6 +425,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		CacheCreationInputTokens: cw,
 		CacheCreation5mTokens:    cw5m,
 		CacheCreation1hTokens:    cw1h,
+		DurationMs:               durationMs,
 	}
 }
 

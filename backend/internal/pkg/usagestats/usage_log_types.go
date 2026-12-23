@@ -288,6 +288,8 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// ExcludeZeroCost hides rows whose actual_cost and total_cost are both <= 0.
+	ExcludeZeroCost bool
 }
 
 // UsageStats represents usage statistics

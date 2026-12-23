@@ -21,6 +21,7 @@ type userUsageRepoCapture struct {
 	listFilters  usagestats.UsageLogFilters
 	statsFilters usagestats.UsageLogFilters
 	trendFilters usagestats.UsageLogFilters
+	modelFilters usagestats.UsageLogFilters
 	groupFilters usagestats.UsageLogFilters
 	listRows     []service.UsageLog
 	stats        *usagestats.UsageStats
@@ -61,7 +62,17 @@ func (s *userUsageRepoCapture) GetUsageTrendWithFilters(ctx context.Context, sta
 	return []usagestats.TrendDataPoint{}, nil
 }
 
+func (s *userUsageRepoCapture) GetUsageTrendWithUsageFilters(ctx context.Context, startTime, endTime time.Time, granularity string, filters usagestats.UsageLogFilters) ([]usagestats.TrendDataPoint, error) {
+	s.trendFilters = filters
+	return []usagestats.TrendDataPoint{}, nil
+}
+
 func (s *userUsageRepoCapture) GetModelStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) ([]usagestats.ModelStat, error) {
+	return s.modelStats, nil
+}
+
+func (s *userUsageRepoCapture) GetModelStatsWithUsageFiltersBySource(ctx context.Context, startTime, endTime time.Time, filters usagestats.UsageLogFilters, source string) ([]usagestats.ModelStat, error) {
+	s.modelFilters = filters
 	return s.modelStats, nil
 }
 
@@ -78,6 +89,11 @@ func (s *userUsageRepoCapture) GetGroupStatsWithFilters(ctx context.Context, sta
 	return s.groupStats, nil
 }
 
+func (s *userUsageRepoCapture) GetGroupStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters usagestats.UsageLogFilters) ([]usagestats.GroupStat, error) {
+	s.groupFilters = filters
+	return s.groupStats, nil
+}
+
 func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	usageSvc := service.NewUsageService(repo, nil, nil, nil)
@@ -89,6 +105,7 @@ func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	})
 	router.GET("/usage", handler.List)
 	router.GET("/usage/stats", handler.Stats)
+	router.GET("/usage/dashboard/trend", handler.DashboardTrend)
 	router.GET("/usage/dashboard/models", handler.DashboardModels)
 	router.GET("/usage/dashboard/snapshot-v2", handler.DashboardSnapshotV2)
 	return router
@@ -365,4 +382,39 @@ func TestUserUsageSnapshotRejectsInvalidIncludeFlags(t *testing.T) {
 
 		require.Equal(t, http.StatusBadRequest, rec.Code, query)
 	}
+}
+
+func TestUserUsageListAndStatsExcludeZeroCost(t *testing.T) {
+	repo := &userUsageRepoCapture{}
+	router := newUserUsageRequestTypeTestRouter(repo)
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/usage?page=1&page_size=20", nil))
+	require.Equal(t, http.StatusOK, listRec.Code)
+	require.True(t, repo.listFilters.ExcludeZeroCost)
+
+	statsRec := httptest.NewRecorder()
+	router.ServeHTTP(statsRec, httptest.NewRequest(http.MethodGet, "/usage/stats", nil))
+	require.Equal(t, http.StatusOK, statsRec.Code)
+	require.True(t, repo.statsFilters.ExcludeZeroCost)
+
+	trendRec := httptest.NewRecorder()
+	router.ServeHTTP(trendRec, httptest.NewRequest(http.MethodGet, "/usage/dashboard/trend?start_date=2026-03-01&end_date=2026-03-02", nil))
+	require.Equal(t, http.StatusOK, trendRec.Code)
+	require.True(t, repo.trendFilters.ExcludeZeroCost)
+
+	modelsRec := httptest.NewRecorder()
+	router.ServeHTTP(modelsRec, httptest.NewRequest(http.MethodGet, "/usage/dashboard/models?start_date=2026-03-01&end_date=2026-03-02", nil))
+	require.Equal(t, http.StatusOK, modelsRec.Code)
+	require.True(t, repo.modelFilters.ExcludeZeroCost)
+
+	repo.trendFilters = usagestats.UsageLogFilters{}
+	repo.modelFilters = usagestats.UsageLogFilters{}
+	repo.groupFilters = usagestats.UsageLogFilters{}
+	snapRec := httptest.NewRecorder()
+	router.ServeHTTP(snapRec, httptest.NewRequest(http.MethodGet, "/usage/dashboard/snapshot-v2?include_trend=true&include_model_stats=true&include_group_stats=true&start_date=2026-03-01&end_date=2026-03-02", nil))
+	require.Equal(t, http.StatusOK, snapRec.Code)
+	require.True(t, repo.trendFilters.ExcludeZeroCost)
+	require.True(t, repo.modelFilters.ExcludeZeroCost)
+	require.True(t, repo.groupFilters.ExcludeZeroCost)
 }

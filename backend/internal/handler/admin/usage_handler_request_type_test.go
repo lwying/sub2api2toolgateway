@@ -244,3 +244,18 @@ func TestAdminUsageStatsInvalidStream(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 }
+
+func TestAdminUsageListAndStatsExcludeZeroCost(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/admin/usage?page=1&page_size=20", nil))
+	require.Equal(t, http.StatusOK, listRec.Code)
+	require.True(t, repo.listFilters.ExcludeZeroCost)
+
+	statsRec := httptest.NewRecorder()
+	router.ServeHTTP(statsRec, httptest.NewRequest(http.MethodGet, "/admin/usage/stats?nocache=true", nil))
+	require.Equal(t, http.StatusOK, statsRec.Code)
+	require.True(t, repo.statsFilters.ExcludeZeroCost)
+}

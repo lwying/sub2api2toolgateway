@@ -766,7 +766,7 @@ func (g *Gateway) executeMessagesOnLease(
 			ServiceTier:      requestedTier,
 			Stream:           req.Stream,
 			ClientDisconnect: clientCanceled(),
-			Duration:         time.Since(start),
+			Duration:         billingReceiptDuration(time.Since(start), *billable),
 			Usage:            *billable,
 			UpstreamHeaders:  resp.Header,
 		}
@@ -922,7 +922,7 @@ func (g *Gateway) executeMessagesOnLease(
 			ServiceTier:                   requestedTier,
 			Stream:                        req.Stream,
 			ClientDisconnect:              sinkOut.clientDisconnect,
-			Duration:                      time.Since(start),
+			Duration:                      billingReceiptDuration(time.Since(start), sinkOut.usage),
 			FirstTokenMs:                  sinkOut.firstTokenMs,
 			Usage:                         sinkOut.usage,
 			UpstreamHeaders:               resp.Header,
@@ -1513,4 +1513,18 @@ func (g *Gateway) writeTurnstileError(req SegmentRequest, status int, errType, m
 		return
 	}
 	writeJSONBytes(req.Response, status, "application/json; charset=utf-8", MarshalAnthropicErrorJSON(errType, message))
+}
+
+// billingReceiptDuration uses the Cell's cumulative active Run duration_ms when
+// positive on a billable settlement row, bounded below by the local segment's
+// observed elapsed RTT so single-hop network latency is never underestimated
+// and legacy Cells without duration_ms keep exact backward compatibility.
+func billingReceiptDuration(elapsed time.Duration, usage BillingUsage) time.Duration {
+	if usage.DurationMs > 0 && usage.HasObservedTokens() {
+		reported := time.Duration(usage.DurationMs) * time.Millisecond
+		if reported > elapsed {
+			return reported
+		}
+	}
+	return elapsed
 }
