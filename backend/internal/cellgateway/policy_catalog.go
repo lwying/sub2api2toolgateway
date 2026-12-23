@@ -22,8 +22,10 @@ const (
 	recentEcosystemTTL                = 2 * time.Hour
 	recentEcosystemMaxEntries         = 4096
 	maxAutoClassifierMessageRows      = 8
-	officialCompactionDirectivePrefix = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
-	officialCompactionTaskMarker      = "Your task is to create a detailed summary of the conversation so far"
+	officialCompactionDirectivePrefix   = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
+	officialCompactionTaskMarker        = "Your task is to create a detailed summary of the conversation so far"
+	officialCompactionPartialTaskMarker = "Your task is to create a detailed summary of this conversation."
+	preservedCompactionSummaryMarker    = "This session is being continued from a previous conversation that ran out of context."
 )
 
 var proBaseModelSet = map[string]struct{}{
@@ -469,8 +471,9 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 	}
 	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false)}
 	isCompaction := IsOfficialCompactionRequest(body)
+	isPreservedContinuation := !isCompaction && IsPreservedCompactionContinuationRequest(body)
 	turns := trimTrailingSystemTurns(jGetBytes(body, "messages").Array())
-	if !isCompaction && len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
+	if !isCompaction && !isPreservedContinuation && len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
 		for _, block := range turns[len(turns)-1].Get("content").Array() {
 			if block.Get("type").String() == "tool_result" {
 				r.ToolResult = true
@@ -652,7 +655,98 @@ func ShouldInferAuxiliaryClass(header http.Header, body []byte, isNew, countOnly
 func isOfficialCompactionPrompt(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	return strings.HasPrefix(trimmed, officialCompactionDirectivePrefix) &&
-		strings.Contains(trimmed, officialCompactionTaskMarker)
+		(strings.Contains(trimmed, officialCompactionTaskMarker) ||
+			strings.Contains(trimmed, officialCompactionPartialTaskMarker))
+}
+
+func firstUserContainsPreservedCompactionMarker(first jNode) bool {
+	if !first.IsObject() || hasAmbiguousJSONFields(first, "role", "content") || first.Get("role").String() != "user" {
+		return false
+	}
+	content := first.Get("content")
+	if content.Type == jString {
+		return strings.Contains(content.String(), preservedCompactionSummaryMarker)
+	}
+	if !content.IsArray() {
+		return false
+	}
+	for _, block := range content.Array() {
+		if !block.IsObject() || hasAmbiguousJSONFields(block, "type", "text") {
+			continue
+		}
+		if block.Get("type").String() == "text" && block.Get("text").Type == jString &&
+			strings.Contains(block.Get("text").String(), preservedCompactionSummaryMarker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPreservedCompactionContinuationRequest recognizes the common byte structure
+// shared isomorphically with agent-cli (DPR-T04) for the first post-compaction
+// preservedSegment continuation request:
+//   - after stripping trailing role:"system" rows, len(turns) >= 3;
+//   - turns[0] is a user message (plain string or multi-block array with optional
+//     leading <system-reminder> blocks) containing the official continuation marker;
+//   - turns[len-1] is a user message of structurally valid, unique tool_result
+//     blocks paired with the immediately preceding assistant message's tool_use IDs.
+func IsPreservedCompactionContinuationRequest(body []byte) bool {
+	if !jValidBytes(body) {
+		return false
+	}
+	root := jParseBytes(body)
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages") {
+		return false
+	}
+	messages := root.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	turns := trimTrailingSystemTurns(messages.Array())
+	if len(turns) < 3 {
+		return false
+	}
+	if !firstUserContainsPreservedCompactionMarker(turns[0]) {
+		return false
+	}
+	prev := turns[len(turns)-2]
+	if !prev.IsObject() || hasAmbiguousJSONFields(prev, "role", "content") || prev.Get("role").String() != "assistant" || !prev.Get("content").IsArray() {
+		return false
+	}
+	assistantToolIDs := make(map[string]struct{})
+	for _, pb := range prev.Get("content").Array() {
+		if pb.IsObject() && pb.Get("type").String() == "tool_use" {
+			if idNode := pb.Get("id"); idNode.Type == jString && strings.TrimSpace(idNode.String()) != "" {
+				assistantToolIDs[idNode.String()] = struct{}{}
+			}
+		}
+	}
+	if len(assistantToolIDs) == 0 {
+		return false
+	}
+	last := turns[len(turns)-1]
+	if !last.IsObject() || hasAmbiguousJSONFields(last, "role", "content") || last.Get("role").String() != "user" || !last.Get("content").IsArray() {
+		return false
+	}
+	blocks := last.Get("content").Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	seenResultIDs := make(map[string]struct{}, len(blocks))
+	for _, block := range blocks {
+		id, ok := isValidCompactionToolResultBlock(block)
+		if !ok {
+			return false
+		}
+		if _, dup := seenResultIDs[id]; dup {
+			return false
+		}
+		if _, paired := assistantToolIDs[id]; !paired {
+			return false
+		}
+		seenResultIDs[id] = struct{}{}
+	}
+	return len(seenResultIDs) > 0
 }
 
 func hasDuplicateObjectKeys(obj jNode) bool {
