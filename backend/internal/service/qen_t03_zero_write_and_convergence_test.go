@@ -29,7 +29,7 @@ func TestQENT03_ToolGatewayZeroWriteIsolation_ReadOnlyDiagnostics_AndQuotaExceed
 	rl := NewRateLimitService(accountRepo, nil, &config.Config{}, nil, nil)
 	rl.SetSettingService(settingSvc)
 
-	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	resetAt := now.Add(2 * time.Hour)
 
 	acc := newAnthropicAPIKeyAccountForTest()
@@ -62,12 +62,43 @@ func TestQENT03_ToolGatewayZeroWriteIsolation_ReadOnlyDiagnostics_AndQuotaExceed
 	require.NotNil(t, dec.Until)
 	require.Equal(t, resetAt, *dec.Until)
 
-	// 2. ApplyAccountSchedulingThreshold MUST return false with ZERO DB/Redis writes for ToolGateway Cell accounts.
+	// 2. ApplyAccountSchedulingThreshold MUST return false with ZERO DB/Redis writes for ToolGateway Cell accounts,
+	// including when platform-level threshold (e.g. 80%) is below sticky-only (85%) so acc.IsSchedulable() == true!
 	blocked := rl.ApplyAccountSchedulingThreshold(context.Background(), acc)
 	require.False(t, blocked, "ApplyAccountSchedulingThreshold must never block/write temp_unschedulable_until for ToolGateway Cells")
 	require.Zero(t, accountRepo.tempCalls, "must make zero SetTempUnschedulable DB writes for ToolGateway Cells")
 	require.Nil(t, acc.TempUnschedulableUntil)
 	require.Empty(t, acc.TempUnschedulableReason)
+
+	settingsRepo.data[SettingKeyAccountSchedulingThresholds] = `{"anthropic":80}`
+	accountSchedulingThresholdsSF.Forget(SettingKeyAccountSchedulingThresholds)
+	accountSchedulingThresholdsCache.Store(&cachedAccountSchedulingThresholds{})
+	accPlat := newAnthropicAPIKeyAccountForTest()
+	accPlat.ID = 8809
+	accPlat.Schedulable = true
+	accPlat.Extra = map[string]any{
+		"tool_gateway_mode": true,
+		"cell_id":           "cell-qen-t03-plat",
+		"auth_mode":         "login",
+		"quota_snapshot": map[string]any{
+			"windows": []any{
+				map[string]any{
+					"kind":        "five_hour",
+					"utilization": 82.0,
+					"freshness":   "fresh",
+					"observed_at": now.Format(time.RFC3339Nano),
+					"resets_at":   resetAt.Format(time.RFC3339Nano),
+				},
+			},
+		},
+	}
+	require.True(t, accPlat.IsSchedulable(), "below 85%% sticky-only with platform-only threshold, IsSchedulable() is true so IsToolGateway() guard is load-bearing")
+	require.False(t, rl.ApplyAccountSchedulingThreshold(context.Background(), accPlat), "platform-threshold breach must still not write temp_unschedulable_until for ToolGateway Cell")
+	require.Zero(t, accountRepo.tempCalls, "must still make zero SetTempUnschedulable DB writes")
+	require.Nil(t, accPlat.TempUnschedulableUntil)
+	settingsRepo.data[SettingKeyAccountSchedulingThresholds] = `{"anthropic":95}`
+	accountSchedulingThresholdsSF.Forget(SettingKeyAccountSchedulingThresholds)
+	accountSchedulingThresholdsCache.Store(&cachedAccountSchedulingThresholds{})
 
 	// 3. GatewayService.isAccountBlockedBySchedulingThreshold & isCellHostEligible must NOT short-circuit to 503.
 	svc := &GatewayService{
