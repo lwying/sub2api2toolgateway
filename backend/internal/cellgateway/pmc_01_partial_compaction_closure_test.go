@@ -290,6 +290,38 @@ func TestPMC01_IllegalSystemRowPlacementAndAntiForgeryFailClosed(t *testing.T) {
 					`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},` +
 					`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}]}`,
 			},
+			{
+				name: "non-text block in system content array",
+				body: `{"model":"claude-opus-5-6","tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[` +
+					`{"role":"user","content":"` + dprT04ContinuedSummaryMarker + `\n<summary>ok</summary>"},` +
+					`{"role":"system","content":[{"type":"image","source":{"type":"base64","data":"AA=="}}]},` +
+					`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},` +
+					`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}]}`,
+			},
+			{
+				name: "invalid effort in leading effort-only system output_config",
+				body: `{"model":"claude-opus-5-6","tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[` +
+					`{"role":"system","content":[],"output_config":{"effort":"turbo"}},` +
+					`{"role":"user","content":"` + dprT04ContinuedSummaryMarker + `\n<summary>ok</summary>"},` +
+					`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},` +
+					`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}]}`,
+			},
+			{
+				name: "trailing system output_config effort mismatch with top-level output_config",
+				body: `{"model":"claude-opus-5-6","output_config":{"effort":"medium"},"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[` +
+					`{"role":"user","content":"` + dprT04ContinuedSummaryMarker + `\n<summary>ok</summary>"},` +
+					`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},` +
+					`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]},` +
+					`{"role":"system","content":[],"output_config":{"effort":"high"}}]}`,
+			},
+			{
+				name: "duplicate type key on assistant tool_use block before effort-only system row",
+				body: `{"model":"claude-opus-5-6","output_config":{"effort":"medium"},"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[` +
+					`{"role":"user","content":"` + dprT04ContinuedSummaryMarker + `\n<summary>ok</summary>"},` +
+					`{"role":"assistant","content":[{"type":"text","type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},` +
+					`{"role":"system","content":[],"output_config":{"effort":"medium"}},` +
+					`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}]}`,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

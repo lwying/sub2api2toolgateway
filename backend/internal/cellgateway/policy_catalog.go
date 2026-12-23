@@ -909,9 +909,10 @@ func firstUserContainsPreservedCompactionMarker(first jNode) bool {
 }
 
 // IsPreservedCompactionContinuationRequest recognizes the common byte structure
-// shared isomorphically with agent-cli (DPR-T04) for the first post-compaction
-// preservedSegment continuation request:
-//   - after stripping trailing role:"system" rows, len(turns) >= 3;
+// shared isomorphically with agent-cli (DPR-T04 / PMC-01) for the first
+// post-compaction preservedSegment continuation request:
+//   - after projecting legal-position non-system turns (mirroring Cell's
+//     DecodeClientContext), len(turns) >= 3;
 //   - turns[0] is a user message (plain string or multi-block array with optional
 //     leading <system-reminder> blocks) containing the official continuation marker;
 //   - turns[len-1] is a user message of structurally valid, unique tool_result
@@ -921,14 +922,14 @@ func IsPreservedCompactionContinuationRequest(body []byte) bool {
 		return false
 	}
 	root := jParseBytes(body)
-	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages") {
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages", "output_config") {
 		return false
 	}
 	messages := root.Get("messages")
 	if !messages.IsArray() {
 		return false
 	}
-	turns, ok := projectConversationTurnsIsomorphic(messages.Array())
+	turns, ok := projectConversationTurnsIsomorphic(root, messages.Array())
 	if !ok || len(turns) < 3 {
 		return false
 	}
@@ -1066,23 +1067,85 @@ func trimTrailingSystemTurns(turns []jNode) []jNode {
 	return turns[:end]
 }
 
+func parseClientContextEffort(node jNode) (string, bool) {
+	if !node.IsObject() || hasDuplicateObjectKeys(node) || hasAmbiguousJSONFields(node, "effort") {
+		return "", false
+	}
+	count := 0
+	valid := true
+	node.ForEach(func(k, v jNode) bool {
+		count++
+		if k.Str != "effort" || v.Type != jString {
+			valid = false
+			return false
+		}
+		return true
+	})
+	if !valid || count != 1 {
+		return "", false
+	}
+	effort := node.Get("effort").String()
+	switch effort {
+	case "low", "medium", "high", "xhigh", "max":
+		return effort, true
+	default:
+		return "", false
+	}
+}
+
+func isValidClientContextSystemContent(content jNode) (isEmpty bool, ok bool) {
+	if !content.Exists() || content.Type == jNull {
+		return false, false
+	}
+	if content.Type == jString {
+		return false, true
+	}
+	if !content.IsArray() {
+		return false, false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return true, true
+	}
+	for _, blk := range blocks {
+		if _, valid := isValidCompactionTextBlock(blk); !valid {
+			return false, false
+		}
+	}
+	return false, true
+}
+
 // projectConversationTurnsIsomorphic validates message-level role:"system" rows
 // against the exact placement and structural invariants enforced by Cell's
 // DecodeClientContext (agent-cli internal/messages/client_context.go) and returns
 // the ordered user/assistant conversation projection with legal system rows stripped:
 //   - Every message row must be a JSON object with unique keys and valid role.
+//   - When any role:"system" row is present, user/assistant rows allow only
+//     {role, content}, system rows allow only {role, content, output_config},
+//     system.content must be a string or strict text-block array, system.output_config
+//     (if present) must carry a valid closed-set effort, and trailing system rows
+//     with output_config must match top-level output_config.effort.
 //   - Content-bearing system rows (content != []) are permitted ONLY after a user
-//     message and either before an assistant message or at the end of messages
-//     (content-bearing leading system rows and system rows after assistant fail closed).
-//   - Effort-only system rows (content == [] with output_config) are permitted at
-//     index 0, after user, or after a non-tool_use assistant message, and NEVER
+//     message and either before an assistant message or at the end of messages.
+//   - Effort-only system rows (content == [] with valid output_config) are permitted
+//     at index 0, after user, or after a non-tool_use assistant message, and NEVER
 //     between an assistant(tool_use) message and its user(tool_result).
-func projectConversationTurnsIsomorphic(raw []jNode) ([]jNode, bool) {
+func projectConversationTurnsIsomorphic(root jNode, raw []jNode) ([]jNode, bool) {
 	if len(raw) == 0 {
 		return nil, false
 	}
+	type rowMeta struct {
+		role         string
+		isEmpty      bool
+		effort       string
+		hasExtraKeys bool
+	}
+	metas := make([]rowMeta, len(raw))
 	projected := make([]jNode, 0, len(raw))
-	for _, row := range raw {
+	latestUserIdx := -1
+	hasAnySystem := false
+
+	for idx, row := range raw {
 		if !row.IsObject() || hasDuplicateObjectKeys(row) || hasAmbiguousJSONFields(row, "role", "content", "output_config") {
 			return nil, false
 		}
@@ -1090,8 +1153,10 @@ func projectConversationTurnsIsomorphic(raw []jNode) ([]jNode, bool) {
 		if roleNode.Type != jString {
 			return nil, false
 		}
-		switch roleNode.String() {
+		role := roleNode.String()
+		switch role {
 		case "system":
+			hasAnySystem = true
 			validFields := true
 			row.ForEach(func(k, _ jNode) bool {
 				if k.Str != "role" && k.Str != "content" && k.Str != "output_config" {
@@ -1103,41 +1168,91 @@ func projectConversationTurnsIsomorphic(raw []jNode) ([]jNode, bool) {
 			if !validFields {
 				return nil, false
 			}
-			content := row.Get("content")
-			if !content.Exists() || content.Type == jNull || (content.Type != jString && !content.IsArray()) {
+			isEmpty, ok := isValidClientContextSystemContent(row.Get("content"))
+			if !ok {
 				return nil, false
 			}
-			isEmpty := content.IsArray() && len(content.Array()) == 0
-			if isEmpty && !row.Get("output_config").IsObject() {
+			effort := ""
+			if outCfg := row.Get("output_config"); outCfg.Exists() {
+				var effortOK bool
+				effort, effortOK = parseClientContextEffort(outCfg)
+				if !effortOK {
+					return nil, false
+				}
+			}
+			if isEmpty && effort == "" {
 				return nil, false
 			}
+			metas[idx] = rowMeta{role: role, isEmpty: isEmpty, effort: effort}
 		case "user", "assistant":
+			extra := false
+			row.ForEach(func(k, _ jNode) bool {
+				if k.Str != "role" && k.Str != "content" {
+					extra = true
+					return false
+				}
+				return true
+			})
+			metas[idx] = rowMeta{role: role, hasExtraKeys: extra}
+			if role == "user" {
+				latestUserIdx = idx
+			}
 			projected = append(projected, row)
 		default:
 			return nil, false
 		}
 	}
-	for i := 0; i < len(raw); {
-		if raw[i].Get("role").String() != "system" {
+	if !hasAnySystem {
+		return projected, len(projected) > 0
+	}
+	if latestUserIdx < 0 {
+		return nil, false
+	}
+	topEffort := ""
+	topEffortParsed := false
+	for idx, m := range metas {
+		if m.role != "system" {
+			if m.hasExtraKeys {
+				return nil, false
+			}
+			continue
+		}
+		if m.effort != "" && idx > latestUserIdx {
+			if !topEffortParsed {
+				var ok bool
+				topEffort, ok = parseClientContextEffort(root.Get("output_config"))
+				if !ok {
+					return nil, false
+				}
+				topEffortParsed = true
+			}
+			if m.effort != topEffort {
+				return nil, false
+			}
+		}
+	}
+	for i := 0; i < len(metas); {
+		if metas[i].role != "system" {
 			i++
 			continue
 		}
 		start := i
 		hasContent := false
-		for i < len(raw) && raw[i].Get("role").String() == "system" {
-			c := raw[i].Get("content")
-			isEmpty := c.IsArray() && len(c.Array()) == 0
-			hasContent = hasContent || !isEmpty
+		for i < len(metas) && metas[i].role == "system" {
+			hasContent = hasContent || !metas[i].isEmpty
 			i++
 		}
 		if hasContent {
-			if start == 0 || raw[start-1].Get("role").String() != "user" || (i < len(raw) && raw[i].Get("role").String() != "assistant") {
+			if start == 0 || metas[start-1].role != "user" || (i < len(metas) && metas[i].role != "assistant") {
 				return nil, false
 			}
-		} else if start > 0 && raw[start-1].Get("role").String() == "assistant" {
+		} else if start > 0 && metas[start-1].role == "assistant" {
 			if prevContent := raw[start-1].Get("content"); prevContent.IsArray() {
 				for _, blk := range prevContent.Array() {
-					if blk.IsObject() && blk.Get("type").String() == "tool_use" {
+					if !blk.IsObject() || hasDuplicateObjectKeys(blk) || hasAmbiguousJSONFields(blk, "type") {
+						return nil, false
+					}
+					if blk.Get("type").String() == "tool_use" {
 						return nil, false
 					}
 				}
@@ -1156,14 +1271,14 @@ func IsOfficialCompactionRequest(body []byte) bool {
 		return false
 	}
 	root := jParseBytes(body)
-	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages") {
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages", "output_config") {
 		return false
 	}
 	messages := root.Get("messages")
 	if !messages.IsArray() {
 		return false
 	}
-	turns, ok := projectConversationTurnsIsomorphic(messages.Array())
+	turns, ok := projectConversationTurnsIsomorphic(root, messages.Array())
 	if !ok || len(turns) == 0 {
 		return false
 	}
