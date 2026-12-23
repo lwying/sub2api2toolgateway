@@ -37,15 +37,15 @@ type catalogLimits struct {
 }
 
 type capabilitySpec struct {
-	SchemaVersion            int                     `json:"schema_version"`
-	CaseFold                 bool                    `json:"case_fold"`
-	StripDateSuffix          bool                    `json:"strip_date_suffix"`
-	StripLongContextSuffixes []string                `json:"strip_long_context_suffixes"`
-	RetiredPrefixes          []string                `json:"retired_prefixes"`
-	DisabledForbiddenEfforts []string                `json:"disabled_forbidden_efforts"`
-	ShortAliases             []string                `json:"short_aliases"`
-	ShortAliasProfile        modelProfile            `json:"short_alias_profile"`
-	ShortAliasProfiles       map[string]modelProfile `json:"short_alias_profiles,omitempty"`
+	SchemaVersion            int                      `json:"schema_version"`
+	CaseFold                 bool                     `json:"case_fold"`
+	StripDateSuffix          bool                     `json:"strip_date_suffix"`
+	StripLongContextSuffixes []string                 `json:"strip_long_context_suffixes"`
+	RetiredPrefixes          []string                 `json:"retired_prefixes"`
+	DisabledForbiddenEfforts []string                 `json:"disabled_forbidden_efforts"`
+	ShortAliases             []string                 `json:"short_aliases"`
+	ShortAliasProfile        modelProfile             `json:"short_alias_profile"`
+	ShortAliasProfiles       map[string]modelProfile  `json:"short_alias_profiles,omitempty"`
 	DottedAliases            map[string]string        `json:"dotted_aliases"`
 	CatalogLimits            map[string]catalogLimits `json:"catalog_limits,omitempty"`
 	Models                   map[string]modelProfile  `json:"models"`

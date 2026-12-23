@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	ClaudeCodeSessionHeader           = "X-Claude-Code-Session-Id"
-	modelNotFoundCooldownTTL          = 5 * time.Minute
-	recentEcosystemTTL                = 2 * time.Hour
-	recentEcosystemMaxEntries         = 4096
-	maxAutoClassifierMessageRows      = 8
+	ClaudeCodeSessionHeader             = "X-Claude-Code-Session-Id"
+	modelNotFoundCooldownTTL            = 5 * time.Minute
+	recentEcosystemTTL                  = 2 * time.Hour
+	recentEcosystemMaxEntries           = 4096
+	maxAutoClassifierMessageRows        = 8
 	officialCompactionDirectivePrefix   = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
 	officialCompactionTaskMarker        = "Your task is to create a detailed summary of the conversation so far"
 	officialCompactionPartialTaskMarker = "Your task is to create a detailed summary of this conversation."
@@ -498,7 +498,8 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 		}
 		return !r.Continuation
 	})
-	r.HistoryForkSeed = r.Continuation && !r.SideRequest && !r.ToolResult && IsValidClosedHistoryForkStart(body)
+	isExplicitSubOrAux := IsExplicitSubScopeHeader(header) || (header != nil && strings.TrimSpace(header.Get("X-Claude-Code-Request-Class")) == "auxiliary")
+	r.HistoryForkSeed = r.Continuation && !r.SideRequest && !r.ToolResult && !isExplicitSubOrAux && IsValidClosedHistoryForkStart(body)
 	return r, nil
 }
 
@@ -516,7 +517,7 @@ func IsValidClosedHistoryForkStart(body []byte) bool {
 		return false
 	}
 	root := jParseBytes(body)
-	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages") {
+	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages", "tools") {
 		return false
 	}
 	msgs := root.Get("messages")
