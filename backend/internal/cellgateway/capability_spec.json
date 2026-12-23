@@ -38,24 +38,27 @@
     "claude-fable-5.2": "claude-fable-5-2",
     "claude-fable-5.1": "claude-fable-5-1"
   },
+  "catalog_limits": {
+    "claude-opus-4-1": {"max_input_tokens": 200000, "max_tokens": 32000}
+  },
   "models": {
-    "claude-opus-5-6": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "forbid_temperature": true, "classifier": true},
-    "claude-opus-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-opus-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-opus-4-8": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-opus-4-7": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-opus-4-6": {"allowed_efforts": ["low", "medium", "high", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-opus-4-5": {"allowed_efforts": ["low", "medium", "high"], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true},
-    "claude-sonnet-5-6": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "forbid_temperature": true, "classifier": true},
-    "claude-sonnet-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "between_tools"], "between_tools_forbidden_efforts": ["xhigh", "max"], "forbid_thinking_display_types": ["between_tools"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-sonnet-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-sonnet-4-5": {"allowed_efforts": [], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true, "classifier": true},
-    "claude-haiku-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-haiku-4-5": {"allowed_efforts": [], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true},
-    "claude-fable-5-2": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-fable-5-1": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-fable-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true},
-    "claude-mythos-5-2": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false},
-    "claude-mythos-preview": {"allowed_efforts": ["low", "medium", "high", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false}
+    "claude-opus-5-6": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "forbid_temperature": true, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-opus-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-opus-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-opus-4-8": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-opus-4-7": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-opus-4-6": {"allowed_efforts": ["low", "medium", "high", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-opus-4-5": {"allowed_efforts": ["low", "medium", "high"], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true, "max_input_tokens": 200000, "max_tokens": 64000},
+    "claude-sonnet-5-6": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "forbid_temperature": true, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-sonnet-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "between_tools"], "between_tools_forbidden_efforts": ["xhigh", "max"], "forbid_thinking_display_types": ["between_tools"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-sonnet-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-sonnet-4-5": {"allowed_efforts": [], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true, "classifier": true, "max_input_tokens": 200000, "max_tokens": 64000},
+    "claude-haiku-5-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-haiku-4-5": {"allowed_efforts": [], "allowed_thinking_types": ["disabled", "enabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": true, "max_input_tokens": 200000, "max_tokens": 64000},
+    "claude-fable-5-2": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-fable-5-1": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-fable-5": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "classifier": true, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-mythos-5-2": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"], "allowed_thinking_types": ["adaptive"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "max_input_tokens": 1000000, "max_tokens": 128000},
+    "claude-mythos-preview": {"allowed_efforts": ["low", "medium", "high", "max"], "allowed_thinking_types": ["adaptive", "disabled"], "forbid_adaptive_budget": true, "allow_enabled_budget": false, "max_input_tokens": 1000000, "max_tokens": 128000}
   }
 }

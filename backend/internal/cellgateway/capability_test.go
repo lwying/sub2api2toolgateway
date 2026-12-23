@@ -238,3 +238,37 @@ func TestValidateRequest_StrictSemanticOuterOptionSyntaxAndCaseParity(t *testing
 		})
 	}
 }
+
+func TestDPRT01CatalogTokenLimitsAndAdmissionIsolation(t *testing.T) {
+	cases := []struct {
+		model     string
+		wantInput int
+		wantMax   int
+		wantOK    bool
+	}{
+		{"claude-opus-5-6", 1000000, 128000, true},
+		{"claude-sonnet-5-5", 1000000, 128000, true},
+		{"claude-haiku-5-5", 1000000, 128000, true},
+		{"claude-opus-4-6", 1000000, 128000, true},
+		{"claude-opus-4-7", 1000000, 128000, true},
+		{"claude-opus-4-8", 1000000, 128000, true},
+		{"claude-fable-5-2", 1000000, 128000, true},
+		{"claude-mythos-5-2", 1000000, 128000, true},
+		{"claude-haiku-4-5-20251001", 200000, 64000, true},
+		{"claude-sonnet-4-5-20250929", 200000, 64000, true},
+		{"claude-opus-4-5-20251101", 200000, 64000, true},
+		{"claude-opus-4-1", 200000, 32000, true},
+		{"claude-opus-4-1-20250805", 200000, 32000, true},
+		{"gpt-5.4", 0, 0, false},
+		{"unknown-custom-model", 0, 0, false},
+	}
+	for _, tc := range cases {
+		gotIn, gotMax, ok := CatalogTokenLimits(tc.model)
+		require.Equal(t, tc.wantOK, ok, "model=%s", tc.model)
+		require.Equal(t, tc.wantInput, gotIn, "model=%s", tc.model)
+		require.Equal(t, tc.wantMax, gotMax, "model=%s", tc.model)
+	}
+
+	_, inModels := capSpec.Models["claude-opus-4-1"]
+	require.False(t, inModels, "claude-opus-4-1 must remain isolated in catalog_limits, not executable models")
+}

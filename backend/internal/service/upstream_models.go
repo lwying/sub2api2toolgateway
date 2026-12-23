@@ -1227,16 +1227,26 @@ func builtInClaudeUpstreamModelMetadata(modelID string) UpstreamModelMetadata {
 	contextWindow := int64(200000)
 	maxContextWindow := int64(200000)
 	maxOutputTokens := int64(64000)
-	lower := strings.ToLower(canonical)
-	switch {
-	case isBuiltInClaude1MModel(lower):
-		contextWindow = 1000000
-		maxContextWindow = 1000000
-		maxOutputTokens = 128000
-	case strings.Contains(lower, "opus-4-1"):
-		contextWindow = 200000
-		maxContextWindow = 200000
-		maxOutputTokens = 32000
+	if maxIn, maxOut, ok := cellgateway.CatalogTokenLimits(trimmed); ok {
+		if maxIn > 0 {
+			contextWindow = int64(maxIn)
+			maxContextWindow = int64(maxIn)
+		}
+		if maxOut > 0 {
+			maxOutputTokens = int64(maxOut)
+		}
+	} else {
+		lower := strings.ToLower(canonical)
+		switch {
+		case isBuiltInClaude1MModel(lower):
+			contextWindow = 1000000
+			maxContextWindow = 1000000
+			maxOutputTokens = 128000
+		case strings.Contains(lower, "opus-4-1"):
+			contextWindow = 200000
+			maxContextWindow = 200000
+			maxOutputTokens = 32000
+		}
 	}
 	return UpstreamModelMetadata{
 		ID:                       trimmed,

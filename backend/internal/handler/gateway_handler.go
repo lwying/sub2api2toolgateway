@@ -1621,7 +1621,7 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	writeModelsListResponse(c, filterDefaultModels(claude.DefaultModels, filter, func(m claude.Model) string { return m.ID }))
+	writeModelsListResponse(c, populateClaudeModelsLimits(filterDefaultModels(claude.DefaultModels, filter, func(m claude.Model) string { return m.ID })))
 }
 
 // Keep platform metadata intact and leave the shared default catalog untouched.
@@ -1779,17 +1779,33 @@ func writeModelsList(c *gin.Context, platform string, modelIDs []string) {
 	models := make([]claude.Model, 0, len(modelIDs))
 	for _, modelID := range modelIDs {
 		if model, ok := claudeDefaultsByID[modelID]; ok {
-			models = append(models, model)
+			models = append(models, populateClaudeModelLimits(model))
 			continue
 		}
-		models = append(models, claude.Model{
+		models = append(models, populateClaudeModelLimits(claude.Model{
 			ID:          modelID,
 			Type:        "model",
 			DisplayName: modelID,
 			CreatedAt:   "2024-01-01T00:00:00Z",
-		})
+		}))
 	}
 	writeModelsListResponse(c, models)
+}
+
+func populateClaudeModelLimits(model claude.Model) claude.Model {
+	if maxInput, maxOut, ok := cellgateway.CatalogTokenLimits(model.ID); ok {
+		model.MaxInputTokens = maxInput
+		model.MaxTokens = maxOut
+	}
+	return model
+}
+
+func populateClaudeModelsLimits(models []claude.Model) []claude.Model {
+	out := make([]claude.Model, len(models))
+	for i, model := range models {
+		out[i] = populateClaudeModelLimits(model)
+	}
+	return out
 }
 
 func writeAllowlistedModelsList(c *gin.Context, platform string, modelIDs []string) {

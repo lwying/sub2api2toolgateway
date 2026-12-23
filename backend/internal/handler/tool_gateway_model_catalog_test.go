@@ -852,3 +852,144 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 		}
 	})
 }
+
+func TestDPRT01ToolGatewayModelsMetadataAndSingleModelParity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	callRawList := func(t *testing.T, h *GatewayHandler, group *service.Group) map[string]map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+		h.Models(c)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var payload struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		out := make(map[string]map[string]any, len(payload.Data))
+		for _, item := range payload.Data {
+			id, _ := item["id"].(string)
+			require.False(t, strings.HasSuffix(strings.ToLower(id), "[1m]"),
+				"ToolGateway GET /v1/models must not emit synthetic [1m] variant: %q", id)
+			out[id] = item
+		}
+		return out
+	}
+
+	callRawSingle := func(t *testing.T, h *GatewayHandler, group *service.Group, modelID string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Params = gin.Params{{Key: "model", Value: modelID}}
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models/"+modelID, nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+		h.Models(c)
+		return rec
+	}
+
+	assertItemLimits := func(t *testing.T, item map[string]any, wantIn, wantOut int) {
+		t.Helper()
+		require.NotNil(t, item, "expected model item to be present")
+		require.Contains(t, item, "max_input_tokens")
+		require.Contains(t, item, "max_tokens")
+		require.Equal(t, float64(wantIn), item["max_input_tokens"])
+		require.Equal(t, float64(wantOut), item["max_tokens"])
+	}
+
+	tiers := []struct {
+		name  string
+		extra map[string]any
+		check map[string][2]int
+	}{
+		{
+			name:  "pro",
+			extra: map[string]any{"auth_mode": "login", "subscription_type": "pro"},
+			check: map[string][2]int{
+				"claude-opus-5-6":   {1000000, 128000},
+				"claude-sonnet-5-5": {1000000, 128000},
+				"claude-haiku-5-5":  {1000000, 128000},
+				"claude-opus-4-6":   {1000000, 128000},
+			},
+		},
+		{
+			name:  "max",
+			extra: map[string]any{"auth_mode": "login", "subscription_type": "max"},
+			check: map[string][2]int{
+				"claude-opus-5-6":  {1000000, 128000},
+				"claude-fable-5-2": {1000000, 128000},
+				"claude-fable-5-1": {1000000, 128000},
+				"claude-haiku-5-5": {1000000, 128000},
+			},
+		},
+		{
+			name:  "env",
+			extra: map[string]any{"auth_mode": "env"},
+			check: map[string][2]int{
+				"claude-opus-5-6":            {1000000, 128000},
+				"claude-mythos-5-2":          {1000000, 128000},
+				"claude-haiku-4-5-20251001":  {200000, 64000},
+				"claude-sonnet-4-5-20250929": {200000, 64000},
+				"claude-opus-4-5-20251101":   {200000, 64000},
+			},
+		},
+	}
+
+	for idx, tier := range tiers {
+		t.Run("tier_"+tier.name, func(t *testing.T) {
+			groupID := int64(9700 + idx)
+			cell := newToolGatewayAccountForCatalogTest(int64(9710+idx), 1, tier.extra, nil, groupID)
+			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+				byGroup: map[int64][]service.Account{groupID: {cell}},
+			})
+			group := &service.Group{ID: groupID, Platform: service.PlatformAnthropic}
+			byID := callRawList(t, h, group)
+			for modelID, limits := range tier.check {
+				assertItemLimits(t, byID[modelID], limits[0], limits[1])
+
+				singleRec := callRawSingle(t, h, group, modelID)
+				require.Equal(t, http.StatusOK, singleRec.Code, singleRec.Body.String())
+				var singleItem map[string]any
+				require.NoError(t, json.Unmarshal(singleRec.Body.Bytes(), &singleItem))
+				require.Equal(t, modelID, singleItem["id"])
+				assertItemLimits(t, singleItem, limits[0], limits[1])
+			}
+		})
+	}
+
+	t.Run("legacy opus-4-1 gets 200k/32k and non-claude composite entries omit claude limits", func(t *testing.T) {
+		const groupID int64 = 9720
+		legacyCell := newToolGatewayAccountForCatalogTest(9721, 1, map[string]any{
+			"auth_mode": "env",
+		}, map[string]any{
+			"claude-opus-4-1-20250805": "claude-opus-4-1-20250805",
+			"claude-opus-5-6":          "claude-opus-5-6",
+		}, groupID)
+		openAI := service.Account{
+			ID:          9722,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Credentials: map[string]any{"model_mapping": map[string]any{"gpt-5.4": "gpt-5.4"}},
+		}
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {legacyCell, openAI}},
+		})
+		group := &service.Group{ID: groupID, Platform: service.PlatformComposite}
+		byID := callRawList(t, h, group)
+		assertItemLimits(t, byID["claude-opus-4-1-20250805"], 200000, 32000)
+		assertItemLimits(t, byID["claude-opus-5-6"], 1000000, 128000)
+		require.NotNil(t, byID["gpt-5.4"])
+		require.NotContains(t, byID["gpt-5.4"], "max_input_tokens")
+		require.NotContains(t, byID["gpt-5.4"], "max_tokens")
+	})
+
+	t.Run("GET /api/oauth/usage stays 404 on gateway router", func(t *testing.T) {
+		r := gin.New()
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/oauth/usage", nil))
+		require.Equal(t, http.StatusNotFound, rec.Code)
+	})
+}

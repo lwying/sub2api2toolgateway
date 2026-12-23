@@ -13,7 +13,7 @@ import (
 
 // CapabilitySpecSHA256 pins the exact SHA-256 digest of capability_spec.json,
 // byte-identical to agent-cli/internal/modelprofile/capability_spec.json.
-const CapabilitySpecSHA256 = "1ec6a83c20fe05a009f763360a659561bae954d7ce051f2079a67893012ed42d"
+const CapabilitySpecSHA256 = "072d97b52f850d204791f763815aea560fb920273a5ea2329e3a05dffe36f9f1"
 
 //go:embed capability_spec.json
 var capabilitySpecJSON []byte
@@ -27,6 +27,13 @@ type modelProfile struct {
 	AllowEnabledBudget           bool     `json:"allow_enabled_budget"`
 	ForbidTemperature            bool     `json:"forbid_temperature,omitempty"`
 	Classifier                   bool     `json:"classifier,omitempty"`
+	MaxInputTokens               int      `json:"max_input_tokens,omitempty"`
+	MaxTokens                    int      `json:"max_tokens,omitempty"`
+}
+
+type catalogLimits struct {
+	MaxInputTokens int `json:"max_input_tokens,omitempty"`
+	MaxTokens      int `json:"max_tokens,omitempty"`
 }
 
 type capabilitySpec struct {
@@ -39,8 +46,9 @@ type capabilitySpec struct {
 	ShortAliases             []string                `json:"short_aliases"`
 	ShortAliasProfile        modelProfile            `json:"short_alias_profile"`
 	ShortAliasProfiles       map[string]modelProfile `json:"short_alias_profiles,omitempty"`
-	DottedAliases            map[string]string       `json:"dotted_aliases"`
-	Models                   map[string]modelProfile `json:"models"`
+	DottedAliases            map[string]string        `json:"dotted_aliases"`
+	CatalogLimits            map[string]catalogLimits `json:"catalog_limits,omitempty"`
+	Models                   map[string]modelProfile  `json:"models"`
 }
 
 var (
@@ -132,6 +140,24 @@ func NormalizeCapabilityModel(model string) string {
 	id = stripDateSuffix(id)
 	id = NormalizeDottedModelAlias(id)
 	return id
+}
+
+// CatalogTokenLimits returns the read-only context window (max_input_tokens)
+// and max output token (max_tokens) metadata for model from the shared
+// capability spec. Display-only legacy models (such as claude-opus-4-1) live in
+// catalog_limits so executable Cell model admission stays unchanged.
+func CatalogTokenLimits(model string) (maxInputTokens, maxTokens int, ok bool) {
+	norm := NormalizeCapabilityModel(model)
+	if norm == "" {
+		return 0, 0, false
+	}
+	if profile, exists := capSpec.Models[norm]; exists && (profile.MaxInputTokens > 0 || profile.MaxTokens > 0) {
+		return profile.MaxInputTokens, profile.MaxTokens, true
+	}
+	if limits, exists := capSpec.CatalogLimits[norm]; exists && (limits.MaxInputTokens > 0 || limits.MaxTokens > 0) {
+		return limits.MaxInputTokens, limits.MaxTokens, true
+	}
+	return 0, 0, false
 }
 
 // ValidateRequest performs a strictly read-only capability and model retirement
