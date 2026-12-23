@@ -179,6 +179,20 @@ func TestCellRetainAndToolWaitRefreshUpdatedAt(t *testing.T) {
 		require.NoError(t, (&cellPinStore{db: db}).ToolWait(t.Context(), p))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+
+	t.Run("MarkTerminalKeepPost preserves post row and sets terminal_seen=true tool_wait=false", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("UPDATE tool_gateway_run_holds h\\s+SET terminal_seen=true, tool_wait=false, updated_at=now\\(\\)\\s+FROM tool_gateway_run_posts t").
+			WithArgs(p.Account, p.Target[:], p.Key.Group, p.Key.User, session[:], p.Fence).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		require.NoError(t, (&cellPinStore{db: db}).MarkTerminalKeepPost(t.Context(), p))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestCellPruneReclaimsStaleRunHolds(t *testing.T) {

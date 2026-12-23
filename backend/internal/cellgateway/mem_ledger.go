@@ -772,6 +772,9 @@ func (m *MemCellLedgerAdapter) SelectAndLease(
 		SettleParentToolWait: func(_ context.Context, p CellPost) error {
 			return m.completeCompactionSettledParent(p)
 		},
+		MarkTerminalKeepPost: func(_ context.Context, p CellPost) error {
+			return m.markTerminalKeepPost(p)
+		},
 	}
 	return DriveThreeStageLease(ctx, post, acc, ops, fn)
 }
@@ -1034,6 +1037,25 @@ func (m *MemCellLedgerAdapter) completeCompactionSettledParent(p CellPost) error
 		if !hasRemainingPosts {
 			delete(m.holds, hKey)
 		}
+	}
+	return nil
+}
+
+func (m *MemCellLedgerAdapter) markTerminalKeepPost(p CellPost) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	d := sha256.Sum256([]byte(p.Key.ID))
+	h, hasHold := m.holds[memHoldKey(p.Account, d)]
+	postRow, hasPost := m.posts[p.Fence]
+	if !hasHold || !hasPost || h.Target != p.Target || h.GroupID != p.Key.Group || h.UserID != p.Key.User || postRow.AccountID != h.AccountID || postRow.SessionDigest != h.SessionDigest {
+		return nil
+	}
+	// Keep m.posts[p.Fence] intact for 5m cellTerminalHoldTTL physical slot protection.
+	if h.Fence == p.Fence && h.AcceptedOrder == postRow.Ordinal {
+		h.TerminalSeen = true
+		h.ToolWait = false
+		h.UpdatedAt = now
 	}
 	return nil
 }

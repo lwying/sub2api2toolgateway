@@ -268,6 +268,33 @@ func (s *cellPinStore) Finish(ctx context.Context, p service.CellPost, rejected 
 func (s *cellPinStore) SettleParentToolWait(ctx context.Context, p service.CellPost) error {
 	return s.completePost(ctx, p, false, false, false, true)
 }
+
+// MarkTerminalKeepPost implements the Plan A zero-migration short fence:
+// keeps the tool_gateway_run_posts row intact so physical Cell concurrency
+// remains protected by cellTerminalHoldTTL (5m), while marking terminal_seen=true
+// and tool_wait=false so active views (NOT terminal_seen) recover immediately.
+func (s *cellPinStore) MarkTerminalKeepPost(ctx context.Context, p service.CellPost) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	d := sha256.Sum256([]byte(p.Key.ID))
+	if err = lockCellSession(ctx, tx, d); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE tool_gateway_run_holds h
+		SET terminal_seen=true, tool_wait=false, updated_at=now()
+		FROM tool_gateway_run_posts t
+		WHERE h.account_id=$1 AND h.target_digest=$2 AND h.group_id=$3 AND h.user_id=$4 AND h.session_digest=$5
+		  AND t.account_id=h.account_id AND t.session_digest=h.session_digest
+		  AND t.fence=$6 AND h.fence=$6 AND h.accepted_order=t.ordinal`,
+		p.Account, p.Target[:], p.Key.Group, p.Key.User, d[:], p.Fence)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 func (s *cellPinStore) completePost(ctx context.Context, p service.CellPost, terminal, waiting, touchHold, settleParent bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

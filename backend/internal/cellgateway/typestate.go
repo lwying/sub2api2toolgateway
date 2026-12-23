@@ -39,6 +39,7 @@ type SegmentBackendOps struct {
 	CompleteToolWait     func(ctx context.Context, post CellPost) error
 	Retain               func(ctx context.Context, post CellPost) error
 	SettleParentToolWait func(ctx context.Context, post CellPost) error
+	MarkTerminalKeepPost func(ctx context.Context, post CellPost) error
 }
 
 type segmentState struct {
@@ -371,6 +372,42 @@ func (a *AcceptedSegment) RetainActiveHold(ctx context.Context) (LeaseDispositio
 
 	if retainFn != nil {
 		if err := retainFn(settleCtx, post); err != nil {
+			return leaseSettled{}, err
+		}
+	}
+	return leaseSettled{}, nil
+}
+
+// MarkDisconnectFenced implements Plan A zero-migration fallback for verified
+// zero-delivery disconnects when the Cell cannot confirm immediate abort (e.g.
+// legacy 404/405, abort timeout, or 90s drain timeout): it retains the
+// tool_gateway_run_posts row so physical concurrency remains protected by the
+// 5-minute cellTerminalHoldTTL prune window, while setting terminal_seen=true
+// and tool_wait=false so active admin views recover immediately.
+func (a *AcceptedSegment) MarkDisconnectFenced(ctx context.Context) (LeaseDisposition, error) {
+	a.st.mu.Lock()
+	if a.st.stage != stageAccepted {
+		a.st.mu.Unlock()
+		return nil, errors.New("cellgateway: MarkDisconnectFenced requires active AcceptedSegment")
+	}
+	a.st.stage = stageSettled
+	post := a.st.post
+	markFn := a.st.ops.MarkTerminalKeepPost
+	retainFn := a.st.ops.Retain
+	settleCtx, cancel := a.st.detachedContext(ctx)
+	a.st.mu.Unlock()
+	defer cancel()
+
+	if post.SubScope && !post.CreatedHold {
+		if retainFn != nil {
+			if err := retainFn(settleCtx, post); err != nil {
+				return leaseSettled{}, err
+			}
+		}
+		return leaseSettled{}, nil
+	}
+	if markFn != nil {
+		if err := markFn(settleCtx, post); err != nil {
 			return leaseSettled{}, err
 		}
 	}

@@ -744,8 +744,10 @@ func (g *Gateway) executeMessagesOnLease(
 
 	outcome := strings.TrimSpace(resp.Header.Get(SegmentOutcomeHeader))
 	turnTerminal := strings.TrimSpace(resp.Header.Get(TurnTerminalHeader)) == "true"
+	headerCancelToken := strings.TrimSpace(resp.Header.Get(RunCancelTokenHeader))
 	resp.Header.Del(SegmentOutcomeHeader)
 	resp.Header.Del(TurnTerminalHeader)
+	resp.Header.Del(RunCancelTokenHeader)
 
 	stateless := post.New && post.SideRequest
 
@@ -956,6 +958,12 @@ func (g *Gateway) executeMessagesOnLease(
 	subScopeTurnTerminal := post.SubScope && (turnTerminal || sinkOut.agwTurnTerminal)
 	compactionSettledParent := sinkOut.compactionSettledParent ||
 		strings.EqualFold(strings.TrimSpace(resp.Header.Get(CompactionSettledParentHeader)), "true")
+	cancelToken := strings.TrimSpace(sinkOut.runCancelToken)
+	if cancelToken == "" {
+		cancelToken = headerCancelToken
+	}
+	zeroDeliveryToolWait := relayErr == nil && sinkOut.toolWait && sinkOut.clientDisconnect && !sinkOut.toolUseDeliveredToClient
+	zeroDeliveryDrainTimeout := relayErr != nil && (sinkOut.clientDisconnect || clientCanceled()) && !sinkOut.toolUseDeliveredToClient && cellCtx.Err() != nil
 
 	var disposition LeaseDisposition
 	switch {
@@ -969,6 +977,26 @@ func (g *Gateway) executeMessagesOnLease(
 		d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
 		if tErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", account.ID)
+		}
+		disposition = d
+	case zeroDeliveryToolWait:
+		if cancelToken != "" && g.tryDisconnectAbort(req, account, post, syntheticSession, cancelToken) {
+			d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
+			if tErr != nil {
+				slog.Warn("cell_disconnect_abort_hold_release_failed", "account_id", account.ID)
+			}
+			disposition = d
+		} else {
+			d, fErr := accSeg.MarkDisconnectFenced(cellCtx)
+			if fErr != nil {
+				slog.Warn("cell_disconnect_short_fence_failed", "account_id", account.ID)
+			}
+			disposition = d
+		}
+	case zeroDeliveryDrainTimeout:
+		d, fErr := accSeg.MarkDisconnectFenced(context.Background())
+		if fErr != nil {
+			slog.Warn("cell_disconnect_drain_short_fence_failed", "account_id", account.ID)
 		}
 		disposition = d
 	case relayErr == nil && sinkOut.toolWait:
@@ -1005,6 +1033,81 @@ func (g *Gateway) executeMessagesOnLease(
 		return disposition, receipt, false, context.Canceled
 	}
 	return disposition, receipt, sinkOut.wroteToClient, relayErr
+}
+
+const disconnectAbortTimeout = 3 * time.Second
+
+// tryDisconnectAbort asks the Cell to cleanly abort a zero-delivery tool_use
+// batch using its opaque cancel token. Any 404/405/non-200/timeout silently
+// degrades without invoking OnUpstreamError or tripping account cooldowns.
+func (g *Gateway) tryDisconnectAbort(
+	req SegmentRequest,
+	account *CellAccount,
+	post CellPost,
+	syntheticSession bool,
+	cancelToken string,
+) bool {
+	if account == nil || cancelToken == "" {
+		return false
+	}
+	origin, err := account.CellOrigin()
+	if err != nil {
+		return false
+	}
+	key, err := account.ResolveCellAPIKey(g.cfg)
+	if err != nil {
+		return false
+	}
+	payload, err := json.Marshal(struct {
+		CancelToken string `json:"cancel_token"`
+		OperationID string `json:"operation_id"`
+	}{
+		CancelToken: cancelToken,
+		OperationID: post.Fence,
+	})
+	if err != nil {
+		return false
+	}
+	abortCtx, cancel := context.WithTimeout(context.Background(), disconnectAbortTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(abortCtx, http.MethodPost, origin+"/v1/messages/disconnect_abort", bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	httpReq.Header = make(http.Header, 6)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Api-Key", key)
+	if post.Key.ID != "" {
+		httpReq.Header.Set(ClaudeCodeSessionHeader, post.Key.ID)
+	}
+	if req.Header != nil {
+		for _, h := range []string{"X-Claude-Code-Agent-Id", "X-AGW-Branch"} {
+			for _, v := range req.Header.Values(h) {
+				httpReq.Header.Add(h, v)
+			}
+		}
+	}
+	_ = syntheticSession
+
+	var resp *http.Response
+	if req.Hooks.DoIngress != nil {
+		resp, err = req.Hooks.DoIngress(abortCtx, account, httpReq)
+	} else if tr, ok := g.transport.(interface {
+		DoIngress(ctx context.Context, req *http.Request) (*http.Response, error)
+	}); ok {
+		resp, err = tr.DoIngress(abortCtx, httpReq)
+	} else {
+		resp, err = http.DefaultClient.Do(httpReq)
+	}
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode == http.StatusOK
 }
 
 func (g *Gateway) buildIngressHTTPRequest(

@@ -27,6 +27,9 @@ const (
 	CompactionSettledParentHeader    = "X-AGW-Compaction-Settled-Parent"
 	compactionSettledParentSSEPrefix = ": agw-compaction-settled-parent "
 	compactionSettledParentSSEBare   = ": agw-compaction-settled-parent"
+	RunCancelTokenHeader             = "X-AGW-Run-Cancel-Token"
+	runCancelTokenSSEPrefix          = ": agw-run-cancel-token "
+	runCancelTokenSSEBare            = ": agw-run-cancel-token"
 	SegmentOutcomeHeader             = "X-AGW-Segment-Outcome"
 	TurnTerminalHeader               = "X-AGW-Turn-Terminal"
 	IngressAuthRefusedHeader         = "X-AGW-Ingress-Auth-Refused"
@@ -918,18 +921,20 @@ func newBoundedSSESplit(cfg *config.Config, maxLineSize int) bufio.SplitFunc {
 }
 
 type segmentSinkOutcome struct {
-	usage                   BillingUsage
-	hasBillableUsage        bool
-	firstTokenMs            *int
-	clientDisconnect        bool
-	wroteToClient           bool
-	turnTerminal            bool
-	agwTurnTerminal         bool
-	compactionSettledParent bool
-	toolWait                bool
-	streamErrorWritten      bool
-	streamModelNotFound     bool
-	observer                responseObserver
+	usage                    BillingUsage
+	hasBillableUsage         bool
+	firstTokenMs             *int
+	clientDisconnect         bool
+	wroteToClient            bool
+	toolUseDeliveredToClient bool
+	runCancelToken           string
+	turnTerminal             bool
+	agwTurnTerminal          bool
+	compactionSettledParent  bool
+	toolWait                 bool
+	streamErrorWritten       bool
+	streamModelNotFound      bool
+	observer                 responseObserver
 }
 
 func (g *Gateway) relayNonStreamingResponse(
@@ -1011,7 +1016,15 @@ func (g *Gateway) relayNonStreamingResponse(
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		writeJSONBytes(req.Response, resp.StatusCode, contentType, body)
+		req.Response.Header().Set("Content-Type", contentType)
+		req.Response.WriteHeader(resp.StatusCode)
+		n, wErr := req.Response.Write(body)
+		if n > 0 {
+			out.toolUseDeliveredToClient = true
+		}
+		if wErr != nil {
+			out.clientDisconnect = true
+		}
 		out.wroteToClient = true
 	}
 	return out, nil
@@ -1156,6 +1169,7 @@ func (g *Gateway) relayStreamingResponse(
 	}
 
 	inPartialEvent := false
+	inToolUseBlockStartEvent := false
 	userAgent := ""
 	if req.Header != nil {
 		userAgent = req.Header.Get("User-Agent")
@@ -1255,6 +1269,16 @@ func (g *Gateway) relayStreamingResponse(
 				skipBlankAfterAGWComment = true
 				continue
 			}
+			if after, hasPrefix := strings.CutPrefix(line, runCancelTokenSSEPrefix); hasPrefix {
+				out.runCancelToken = strings.TrimSpace(after)
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if line == runCancelTokenSSEBare {
+				out.runCancelToken = ""
+				skipBlankAfterAGWComment = true
+				continue
+			}
 			if strings.HasPrefix(line, ": agw-") {
 				skipBlankAfterAGWComment = true
 				continue
@@ -1269,6 +1293,10 @@ func (g *Gateway) relayStreamingResponse(
 				trimmed := strings.TrimSpace(data)
 				out.observer.ObserveAnthropic([]byte(trimmed))
 				switch jGet(trimmed, "type").String() {
+				case "content_block_start":
+					if jGet(trimmed, "content_block.type").String() == "tool_use" {
+						inToolUseBlockStartEvent = true
+					}
 				case "message_start":
 					if strings.EqualFold(strings.TrimSpace(jGet(trimmed, "message.stop_reason").String()), "refusal") && req.Hooks.OnResponsePayload != nil {
 						uCopy := accUsage.BillingUsage
@@ -1377,7 +1405,11 @@ func (g *Gateway) relayStreamingResponse(
 				clientDisconnected = true
 			}
 			if !clientDisconnected && w != nil {
-				if _, err := io.WriteString(w, line); err != nil {
+				n, err := io.WriteString(w, line)
+				if inToolUseBlockStartEvent && n > 0 {
+					out.toolUseDeliveredToClient = true
+				}
+				if err != nil {
 					clientDisconnected = true
 				} else if _, err := io.WriteString(w, "\n"); err != nil {
 					clientDisconnected = true
@@ -1386,9 +1418,12 @@ func (g *Gateway) relayStreamingResponse(
 					lastDataAt = time.Now()
 					resetKeepaliveTimer()
 					inPartialEvent = false
+					inToolUseBlockStartEvent = false
 				} else {
 					inPartialEvent = true
 				}
+			} else if line == "" {
+				inToolUseBlockStartEvent = false
 			}
 
 		case <-intervalCh:
