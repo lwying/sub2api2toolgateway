@@ -271,4 +271,12 @@ func TestDPRT01CatalogTokenLimitsAndAdmissionIsolation(t *testing.T) {
 
 	_, inModels := capSpec.Models["claude-opus-4-1"]
 	require.False(t, inModels, "claude-opus-4-1 must remain isolated in catalog_limits, not executable models")
+
+	// Retired model prefixes must ALWAYS be rejected by CatalogTokenLimits (parity with agent-cli/internal/modelprofile).
+	capSpec.CatalogLimits["claude-sonnet-4-6"] = catalogLimits{MaxInputTokens: 200000, MaxTokens: 64000}
+	defer delete(capSpec.CatalogLimits, "claude-sonnet-4-6")
+	gotIn, gotMax, ok := CatalogTokenLimits("claude-sonnet-4-6-20260101")
+	require.False(t, ok, "retired model must never return catalog token limits")
+	require.Equal(t, 0, gotIn)
+	require.Equal(t, 0, gotMax)
 }

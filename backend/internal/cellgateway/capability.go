@@ -147,6 +147,9 @@ func NormalizeCapabilityModel(model string) string {
 // capability spec. Display-only legacy models (such as claude-opus-4-1) live in
 // catalog_limits so executable Cell model admission stays unchanged.
 func CatalogTokenLimits(model string) (maxInputTokens, maxTokens int, ok bool) {
+	if IsRetiredModel(model) {
+		return 0, 0, false
+	}
 	norm := NormalizeCapabilityModel(model)
 	if norm == "" {
 		return 0, 0, false
