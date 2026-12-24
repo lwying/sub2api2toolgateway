@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"golang.org/x/net/http/httpguts"
 )
@@ -28,16 +29,24 @@ func UpstreamRequestIDHeaderName(account *Account) string {
 }
 
 // UpstreamRequestIDFromHeaders 从直接上游的响应头解析请求标识。
-// 只读账户指定的头；账户未指定头名时恒为空串。
+// 优先读账户显式指定的头；对未显式指定头名的 ToolGateway Cell 账户，默认优先取
+// X-AGW-Operation-Id 并回退 x-request-id，与 ops_error_logs.upstream_request_id 对齐；
+// 其余账户未指定头名时恒为空串。
 func UpstreamRequestIDFromHeaders(account *Account, h http.Header) string {
 	if len(h) == 0 {
 		return ""
 	}
 	name := UpstreamRequestIDHeaderName(account)
-	if name == "" {
-		return ""
+	if name != "" {
+		return strings.TrimSpace(h.Get(name))
 	}
-	return strings.TrimSpace(h.Get(name))
+	if account != nil && account.IsToolGateway() {
+		if opID := strings.TrimSpace(h.Get(cellgateway.OperationIDHeader)); opID != "" {
+			return opID
+		}
+		return strings.TrimSpace(h.Get("x-request-id"))
+	}
+	return ""
 }
 
 // usageUpstreamRequestIDPtr 生成落库到 usage_logs.upstream_request_id 的值。

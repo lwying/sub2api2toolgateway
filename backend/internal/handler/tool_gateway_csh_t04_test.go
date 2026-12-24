@@ -106,32 +106,19 @@ func build39ToolsJSON() string {
 func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T) {
 	const countReqBody = `{"model":"claude-sonnet-5-5","system":[{"type":"text","text":"You are a helpful coding assistant."}],"messages":[{"role":"user","content":"Estimate the input tokens for this conversation."}]}`
 
-	t.Run("login mode 503 and 404 return 200 local estimate with zero ops error and clean provisional hold", func(t *testing.T) {
+	t.Run("login mode short-circuits locally before ingress with zero ops error and zero run holds", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			authMode string
-			status   int
 		}{
-			{"login 503", "login", http.StatusServiceUnavailable},
-			{"login 404", "login", http.StatusNotFound},
-			{"default subscription empty auth_mode 503", "", http.StatusServiceUnavailable},
-			{"default subscription empty auth_mode 404", "", http.StatusNotFound},
+			{"login auth_mode", "login"},
+			{"default subscription empty auth_mode", ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				calls := 0
 				f := cellGateway(t, func(r *http.Request) (*http.Response, error) {
 					calls++
-					require.Equal(t, "/v1/messages/count_tokens", r.URL.Path)
-					return &http.Response{
-						StatusCode: tc.status,
-						Header: http.Header{
-							"Content-Type":       {"application/json"},
-							"Retry-After":        {"7"},
-							"X-Should-Retry":     {"true"},
-							"X-Agw-Operation-Id": {"op-ct-fallback"},
-						},
-						Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"api_error","message":"count_tokens_disabled"}}`)),
-					}, nil
+					return nil, fmt.Errorf("unexpected ingress call %s for login count_tokens", r.URL.Path)
 				})
 				if tc.authMode != "" {
 					f.account.Extra["auth_mode"] = tc.authMode
@@ -153,7 +140,7 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 
 				f.handler.CountTokens(c)
 
-				require.Equal(t, 1, calls)
+				require.Equal(t, 0, calls, "RBO-T04: subscription login count_tokens must short-circuit locally without dialing Node Ingress")
 				require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 				var resp struct {
 					InputTokens int `json:"input_tokens"`
@@ -162,11 +149,11 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 				require.Greater(t, resp.InputTokens, 0, "local estimate must return positive input_tokens")
 				require.Empty(t, w.Header().Get("Retry-After"))
 				require.Empty(t, w.Header().Get("X-Should-Retry"))
-				require.Empty(t, c.GetString("ops_upstream_error_message"), "local fallback must not record ops upstream error")
-				require.Equal(t, 0, c.GetInt("ops_upstream_error_status_code"), "local fallback must not record ops upstream status")
-				require.Zero(t, f.ledger.TotalBindings(), "count_tokens fallback must not create 30d sticky binding")
-				require.Zero(t, f.ledger.TotalActivePosts(), "provisional run_posts must be cleaned up")
-				require.Zero(t, f.ledger.TotalActiveHolds(), "provisional run_holds must be cleaned up")
+				require.Empty(t, c.GetString("ops_upstream_error_message"), "local short-circuit must not record ops upstream error")
+				require.Equal(t, 0, c.GetInt("ops_upstream_error_status_code"), "local short-circuit must not record ops upstream status")
+				require.Zero(t, f.ledger.TotalBindings(), "count_tokens short-circuit must not create 30d sticky binding")
+				require.Zero(t, f.ledger.TotalActivePosts(), "short-circuit must not create run_posts")
+				require.Zero(t, f.ledger.TotalActiveHolds(), "short-circuit must not create run_holds")
 			})
 		}
 	})
@@ -194,8 +181,8 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 		require.Equal(t, "true", w.Header().Get("X-Should-Retry"))
 	})
 
-	t.Run("login mode 401 cell_key refusal and 400 validation error never fall back locally", func(t *testing.T) {
-		t.Run("401 cell_key refusal", func(t *testing.T) {
+	t.Run("401 cell_key refusal on env mode and 400 validation errors never fall back locally", func(t *testing.T) {
+		t.Run("env mode 401 cell_key refusal", func(t *testing.T) {
 			f := cellGateway(t, func(*http.Request) (*http.Response, error) {
 				hdr := make(http.Header)
 				hdr.Set("Content-Type", "application/json")
@@ -206,7 +193,7 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 					Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"authentication_error","message":"bad key"}}`)),
 				}, nil
 			})
-			f.account.Extra["auth_mode"] = "login"
+			f.account.Extra["auth_mode"] = "env"
 			f.syncAccount()
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
@@ -221,7 +208,7 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 			require.Equal(t, "cell_route_unavailable", c.GetString(service.OpsUpstreamErrorMessageKey))
 		})
 
-		t.Run("400 invalid_request_error", func(t *testing.T) {
+		t.Run("env mode 400 invalid_request_error from ingress", func(t *testing.T) {
 			const payload = `{"type":"error","error":{"type":"invalid_request_error","message":"bad messages"}}`
 			f := cellGateway(t, func(*http.Request) (*http.Response, error) {
 				return &http.Response{
@@ -230,10 +217,23 @@ func TestToolGatewayCountTokensLoginLocalFallbackAndEnvPreservation(t *testing.T
 					Body:       io.NopCloser(strings.NewReader(payload)),
 				}, nil
 			})
-			f.account.Extra["auth_mode"] = "login"
+			f.account.Extra["auth_mode"] = "env"
 			w := f.post("/v1/messages/count_tokens", countReqBody)
 			require.Equal(t, http.StatusBadRequest, w.Code)
 			require.Equal(t, payload, w.Body.String())
+		})
+
+		t.Run("login mode invalid payload rejected locally with 400 before short-circuit", func(t *testing.T) {
+			calls := 0
+			f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return nil, fmt.Errorf("unexpected ingress call on invalid login count_tokens")
+			})
+			f.account.Extra["auth_mode"] = "login"
+			f.syncAccount()
+			w := f.post("/v1/messages/count_tokens", `{"model":"claude-sonnet-5-5"}`)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Equal(t, 0, calls)
 		})
 	})
 }

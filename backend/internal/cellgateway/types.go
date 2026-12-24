@@ -821,15 +821,16 @@ type PreflightVerdict struct {
 
 // UpstreamErrorEvent carries Gin-free observability metadata for Cell upstream HTTP/transport errors.
 type UpstreamErrorEvent struct {
-	AccountID   int64
-	AccountName string
-	Platform    string
-	StatusCode  int
-	Headers     http.Header
-	Body        []byte
-	RequestID   string
-	Kind        string
-	Message     string
+	AccountID      int64
+	AccountName    string
+	Platform       string
+	StatusCode     int
+	Headers        http.Header
+	Body           []byte
+	RequestID      string
+	SegmentOutcome string
+	Kind           string
+	Message        string
 }
 
 // SegmentHooks bridges optional host policy, slot, transport, and telemetry callbacks without Gin/service coupling.
@@ -888,6 +889,7 @@ type BillingUsage struct {
 	CacheCreation5mTokens    int
 	CacheCreation1hTokens    int
 	DurationMs               int64
+	Model                    string
 }
 
 // HasObservedTokens reports whether any billable token bucket is positive.

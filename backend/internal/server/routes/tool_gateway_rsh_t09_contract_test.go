@@ -874,9 +874,15 @@ func TestRSHT09_C3_MessagesSubpathAuthHeaderSanitizationAndFailover(t *testing.T
 		})
 	}
 
-	// 5. Coexistence with /v1/messages/count_tokens?beta=true.
+	// 5. Coexistence with /v1/messages/count_tokens?beta=true (env-mode Cell forwards upstream with query string intact).
 	t.Run("count_tokens_coexists_cleanly", func(t *testing.T) {
-		h := newRSHT09Harness(t, group, []service.Account{cellA}, true, func(_ *http.Request, _ []byte, _ int64) (*http.Response, error) {
+		envCellA := cellA
+		envCellA.Extra = make(map[string]any, len(cellA.Extra)+1)
+		for k, v := range cellA.Extra {
+			envCellA.Extra[k] = v
+		}
+		envCellA.Extra["auth_mode"] = "env"
+		h := newRSHT09Harness(t, group, []service.Account{envCellA}, true, func(_ *http.Request, _ []byte, _ int64) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": {"application/json"}},

@@ -76,3 +76,36 @@ func TestValidateUpstreamRequestIDHeaderExtra(t *testing.T) {
 	require.Error(t, ValidateUpstreamRequestIDHeaderExtra(map[string]any{AccountExtraUpstreamRequestIDHeader: "X-Request-Id:"}))
 	require.Error(t, ValidateUpstreamRequestIDHeaderExtra(map[string]any{AccountExtraUpstreamRequestIDHeader: strings.Repeat("x", 65)}))
 }
+
+func TestUpstreamRequestIDFromHeaders_ToolGatewayDefaultsToOperationIDFallbackRequestID(t *testing.T) {
+	tgAcc := &Account{
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Extra:    map[string]any{"tool_gateway_mode": true},
+	}
+
+	hBoth := http.Header{}
+	hBoth.Set("X-AGW-Operation-Id", " op-tg-001 ")
+	hBoth.Set("x-request-id", "req_tg_fallback")
+	require.Equal(t, "op-tg-001", UpstreamRequestIDFromHeaders(tgAcc, hBoth))
+	ptr := usageUpstreamRequestIDPtr(tgAcc, hBoth, false)
+	require.NotNil(t, ptr)
+	require.Equal(t, "op-tg-001", *ptr)
+
+	hFallback := http.Header{}
+	hFallback.Set("x-request-id", " req_tg_only ")
+	require.Equal(t, "req_tg_only", UpstreamRequestIDFromHeaders(tgAcc, hFallback))
+
+	tgOverride := &Account{
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Extra: map[string]any{
+			"tool_gateway_mode":                 true,
+			AccountExtraUpstreamRequestIDHeader: "X-Custom-TG-ID",
+		},
+	}
+	hOverride := http.Header{}
+	hOverride.Set("X-AGW-Operation-Id", "op-tg-ignored")
+	hOverride.Set("X-Custom-TG-ID", "custom-tg-999")
+	require.Equal(t, "custom-tg-999", UpstreamRequestIDFromHeaders(tgOverride, hOverride))
+}

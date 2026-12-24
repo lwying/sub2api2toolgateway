@@ -1052,21 +1052,39 @@ var ManagedExtraKeys = []string{
 	NodeStickyEnterExtraKey, NodeStickyExitExtraKey,
 }
 
+func appendLifecycleToken(state, token string) (string, bool) {
+	if token == "" {
+		return state, false
+	}
+	if state == "" || state == "available" {
+		return token, true
+	}
+	for _, part := range strings.Split(state, "+") {
+		if part == token {
+			return state, false
+		}
+	}
+	return state + "+" + token, true
+}
+
 // LifecycleState evaluates Query 1 intrinsic Cell lifecycle state and reason.
 func LifecycleState(accountID int64, extra map[string]any, now time.Time) (state, reason string) {
 	state, reason = StateAndReason(accountID, extra, now)
 	health, _ := extra["upstream_health"].(map[string]any)
-	if value, _ := health["state"].(string); value == "cooldown" || value == "action_required" {
-		if state != value {
-			state += "+" + value
+	if value, _ := health["state"].(string); value == "action_required" {
+		state, _ = appendLifecycleToken(state, value)
+	} else if IsCooldownActive(health, now) {
+		state, _ = appendLifecycleToken(state, "cooldown")
+	}
+	if !NodeSchedulable(extra) {
+		var added bool
+		state, added = appendLifecycleToken(state, "node_unschedulable")
+		if added && reason == "" {
+			reason = SafeCode(NodeReason(extra))
 		}
 	}
-	if !NodeSchedulable(extra) && state != "node_unschedulable" {
-		state += "+node_unschedulable"
-		reason = SafeCode(NodeReason(extra))
-	}
-	if EvaluateIntrinsicStickyOnly(accountID, extra, now) && state != "sticky_only" {
-		state += "+sticky_only"
+	if EvaluateIntrinsicStickyOnly(accountID, extra, now) {
+		state, _ = appendLifecycleToken(state, "sticky_only")
 	}
 	models, _ := health["model_cooldowns"].(map[string]any)
 	var cooling []string
@@ -1078,11 +1096,7 @@ func LifecycleState(accountID int64, extra map[string]any, now time.Time) (state
 	}
 	if len(cooling) > 0 {
 		sort.Strings(cooling)
-		if state == "available" {
-			state = "model_cooldown"
-		} else {
-			state += "+model_cooldown"
-		}
+		state, _ = appendLifecycleToken(state, "model_cooldown")
 		if reason != "" {
 			reason += " "
 		}

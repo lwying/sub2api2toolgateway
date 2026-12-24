@@ -25,9 +25,10 @@ const (
 var errProfitVetoExhausted = errors.New("all candidates rejected by group profit control")
 
 type failoverCandidateError struct {
-	statusCode int
-	headers    http.Header
-	body       []byte
+	statusCode     int
+	headers        http.Header
+	body           []byte
+	segmentOutcome string
 }
 
 func (e *failoverCandidateError) Error() string {
@@ -405,6 +406,13 @@ func (g *Gateway) selectAndRunAttempt(
 				freshPost.Account = latest.ID
 				freshPost.Target = latest.TargetDigest()
 
+				if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, latest, closeWaiter); shortWrote || shortErr != nil {
+					if slotRelease != nil {
+						slotRelease()
+					}
+					return nil, shortWrote, shortErr
+				}
+
 				receipt, wroteResp, leaseEntered, execErr := g.executeLeasedAttempt(
 					ctx,
 					req,
@@ -512,8 +520,81 @@ func (g *Gateway) runBoundAttempt(
 		}
 	}
 
+	if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, acc, nil); shortWrote || shortErr != nil {
+		return nil, shortWrote, shortErr
+	}
+
 	receipt, wroteResp, _, execErr := g.executeLeasedAttempt(ctx, req, boundPost, acc, false, false, isSubpath, nil, nil)
 	return receipt, wroteResp, execErr
+}
+
+func shouldShortCircuitCountTokensLocally(account *CellAccount) bool {
+	return account != nil && account.IsToolGateway() && account.AuthMode() != "env"
+}
+
+func validateCountTokensEnvelope(body []byte) error {
+	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(body) {
+		return errors.New("invalid JSON request body")
+	}
+	var env struct {
+		Model    string          `json:"model"`
+		Messages json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return errors.New("invalid JSON request body")
+	}
+	if strings.TrimSpace(env.Model) == "" {
+		return errors.New("model is required")
+	}
+	trimmedMsgs := bytes.TrimSpace(env.Messages)
+	if len(trimmedMsgs) == 0 || trimmedMsgs[0] != '[' {
+		return errors.New("messages array is required")
+	}
+	return nil
+}
+
+func (g *Gateway) tryShortCircuitCountTokens(
+	ctx context.Context,
+	req SegmentRequest,
+	account *CellAccount,
+	onSelected func(),
+) (bool, error) {
+	if !req.CountOnly || !shouldShortCircuitCountTokensLocally(account) || req.Hooks.EstimateCountTokens == nil {
+		return false, nil
+	}
+	if onSelected != nil {
+		onSelected()
+	}
+	if req.Hooks.OnAccountSelected != nil {
+		req.Hooks.OnAccountSelected(account)
+	}
+	if vErr := ValidateAccountRequest(account, req.Body, req.Model); vErr != nil {
+		g.writeTurnstileError(req, http.StatusBadRequest, "invalid_request_error", vErr.Error(), nil)
+		return true, nil
+	}
+	if ctx.Err() != nil {
+		if req.Hooks.OnClientDisconnectedPreHeader != nil {
+			req.Hooks.OnClientDisconnectedPreHeader()
+		}
+		return false, ctx.Err()
+	}
+	if envErr := validateCountTokensEnvelope(req.Body); envErr != nil {
+		g.writeTurnstileError(req, http.StatusBadRequest, "invalid_request_error", envErr.Error(), nil)
+		return true, nil
+	}
+	estimated, estErr := req.Hooks.EstimateCountTokens(req.Body)
+	if estErr != nil {
+		g.writeTurnstileError(req, http.StatusBadRequest, "invalid_request_error", "Invalid count_tokens request", nil)
+		return true, nil
+	}
+	if req.Response != nil {
+		StripOutboundAGWHeaders(req.Response.Header())
+		b, _ := json.Marshal(struct {
+			InputTokens int `json:"input_tokens"`
+		}{InputTokens: estimated})
+		writeJSONBytes(req.Response, http.StatusOK, "application/json; charset=utf-8", b)
+	}
+	return true, nil
 }
 
 func (g *Gateway) executeLeasedAttempt(
@@ -653,7 +734,7 @@ func (g *Gateway) executeCountTokensOnLease(
 			g.writeTurnstileError(req, http.StatusServiceUnavailable, "api_error", ErrCellUnavailable.Error(), nil)
 			return leaseSettled{}, true, accErr
 		}
-		wrote, wErr := g.writeCellJSONResponse(ctx, req, account, resp, nil)
+		wrote, wErr := g.writeCellJSONResponse(ctx, req, account, resp, nil, "")
 		d, _ := accSeg.CompleteTurnTerminal(ctx)
 		return d, wrote, wErr
 	}
@@ -675,7 +756,7 @@ func (g *Gateway) executeCountTokensOnLease(
 		}
 	}
 
-	wrote, wErr := g.writeCellJSONResponse(ctx, req, account, resp, nil)
+	wrote, wErr := g.writeCellJSONResponse(ctx, req, account, resp, nil, "")
 	return d, wrote, wErr
 }
 
@@ -759,8 +840,9 @@ func (g *Gateway) executeMessagesOnLease(
 	defer func() { _ = resp.Body.Close() }()
 
 	outcome := strings.TrimSpace(resp.Header.Get(SegmentOutcomeHeader))
-	turnTerminal := strings.TrimSpace(resp.Header.Get(TurnTerminalHeader)) == "true"
+	turnTerminal := parseTurnTerminalHeader(resp.Header)
 	headerCancelToken := strings.TrimSpace(resp.Header.Get(RunCancelTokenHeader))
+	billingHeaders := resp.Header.Clone()
 	resp.Header.Del(SegmentOutcomeHeader)
 	resp.Header.Del(TurnTerminalHeader)
 	resp.Header.Del(RunCancelTokenHeader)
@@ -768,22 +850,23 @@ func (g *Gateway) executeMessagesOnLease(
 	stateless := post.New && post.SideRequest
 
 	headerBillingReceipt := func() *BillingReceipt {
-		billable := parseBillableUsageHeader(account, resp.Header)
+		billable := parseBillableUsageHeader(account, billingHeaders)
 		if billable == nil || !billable.HasObservedTokens() {
 			return nil
 		}
 		return &BillingReceipt{
-			AccountID:        account.ID,
-			SessionID:        post.Key.ID,
-			RequestID:        resp.Header.Get("x-request-id"),
-			Model:            post.Model,
-			UpstreamModel:    post.Model,
-			ServiceTier:      requestedTier,
-			Stream:           req.Stream,
-			ClientDisconnect: clientCanceled(),
-			Duration:         billingReceiptDuration(time.Since(start), *billable),
-			Usage:            *billable,
-			UpstreamHeaders:  resp.Header,
+			AccountID:             account.ID,
+			SessionID:             post.Key.ID,
+			RequestID:             upstreamCorrelationRequestID(billingHeaders),
+			Model:                 post.Model,
+			UpstreamModel:         post.Model,
+			UpstreamResponseModel: billable.Model,
+			ServiceTier:           requestedTier,
+			Stream:                req.Stream,
+			ClientDisconnect:      clientCanceled(),
+			Duration:              billingReceiptDuration(time.Since(start), *billable),
+			Usage:                 *billable,
+			UpstreamHeaders:       billingHeaders.Clone(),
 		}
 	}
 
@@ -824,18 +907,19 @@ func (g *Gateway) executeMessagesOnLease(
 				if rErr != nil {
 					return disposition, nil, false, rErr
 				}
-				g.recordUpstreamError(req, account, resp.StatusCode, resp.Header, body, "failover", "")
+				g.recordUpstreamError(req, account, resp.StatusCode, resp.Header, body, outcome, "failover", "")
 				if req.Response != nil {
 					StripOutboundAGWHeaders(req.Response.Header())
 				}
 				return disposition, nil, false, &failoverCandidateError{
-					statusCode: resp.StatusCode,
-					headers:    resp.Header,
-					body:       body,
+					statusCode:     resp.StatusCode,
+					headers:        resp.Header,
+					body:           body,
+					segmentOutcome: outcome,
 				}
 			}
 		case "accepted":
-			if turnTerminal && post.New && !stateless {
+			if turnTerminal == turnTerminalZeroStateTrue && post.New && !stateless {
 				d, fErr := disp.SettleBeforeBind(cellCtx)
 				disposition = d
 				if fErr != nil {
@@ -845,14 +929,15 @@ func (g *Gateway) executeMessagesOnLease(
 					if rErr != nil {
 						return disposition, nil, false, rErr
 					}
-					g.recordUpstreamError(req, account, resp.StatusCode, resp.Header, body, "failover", "")
+					g.recordUpstreamError(req, account, resp.StatusCode, resp.Header, body, outcome, "failover", "")
 					if req.Response != nil {
 						StripOutboundAGWHeaders(req.Response.Header())
 					}
 					return disposition, nil, false, &failoverCandidateError{
-						statusCode: resp.StatusCode,
-						headers:    resp.Header,
-						body:       body,
+						statusCode:     resp.StatusCode,
+						headers:        resp.Header,
+						body:           body,
+						segmentOutcome: outcome,
 					}
 				}
 			} else {
@@ -860,7 +945,7 @@ func (g *Gateway) executeMessagesOnLease(
 				if accErr != nil {
 					slog.Warn("cell_error_acceptance_persist_failed", "account_id", account.ID)
 					disposition = leaseSettled{}
-				} else if turnTerminal || stateless {
+				} else if turnTerminal == turnTerminalZeroStateTrue || turnTerminal == turnTerminalStateCommitted || stateless {
 					d, rErr := accSeg.CompleteTurnTerminal(cellCtx)
 					if rErr != nil {
 						slog.Warn("cell_terminal_error_hold_release_failed", "account_id", account.ID)
@@ -896,7 +981,7 @@ func (g *Gateway) executeMessagesOnLease(
 			return disposition, partialReceipt, false, context.Canceled
 		}
 
-		wrote, wErr := g.writeCellJSONResponse(cellCtx, req, account, resp, cached404Body)
+		wrote, wErr := g.writeCellJSONResponse(cellCtx, req, account, resp, cached404Body, outcome)
 		return disposition, partialReceipt, wrote, wErr
 	}
 
@@ -926,13 +1011,17 @@ func (g *Gateway) executeMessagesOnLease(
 
 	var receipt *BillingReceipt
 	if sinkOut.hasBillableUsage && (relayErr == nil || req.Stream) {
+		upstreamResponseModel := sinkOut.observer.Model()
+		if upstreamResponseModel == "" {
+			upstreamResponseModel = sinkOut.usage.Model
+		}
 		receipt = &BillingReceipt{
 			AccountID:                     account.ID,
 			SessionID:                     post.Key.ID,
-			RequestID:                     resp.Header.Get("x-request-id"),
+			RequestID:                     upstreamCorrelationRequestID(billingHeaders),
 			Model:                         post.Model,
 			UpstreamModel:                 post.Model,
-			UpstreamResponseModel:         sinkOut.observer.Model(),
+			UpstreamResponseModel:         upstreamResponseModel,
 			UpstreamResponseModelConflict: sinkOut.observer.Conflict(),
 			UpstreamResponseServiceTier:   sinkOut.observer.ServiceTier(),
 			ServiceTier:                   requestedTier,
@@ -941,7 +1030,7 @@ func (g *Gateway) executeMessagesOnLease(
 			Duration:                      billingReceiptDuration(time.Since(start), sinkOut.usage),
 			FirstTokenMs:                  sinkOut.firstTokenMs,
 			Usage:                         sinkOut.usage,
-			UpstreamHeaders:               resp.Header,
+			UpstreamHeaders:               billingHeaders,
 		}
 	}
 
@@ -972,7 +1061,12 @@ func (g *Gateway) executeMessagesOnLease(
 		g.markModelNotFoundWithCallback(req, account.ID, post.Model)
 	}
 
-	subScopeTurnTerminal := post.SubScope && (turnTerminal || sinkOut.agwTurnTerminal)
+	subScopeTurnTerminal := post.SubScope && (turnTerminal != turnTerminalNone || sinkOut.agwTurnTerminal)
+	// Main-session authoritative SSE `: agw-turn-terminal true` (emitted by Cell right before
+	// fatal stream errors like ErrToolDeliveryUnknown) releases the hold even if the client
+	// disconnects before `event: error`, while strictly preserving SSC-T03's guardrail that
+	// main-scope `tool_use` responses ignore stray turn-terminal headers/comments.
+	mainScopeStreamTurnTerminal := !post.SubScope && !sinkOut.toolWait && sinkOut.agwTurnTerminal
 	compactionSettledParent := sinkOut.compactionSettledParent ||
 		strings.EqualFold(strings.TrimSpace(resp.Header.Get(CompactionSettledParentHeader)), "true")
 	cancelToken := strings.TrimSpace(sinkOut.runCancelToken)
@@ -990,8 +1084,18 @@ func (g *Gateway) executeMessagesOnLease(
 			slog.Warn("cell_compaction_settled_parent_hold_release_failed", "account_id", account.ID)
 		}
 		disposition = d
-	case relayErr == nil && subScopeTurnTerminal:
+	case relayErr == nil && subScopeTurnTerminal && !compactionSettledParent:
 		d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
+		if tErr != nil {
+			slog.Warn("cell_subscope_terminal_hold_release_failed", "account_id", account.ID)
+		}
+		disposition = d
+	case mainScopeStreamTurnTerminal && !compactionSettledParent:
+		settleCtx := cellCtx
+		if settleCtx.Err() != nil {
+			settleCtx = context.Background()
+		}
+		d, tErr := accSeg.CompleteTurnTerminal(settleCtx)
 		if tErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", account.ID)
 		}
@@ -1209,6 +1313,7 @@ func (g *Gateway) writeCellJSONResponse(
 	account *CellAccount,
 	resp *http.Response,
 	prefetchedBody []byte,
+	segmentOutcome string,
 ) (bool, error) {
 	if resp.StatusCode == http.StatusUnauthorized {
 		code := "upstream_auth_unavailable"
@@ -1226,7 +1331,7 @@ func (g *Gateway) writeCellJSONResponse(
 				}
 			}
 		}
-		g.recordUpstreamError(req, account, http.StatusUnauthorized, resp.Header, nil, "http_error", code)
+		g.recordUpstreamError(req, account, http.StatusUnauthorized, resp.Header, nil, segmentOutcome, "http_error", code)
 		WriteClientError(req.Response, http.StatusUnauthorized, resp.Header, nil, false, req.Hooks.OnStreamError)
 		return true, nil
 	}
@@ -1239,7 +1344,7 @@ func (g *Gateway) writeCellJSONResponse(
 		body, err = readResponseBodyBounded(resp.Body, g.cfg)
 		if err != nil {
 			if errors.Is(err, ErrResponseBodyTooLarge) {
-				g.recordUpstreamError(req, account, http.StatusBadGateway, resp.Header, nil, "http_error", "upstream response too large")
+				g.recordUpstreamError(req, account, http.StatusBadGateway, resp.Header, nil, segmentOutcome, "http_error", "upstream response too large")
 				if req.Response != nil {
 					StripOutboundAGWHeaders(req.Response.Header())
 					writeJSONBytes(req.Response, http.StatusBadGateway, "application/json", MarshalAnthropicErrorJSON("upstream_error", "Upstream response too large"))
@@ -1251,7 +1356,7 @@ func (g *Gateway) writeCellJSONResponse(
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		g.recordUpstreamError(req, account, resp.StatusCode, resp.Header, body, "http_error", "")
+		g.recordUpstreamError(req, account, resp.StatusCode, resp.Header, body, segmentOutcome, "http_error", "")
 		WriteClientError(req.Response, resp.StatusCode, resp.Header, body, false, req.Hooks.OnStreamError)
 		return true, nil
 	}
@@ -1419,26 +1524,25 @@ func (g *Gateway) recordUpstreamError(
 	statusCode int,
 	headers http.Header,
 	body []byte,
+	segmentOutcome string,
 	kind string,
 	overrideMsg string,
 ) {
 	if req.Hooks.OnUpstreamError == nil || statusCode < 400 {
 		return
 	}
-	reqID := ""
-	if headers != nil {
-		reqID = strings.TrimSpace(headers.Get(OperationIDHeader))
-		if reqID == "" {
-			reqID = strings.TrimSpace(headers.Get("x-request-id"))
-		}
+	if segmentOutcome == "" && headers != nil {
+		segmentOutcome = strings.TrimSpace(headers.Get(SegmentOutcomeHeader))
 	}
+	reqID := upstreamCorrelationRequestID(headers)
 	ev := UpstreamErrorEvent{
-		StatusCode: statusCode,
-		Headers:    headers,
-		Body:       body,
-		RequestID:  reqID,
-		Kind:       kind,
-		Message:    overrideMsg,
+		StatusCode:     statusCode,
+		Headers:        headers,
+		Body:           body,
+		RequestID:      reqID,
+		SegmentOutcome: segmentOutcome,
+		Kind:           kind,
+		Message:        overrideMsg,
 	}
 	if account != nil {
 		ev.AccountID = account.ID
@@ -1455,10 +1559,12 @@ func (g *Gateway) writeFailoverExhausted(req SegmentRequest, failoverErr *failov
 	}
 	if req.Hooks.OnUpstreamError != nil && failoverErr.statusCode >= 400 {
 		req.Hooks.OnUpstreamError(UpstreamErrorEvent{
-			StatusCode: failoverErr.statusCode,
-			Headers:    failoverErr.headers,
-			Body:       failoverErr.body,
-			Kind:       "failover_exhausted",
+			StatusCode:     failoverErr.statusCode,
+			Headers:        failoverErr.headers,
+			Body:           failoverErr.body,
+			RequestID:      upstreamCorrelationRequestID(failoverErr.headers),
+			SegmentOutcome: failoverErr.segmentOutcome,
+			Kind:           "failover_exhausted",
 		})
 	}
 	WriteClientError(req.Response, failoverErr.statusCode, failoverErr.headers, failoverErr.body, req.StreamStarted, req.Hooks.OnStreamError)

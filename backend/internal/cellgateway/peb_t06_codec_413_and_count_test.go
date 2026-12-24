@@ -123,7 +123,7 @@ func TestPEBT06_TurnstileCountTokens_Desktop21353LoginCell404FallsBackTo200(t *t
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Nil(t, receipt)
-	require.Equal(t, 1, cellHits)
+	require.Equal(t, 0, cellHits, "subscription login Cell count_tokens must short-circuit locally without hitting Node Ingress")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Header().Get(SegmentOutcomeHeader))
 

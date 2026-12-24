@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -500,6 +501,10 @@ func (s *GatewayService) BuildCellSegmentHooks(
 			if c == nil {
 				return
 			}
+			if isCellNegotiableCapabilityRefusal(ev) {
+				MarkOpsRequestScopedError(c, "invalid_request_error")
+				return
+			}
 			var hostAcc *Account
 			if ev.AccountID > 0 {
 				hostAcc = getHost(context.Background(), ev.AccountID, nil)
@@ -647,6 +652,20 @@ func stringsEqualFoldTrim(a, b string) bool {
 		}
 	}
 	return true
+}
+
+func isCellNegotiableCapabilityRefusal(ev cellgateway.UpstreamErrorEvent) bool {
+	if ev.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(ev.SegmentOutcome), "refused_before_start") {
+		return false
+	}
+	if ev.Headers != nil && strings.EqualFold(strings.TrimSpace(ev.Headers.Get(cellgateway.ErrorCodeHeader)), "negotiable_capability_rejected") {
+		return true
+	}
+	msg := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(ev.Body)))
+	return msg == "unsupported request field: safeguards" || msg == "unsupported request field: speed"
 }
 
 func isCellPreWriteDialError(err error) bool {

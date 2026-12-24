@@ -33,6 +33,8 @@ const (
 	runCancelTokenSSEBare            = ": agw-run-cancel-token"
 	SegmentOutcomeHeader             = "X-AGW-Segment-Outcome"
 	TurnTerminalHeader               = "X-AGW-Turn-Terminal"
+	TurnTerminalValueTrue            = "true"
+	TurnTerminalValueStateCommitted  = "state_committed"
 	IngressAuthRefusedHeader         = "X-AGW-Ingress-Auth-Refused"
 	OperationIDHeader                = "X-AGW-Operation-Id"
 	ErrorCodeHeader                  = "X-AGW-Error-Code"
@@ -514,6 +516,40 @@ func writeJSONBytes(w http.ResponseWriter, statusCode int, contentType string, b
 	_, _ = w.Write(body)
 }
 
+// turnTerminalState classifies the internal X-AGW-Turn-Terminal response header
+// into three mutually exclusive states.
+type turnTerminalState uint8
+
+const (
+	turnTerminalNone turnTerminalState = iota
+	turnTerminalZeroStateTrue
+	turnTerminalStateCommitted
+)
+
+func parseTurnTerminalHeader(h http.Header) turnTerminalState {
+	if h == nil {
+		return turnTerminalNone
+	}
+	switch strings.TrimSpace(h.Get(TurnTerminalHeader)) {
+	case TurnTerminalValueTrue:
+		return turnTerminalZeroStateTrue
+	case TurnTerminalValueStateCommitted:
+		return turnTerminalStateCommitted
+	default:
+		return turnTerminalNone
+	}
+}
+
+func upstreamCorrelationRequestID(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	if opID := strings.TrimSpace(h.Get(OperationIDHeader)); opID != "" {
+		return opID
+	}
+	return strings.TrimSpace(h.Get("x-request-id"))
+}
+
 // ParseBillableUsage parses X-AGW-Billable-Usage JSON wire format (strictly prohibiting ForceCacheBilling).
 func ParseBillableUsage(raw string) *BillingUsage {
 	trimmed := strings.TrimSpace(raw)
@@ -526,6 +562,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		CacheReadInputTokens     *int   `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens *int   `json:"cache_creation_input_tokens"`
 		DurationMs               *int64 `json:"duration_ms"`
+		Model                    string `json:"model"`
 		CacheCreation            *struct {
 			Ephemeral5mInputTokens *int `json:"ephemeral_5m_input_tokens"`
 			Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens"`
@@ -574,6 +611,13 @@ func ParseBillableUsage(raw string) *BillingUsage {
 	if wire.CacheCreationInputTokens == nil && (cw5m > 0 || cw1h > 0) {
 		cw = cw5m + cw1h
 	}
+	model := strings.TrimSpace(wire.Model)
+	if model != "" {
+		runes := []rune(model)
+		if len(runes) > responseModelMaxRunes {
+			model = string(runes[:responseModelMaxRunes])
+		}
+	}
 	return &BillingUsage{
 		InputTokens:              *wire.InputTokens,
 		OutputTokens:             *wire.OutputTokens,
@@ -582,6 +626,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		CacheCreation5mTokens:    cw5m,
 		CacheCreation1hTokens:    cw1h,
 		DurationMs:               durationMs,
+		Model:                    model,
 	}
 }
 
@@ -1424,7 +1469,8 @@ func (g *Gateway) relayStreamingResponse(
 				continue
 			}
 			if after, hasPrefix := strings.CutPrefix(line, turnTerminalSSEPrefix); hasPrefix {
-				out.agwTurnTerminal = strings.TrimSpace(after) == "true"
+				val := strings.TrimSpace(after)
+				out.agwTurnTerminal = val == TurnTerminalValueTrue || val == TurnTerminalValueStateCommitted
 				skipBlankAfterAGWComment = true
 				continue
 			}
