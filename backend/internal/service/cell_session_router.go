@@ -658,10 +658,10 @@ func isCellNegotiableCapabilityRefusal(ev cellgateway.UpstreamErrorEvent) bool {
 	if ev.StatusCode != http.StatusBadRequest {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(ev.SegmentOutcome), "refused_before_start") {
+	if !stringsEqualFoldTrim(ev.SegmentOutcome, cellgateway.SegmentOutcomeRefusedBeforeStart) {
 		return false
 	}
-	if ev.Headers != nil && strings.EqualFold(strings.TrimSpace(ev.Headers.Get(cellgateway.ErrorCodeHeader)), "negotiable_capability_rejected") {
+	if ev.Headers != nil && stringsEqualFoldTrim(ev.Headers.Get(cellgateway.ErrorCodeHeader), cellgateway.ErrorCodeNegotiableCapabilityRejected) {
 		return true
 	}
 	msg := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(ev.Body)))

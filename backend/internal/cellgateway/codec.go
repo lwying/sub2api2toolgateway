@@ -21,29 +21,31 @@ import (
 )
 
 const (
-	BillableUsageHeader              = "X-AGW-Billable-Usage"
-	billableUsageSSEPrefix           = ": agw-billable-usage "
-	turnTerminalSSEPrefix            = ": agw-turn-terminal "
-	turnTerminalSSEBare              = ": agw-turn-terminal"
-	CompactionSettledParentHeader    = "X-AGW-Compaction-Settled-Parent"
-	compactionSettledParentSSEPrefix = ": agw-compaction-settled-parent "
-	compactionSettledParentSSEBare   = ": agw-compaction-settled-parent"
-	RunCancelTokenHeader             = "X-AGW-Run-Cancel-Token"
-	runCancelTokenSSEPrefix          = ": agw-run-cancel-token "
-	runCancelTokenSSEBare            = ": agw-run-cancel-token"
-	SegmentOutcomeHeader             = "X-AGW-Segment-Outcome"
-	TurnTerminalHeader               = "X-AGW-Turn-Terminal"
-	TurnTerminalValueTrue            = "true"
-	TurnTerminalValueStateCommitted  = "state_committed"
-	IngressAuthRefusedHeader         = "X-AGW-Ingress-Auth-Refused"
-	OperationIDHeader                = "X-AGW-Operation-Id"
-	ErrorCodeHeader                  = "X-AGW-Error-Code"
-	defaultMaxLineSize               = 10 << 20
-	defaultSSEQueueMaxBytes          = 8 << 20
-	defaultSSEEventMaxLines          = 4096
-	defaultUpstreamResponseReadLimit = config.DefaultUpstreamResponseReadMaxBytes
-	noopDeltaKeepaliveMinCLIVersion  = "2.1.193"
-	responseModelMaxRunes            = 200
+	BillableUsageHeader                   = "X-AGW-Billable-Usage"
+	billableUsageSSEPrefix                = ": agw-billable-usage "
+	turnTerminalSSEPrefix                 = ": agw-turn-terminal "
+	turnTerminalSSEBare                   = ": agw-turn-terminal"
+	CompactionSettledParentHeader         = "X-AGW-Compaction-Settled-Parent"
+	compactionSettledParentSSEPrefix      = ": agw-compaction-settled-parent "
+	compactionSettledParentSSEBare        = ": agw-compaction-settled-parent"
+	RunCancelTokenHeader                  = "X-AGW-Run-Cancel-Token"
+	runCancelTokenSSEPrefix               = ": agw-run-cancel-token "
+	runCancelTokenSSEBare                 = ": agw-run-cancel-token"
+	SegmentOutcomeHeader                  = "X-AGW-Segment-Outcome"
+	SegmentOutcomeRefusedBeforeStart      = "refused_before_start"
+	TurnTerminalHeader                    = "X-AGW-Turn-Terminal"
+	TurnTerminalValueTrue                 = "true"
+	TurnTerminalValueStateCommitted       = "state_committed"
+	IngressAuthRefusedHeader              = "X-AGW-Ingress-Auth-Refused"
+	OperationIDHeader                     = "X-AGW-Operation-Id"
+	ErrorCodeHeader                       = "X-AGW-Error-Code"
+	ErrorCodeNegotiableCapabilityRejected = "negotiable_capability_rejected"
+	defaultMaxLineSize                    = 10 << 20
+	defaultSSEQueueMaxBytes               = 8 << 20
+	defaultSSEEventMaxLines               = 4096
+	defaultUpstreamResponseReadLimit      = config.DefaultUpstreamResponseReadMaxBytes
+	noopDeltaKeepaliveMinCLIVersion       = "2.1.193"
+	responseModelMaxRunes                 = 200
 )
 
 var (
