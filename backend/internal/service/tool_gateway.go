@@ -214,13 +214,7 @@ func IsAnthropicMessagesNonCountSubpath(c *gin.Context) (string, bool) {
 }
 
 func cellOpsRequestID(headers http.Header) string {
-	if headers == nil {
-		return ""
-	}
-	if opID := strings.TrimSpace(headers.Get(cellgateway.OperationIDHeader)); opID != "" {
-		return opID
-	}
-	return strings.TrimSpace(headers.Get("x-request-id"))
+	return cellgateway.UpstreamCorrelationRequestID(headers)
 }
 
 // prepareToolGatewayOutboundContext enforces EZL-01 outbound transport hygiene

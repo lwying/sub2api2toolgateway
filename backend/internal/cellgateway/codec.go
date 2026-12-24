@@ -540,7 +540,10 @@ func parseTurnTerminalHeader(h http.Header) turnTerminalState {
 	}
 }
 
-func upstreamCorrelationRequestID(h http.Header) string {
+// UpstreamCorrelationRequestID extracts the canonical correlation ID from
+// upstream ToolGateway response headers (X-AGW-Operation-Id preferred, falling
+// back to x-request-id).
+func UpstreamCorrelationRequestID(h http.Header) string {
 	if h == nil {
 		return ""
 	}
@@ -548,6 +551,18 @@ func upstreamCorrelationRequestID(h http.Header) string {
 		return opID
 	}
 	return strings.TrimSpace(h.Get("x-request-id"))
+}
+
+func truncateResponseModel(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > responseModelMaxRunes {
+		return string(runes[:responseModelMaxRunes])
+	}
+	return trimmed
 }
 
 // ParseBillableUsage parses X-AGW-Billable-Usage JSON wire format (strictly prohibiting ForceCacheBilling).
@@ -611,13 +626,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 	if wire.CacheCreationInputTokens == nil && (cw5m > 0 || cw1h > 0) {
 		cw = cw5m + cw1h
 	}
-	model := strings.TrimSpace(wire.Model)
-	if model != "" {
-		runes := []rune(model)
-		if len(runes) > responseModelMaxRunes {
-			model = string(runes[:responseModelMaxRunes])
-		}
-	}
+	model := truncateResponseModel(wire.Model)
 	return &BillingUsage{
 		InputTokens:              *wire.InputTokens,
 		OutputTokens:             *wire.OutputTokens,
@@ -687,13 +696,9 @@ func (o *responseObserver) ObserveAnthropic(payload []byte) {
 	if o == nil || len(payload) == 0 {
 		return
 	}
-	model := firstTrimmedGJSONString(payload, "message.model", "model")
+	model := truncateResponseModel(firstTrimmedGJSONString(payload, "message.model", "model"))
 	if model == "" {
 		return
-	}
-	runes := []rune(model)
-	if len(runes) > responseModelMaxRunes {
-		model = string(runes[:responseModelMaxRunes])
 	}
 	if o.first != "" && !strings.EqualFold(o.first, model) {
 		o.conflict = true

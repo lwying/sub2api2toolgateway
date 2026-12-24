@@ -474,6 +474,69 @@ func TestRBOT01_MainSessionStream_AgwTurnTerminal_ReleasesHoldOnDisconnectAndBil
 		require.Equal(t, "claude-opus-5-6", receipt.UpstreamResponseModel)
 		require.Equal(t, "op-stream-trunc", receipt.RequestID)
 	})
+
+	t.Run("subscope stream client disconnect after agw-turn-terminal true releases subscope fence and preserves parent hold", func(t *testing.T) {
+		accA := newRBOT01CellAccount(98123, "cell-a", groupID)
+		gw, ledger := newRBOT01Fixture(t, groupID, accA)
+		const sid = "sess-rbo-t01-subscope-stream-disconnect"
+
+		ledger.SeedActiveParentHold(groupID, userID, sid, accA.ID, true)
+		_, _, origFence, origOrder, _, origWait := ledger.InspectHoldView(accA.ID, sid)
+		require.True(t, origWait)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// Stream delivers : agw-turn-terminal true, then client cancels before event: error / message_stop!
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write([]byte(": agw-billable-usage {\"input_tokens\":90,\"output_tokens\":10,\"model\":\"claude-opus-5-6\"}\n\n: agw-turn-terminal true\n\n"))
+			cancel()
+			_ = pw.Close()
+		}()
+
+		w := httptest.NewRecorder()
+		handled, receipt, err := gw.HandleSegment(ctx, SegmentRequest{
+			GroupID: &gid,
+			UserID:  userID,
+			Path:    "/v1/messages",
+			Model:   "claude-opus-5-6",
+			Stream:  true,
+			Header: http.Header{
+				"Content-Type":           {"application/json"},
+				"Anthropic-Version":      {"2023-06-01"},
+				ClaudeCodeSessionHeader:  {sid},
+				"X-Claude-Code-Agent-Id": {"subagent-stream-disc"},
+			},
+			Body:     []byte(reqBody),
+			Response: w,
+			Hooks: SegmentHooks{
+				DoIngress: func(_ context.Context, _ *CellAccount, _ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header: makeRBOT01Header(
+							"Content-Type", "text/event-stream",
+							SegmentOutcomeHeader, "accepted",
+							OperationIDHeader, "op-sub-stream-disc",
+						),
+						Body: pr,
+					}, nil
+				},
+			},
+		})
+		require.Error(t, err)
+		require.True(t, handled)
+		require.Equal(t, 0, ledger.CountSessionPosts(accA.ID, sid), "SubScope POST fence must be released on client disconnect after : agw-turn-terminal true")
+		exists, _, fence, order, term, wait := ledger.InspectHoldView(accA.ID, sid)
+		require.True(t, exists, "parent hold must stay intact")
+		require.Equal(t, origFence, fence)
+		require.Equal(t, origOrder, order)
+		require.False(t, term)
+		require.True(t, wait)
+		require.NotNil(t, receipt)
+		require.Equal(t, 90, receipt.Usage.InputTokens)
+		require.Equal(t, "claude-opus-5-6", receipt.UpstreamResponseModel)
+	})
 }
 
 func TestRBOT01_503_BillingReceipt_ClonedHeaders_ModelTruncation_And_SegmentOutcome(t *testing.T) {

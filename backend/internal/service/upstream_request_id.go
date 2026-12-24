@@ -41,10 +41,7 @@ func UpstreamRequestIDFromHeaders(account *Account, h http.Header) string {
 		return strings.TrimSpace(h.Get(name))
 	}
 	if account != nil && account.IsToolGateway() {
-		if opID := strings.TrimSpace(h.Get(cellgateway.OperationIDHeader)); opID != "" {
-			return opID
-		}
-		return strings.TrimSpace(h.Get("x-request-id"))
+		return cellgateway.UpstreamCorrelationRequestID(h)
 	}
 	return ""
 }

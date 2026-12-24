@@ -528,8 +528,19 @@ func (g *Gateway) runBoundAttempt(
 	return receipt, wroteResp, execErr
 }
 
-func shouldShortCircuitCountTokensLocally(account *CellAccount) bool {
+func isSubscriptionToolGatewayCell(account *CellAccount) bool {
 	return account != nil && account.IsToolGateway() && account.AuthMode() != "env"
+}
+
+func writeCountTokensEstimateResponse(w http.ResponseWriter, estimated int) {
+	if w == nil {
+		return
+	}
+	StripOutboundAGWHeaders(w.Header())
+	b, _ := json.Marshal(struct {
+		InputTokens int `json:"input_tokens"`
+	}{InputTokens: estimated})
+	writeJSONBytes(w, http.StatusOK, "application/json; charset=utf-8", b)
 }
 
 func validateCountTokensEnvelope(body []byte) error {
@@ -559,7 +570,7 @@ func (g *Gateway) tryShortCircuitCountTokens(
 	account *CellAccount,
 	onSelected func(),
 ) (bool, error) {
-	if !req.CountOnly || !shouldShortCircuitCountTokensLocally(account) || req.Hooks.EstimateCountTokens == nil {
+	if !req.CountOnly || !isSubscriptionToolGatewayCell(account) || req.Hooks.EstimateCountTokens == nil {
 		return false, nil
 	}
 	if onSelected != nil {
@@ -587,13 +598,7 @@ func (g *Gateway) tryShortCircuitCountTokens(
 		g.writeTurnstileError(req, http.StatusBadRequest, "invalid_request_error", "Invalid count_tokens request", nil)
 		return true, nil
 	}
-	if req.Response != nil {
-		StripOutboundAGWHeaders(req.Response.Header())
-		b, _ := json.Marshal(struct {
-			InputTokens int `json:"input_tokens"`
-		}{InputTokens: estimated})
-		writeJSONBytes(req.Response, http.StatusOK, "application/json; charset=utf-8", b)
-	}
+	writeCountTokensEstimateResponse(req.Response, estimated)
 	return true, nil
 }
 
@@ -745,13 +750,7 @@ func (g *Gateway) executeCountTokensOnLease(
 	if shouldFallbackCountTokensLocally(account, resp.StatusCode) && req.Hooks.EstimateCountTokens != nil {
 		if estimated, estErr := req.Hooks.EstimateCountTokens(req.Body); estErr == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			if req.Response != nil {
-				StripOutboundAGWHeaders(req.Response.Header())
-				b, _ := json.Marshal(struct {
-					InputTokens int `json:"input_tokens"`
-				}{InputTokens: estimated})
-				writeJSONBytes(req.Response, http.StatusOK, "application/json; charset=utf-8", b)
-			}
+			writeCountTokensEstimateResponse(req.Response, estimated)
 			return d, true, nil
 		}
 	}
@@ -761,10 +760,7 @@ func (g *Gateway) executeCountTokensOnLease(
 }
 
 func shouldFallbackCountTokensLocally(account *CellAccount, statusCode int) bool {
-	if account == nil || !account.IsToolGateway() {
-		return false
-	}
-	if account.AuthMode() == "env" {
+	if !isSubscriptionToolGatewayCell(account) {
 		return false
 	}
 	return statusCode == http.StatusServiceUnavailable || statusCode == http.StatusNotFound
@@ -857,7 +853,7 @@ func (g *Gateway) executeMessagesOnLease(
 		return &BillingReceipt{
 			AccountID:             account.ID,
 			SessionID:             post.Key.ID,
-			RequestID:             upstreamCorrelationRequestID(billingHeaders),
+			RequestID:             UpstreamCorrelationRequestID(billingHeaders),
 			Model:                 post.Model,
 			UpstreamModel:         post.Model,
 			UpstreamResponseModel: billable.Model,
@@ -1018,7 +1014,7 @@ func (g *Gateway) executeMessagesOnLease(
 		receipt = &BillingReceipt{
 			AccountID:                     account.ID,
 			SessionID:                     post.Key.ID,
-			RequestID:                     upstreamCorrelationRequestID(billingHeaders),
+			RequestID:                     UpstreamCorrelationRequestID(billingHeaders),
 			Model:                         post.Model,
 			UpstreamModel:                 post.Model,
 			UpstreamResponseModel:         upstreamResponseModel,
@@ -1062,6 +1058,11 @@ func (g *Gateway) executeMessagesOnLease(
 	}
 
 	subScopeTurnTerminal := post.SubScope && (turnTerminal != turnTerminalNone || sinkOut.agwTurnTerminal)
+	// SubScope downstream client disconnect after Cell emitted an authoritative
+	// turn-terminal signal releases the SubScope POST fence cleanly (preserving
+	// parent holds), whereas an upstream mid-stream crash with a connected client
+	// (!sinkOut.clientDisconnect && !clientCanceled()) remains fail-closed per SSC-T03.
+	subScopeClientDisconnectedTerminal := subScopeTurnTerminal && relayErr != nil && (sinkOut.clientDisconnect || clientCanceled())
 	// Main-session authoritative SSE `: agw-turn-terminal true` (emitted by Cell right before
 	// fatal stream errors like ErrToolDeliveryUnknown) releases the hold even if the client
 	// disconnects before `event: error`, while strictly preserving SSC-T03's guardrail that
@@ -1084,18 +1085,14 @@ func (g *Gateway) executeMessagesOnLease(
 			slog.Warn("cell_compaction_settled_parent_hold_release_failed", "account_id", account.ID)
 		}
 		disposition = d
-	case relayErr == nil && subScopeTurnTerminal && !compactionSettledParent:
+	case ((relayErr == nil && subScopeTurnTerminal) || subScopeClientDisconnectedTerminal) && !compactionSettledParent:
 		d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
 		if tErr != nil {
 			slog.Warn("cell_subscope_terminal_hold_release_failed", "account_id", account.ID)
 		}
 		disposition = d
 	case mainScopeStreamTurnTerminal && !compactionSettledParent:
-		settleCtx := cellCtx
-		if settleCtx.Err() != nil {
-			settleCtx = context.Background()
-		}
-		d, tErr := accSeg.CompleteTurnTerminal(settleCtx)
+		d, tErr := accSeg.CompleteTurnTerminal(cellCtx)
 		if tErr != nil {
 			slog.Warn("cell_terminal_hold_release_failed", "account_id", account.ID)
 		}
@@ -1534,7 +1531,7 @@ func (g *Gateway) recordUpstreamError(
 	if segmentOutcome == "" && headers != nil {
 		segmentOutcome = strings.TrimSpace(headers.Get(SegmentOutcomeHeader))
 	}
-	reqID := upstreamCorrelationRequestID(headers)
+	reqID := UpstreamCorrelationRequestID(headers)
 	ev := UpstreamErrorEvent{
 		StatusCode:     statusCode,
 		Headers:        headers,
@@ -1562,7 +1559,7 @@ func (g *Gateway) writeFailoverExhausted(req SegmentRequest, failoverErr *failov
 			StatusCode:     failoverErr.statusCode,
 			Headers:        failoverErr.headers,
 			Body:           failoverErr.body,
-			RequestID:      upstreamCorrelationRequestID(failoverErr.headers),
+			RequestID:      UpstreamCorrelationRequestID(failoverErr.headers),
 			SegmentOutcome: failoverErr.segmentOutcome,
 			Kind:           "failover_exhausted",
 		})
