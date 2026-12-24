@@ -207,12 +207,7 @@ func TestRBOT06_CrossRepoWireParity_EndToEnd(t *testing.T) {
 				require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
 				assertZeroAGWHeaders(t, rec.Header())
 				require.Equal(t, 0, ledger.TotalActiveHolds())
-
-				require.Equal(t, int64(1), OpsErrorLogQueueLength())
-				job := <-opsErrorLogQueue
-				require.Equal(t, "request", job.entry.ErrorPhase)
-				require.Equal(t, "client", job.entry.ErrorOwner)
-				require.Nil(t, job.entry.UpstreamErrorsJSON)
+				require.Equal(t, int64(0), OpsErrorLogQueueLength(), "negotiable capability probe 400 must not pollute ops_error_logs")
 			})
 		}
 	})

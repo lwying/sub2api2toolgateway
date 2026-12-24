@@ -34,12 +34,15 @@ func TestRBOT05_Negotiable400_OpsAttributionPurification(t *testing.T) {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
 
-		require.Equal(t, int64(1), OpsErrorLogQueueLength(), "middleware should enqueue one ops log row")
+		if OpsErrorLogQueueLength() == 0 {
+			return rec, nil
+		}
+		require.Equal(t, int64(1), OpsErrorLogQueueLength(), "middleware should enqueue at most one ops log row")
 		job := <-opsErrorLogQueue
 		return rec, job.entry
 	}
 
-	t.Run("new Cell 400 refused_before_start negotiable_capability_rejected classified as request/client without upstream errors", func(t *testing.T) {
+	t.Run("new Cell 400 refused_before_start negotiable_capability_rejected suppresses ops_error_logs noise while preserving HTTP 400", func(t *testing.T) {
 		hdr := make(http.Header)
 		hdr.Set(cellgateway.ErrorCodeHeader, "negotiable_capability_rejected")
 		hdr.Set(cellgateway.OperationIDHeader, "op-neg-400")
@@ -59,13 +62,11 @@ func TestRBOT05_Negotiable400_OpsAttributionPurification(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 		require.Contains(t, rec.Body.String(), "unsupported request field: safeguards")
 		require.Empty(t, rec.Header().Get(cellgateway.ErrorCodeHeader))
-		require.Equal(t, "request", entry.ErrorPhase, "negotiable 400 must not be classified as upstream")
-		require.Equal(t, "client", entry.ErrorOwner, "negotiable 400 must be client-owned, not provider")
-		require.Nil(t, entry.UpstreamErrorsJSON, "negotiable 400 must NOT pollute ops_upstream_errors")
+		require.Nil(t, entry, "expected negotiable 400 client probe to skip ops_error_logs persistence")
 	})
 
 	for _, field := range []string{"safeguards", "speed"} {
-		t.Run("legacy Cell 400 refused_before_start without ErrorCodeHeader for "+field+" classified as request/client", func(t *testing.T) {
+		t.Run("legacy Cell 400 refused_before_start without ErrorCodeHeader for "+field+" suppresses ops_error_logs noise", func(t *testing.T) {
 			body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"unsupported request field: ` + field + `"}}`)
 			rec, entry := runThroughOps(t, cellgateway.UpstreamErrorEvent{
 				AccountID:      7,
@@ -80,9 +81,7 @@ func TestRBOT05_Negotiable400_OpsAttributionPurification(t *testing.T) {
 
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Contains(t, rec.Body.String(), "unsupported request field: "+field)
-			require.Equal(t, "request", entry.ErrorPhase)
-			require.Equal(t, "client", entry.ErrorOwner)
-			require.Nil(t, entry.UpstreamErrorsJSON)
+			require.Nil(t, entry, "legacy negotiable 400 client probe must skip ops_error_logs persistence")
 		})
 	}
 
@@ -102,6 +101,7 @@ func TestRBOT05_Negotiable400_OpsAttributionPurification(t *testing.T) {
 		})
 
 		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.NotNil(t, entry, "accepted upstream 400 must still be persisted in ops_error_logs")
 		require.Equal(t, "upstream", entry.ErrorPhase, "accepted 400 must remain upstream phase")
 		require.Equal(t, "provider", entry.ErrorOwner, "accepted 400 must remain provider owner")
 		require.NotNil(t, entry.UpstreamErrorsJSON, "accepted 400 must record ops_upstream_errors")

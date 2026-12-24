@@ -503,6 +503,7 @@ func (s *GatewayService) BuildCellSegmentHooks(
 			}
 			if isCellNegotiableCapabilityRefusal(ev) {
 				MarkOpsRequestScopedError(c, "invalid_request_error")
+				c.Set(OpsSkipPassthroughKey, true)
 				return
 			}
 			var hostAcc *Account
