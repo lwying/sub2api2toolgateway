@@ -548,40 +548,37 @@ func modelWeeklyScopeFamily(scope string) string {
 	return ""
 }
 
-// EvaluateSchedulingThresholdCooldown evaluates whether a subscription Cell's quota_snapshot.windows
-// has reached the effective account_scheduling_threshold (Tier 2 hard cap above 85% Sticky-only).
-// During a [resets_at, resets_at+jitter) hold without a post-reset observation, the returned deadline
-// is resets_at.Add(jitter) so Retry-After remains strictly positive.
-func EvaluateSchedulingThresholdCooldown(
+// SchedulingThresholdWindowCandidate captures one active subscription quota window
+// parsed from ToolGateway quota_snapshot.windows (shared between real-time hard-cap
+// enforcement and read-only service diagnostic evaluation).
+type SchedulingThresholdWindowCandidate struct {
+	Window      string
+	Scope       string
+	UsedPercent float64
+	Until       time.Time
+}
+
+// ScanSchedulingThresholdWindows extracts active subscription quota windows from
+// extra["quota_snapshot"].windows at now, including [resets_at, resets_at+jitter)
+// post-reset jitter hold windows. When modelFamilies is non-empty, matching
+// model_weekly windows are included alongside account-wide five_hour / seven_day windows.
+func ScanSchedulingThresholdWindows(
 	accountID int64,
-	credentials map[string]any,
 	extra map[string]any,
 	modelFamilies []string,
 	now time.Time,
-	platformThreshold int,
-) (bool, time.Time) {
-	threshold := ResolveEffectiveSchedulingThreshold(credentials, platformThreshold)
-	if threshold <= 0 || threshold >= 100 {
-		return false, time.Time{}
-	}
+) []SchedulingThresholdWindowCandidate {
 	if len(extra) == 0 {
-		return false, time.Time{}
+		return nil
 	}
 	quota, _ := extra["quota_snapshot"].(map[string]any)
 	windows, _ := quota["windows"].([]any)
 	if len(windows) == 0 {
-		return false, time.Time{}
+		return nil
 	}
 
 	jitter := StickyResetJitter(StickySeed(accountID, extra))
-	breached := false
-	var latestUntil time.Time
-	recordBreach := func(until time.Time) {
-		breached = true
-		if until.After(latestUntil) {
-			latestUntil = until
-		}
-	}
+	var out []SchedulingThresholdWindowCandidate
 
 	for _, rawWin := range windows {
 		w, ok := rawWin.(map[string]any)
@@ -590,16 +587,24 @@ func EvaluateSchedulingThresholdCooldown(
 		}
 		kind := strings.ToLower(strings.TrimSpace(stringFromAny(w["kind"])))
 		scope := strings.ToLower(strings.TrimSpace(stringFromAny(w["scope"])))
+		var winName string
 		switch kind {
-		case "five_hour", "seven_day":
+		case "five_hour":
 			if scope != "" {
 				continue
 			}
+			winName = "5h"
+		case "seven_day":
+			if scope != "" {
+				continue
+			}
+			winName = "7d"
 		case "model_weekly":
 			fam := modelWeeklyScopeFamily(scope)
 			if fam == "" || !slices.Contains(modelFamilies, fam) {
 				continue
 			}
+			winName = "7d"
 		default:
 			// Ignore "overage" (including normalized seven_day_overage_included) and unknown kinds.
 			continue
@@ -619,30 +624,74 @@ func EvaluateSchedulingThresholdCooldown(
 			}
 		}
 		util, hasUtil := ToFloat64(w["utilization"])
+		if !hasUtil {
+			continue
+		}
 
 		if resetsAt != nil && !resetsAt.After(now) {
-			if !observedAt.IsZero() && !observedAt.Before(*resetsAt) && (freshness == "" || freshness == "fresh") && hasUtil {
-				if util >= float64(threshold) {
-					recordBreach(now.Add(defaultSchedulingThresholdCooldown))
-				}
+			if !observedAt.IsZero() && !observedAt.Before(*resetsAt) && (freshness == "" || freshness == "fresh") {
+				out = append(out, SchedulingThresholdWindowCandidate{
+					Window:      winName,
+					Scope:       scope,
+					UsedPercent: util,
+					Until:       now.Add(defaultSchedulingThresholdCooldown),
+				})
 				continue
 			}
 			releaseAt := resetsAt.Add(jitter)
-			if now.Before(releaseAt) && hasUtil && util >= float64(threshold) {
-				recordBreach(releaseAt)
+			if now.Before(releaseAt) {
+				out = append(out, SchedulingThresholdWindowCandidate{
+					Window:      winName,
+					Scope:       scope,
+					UsedPercent: util,
+					Until:       releaseAt,
+				})
 			}
 			continue
 		}
 
-		if observedAt.IsZero() || (freshness != "" && freshness != "fresh") || !hasUtil {
+		if observedAt.IsZero() || (freshness != "" && freshness != "fresh") {
 			continue
 		}
-		if util >= float64(threshold) {
-			candUntil := now.Add(defaultSchedulingThresholdCooldown)
-			if resetsAt != nil && resetsAt.After(now) {
-				candUntil = *resetsAt
+		candUntil := now.Add(defaultSchedulingThresholdCooldown)
+		if resetsAt != nil && resetsAt.After(now) {
+			candUntil = *resetsAt
+		}
+		out = append(out, SchedulingThresholdWindowCandidate{
+			Window:      winName,
+			Scope:       scope,
+			UsedPercent: util,
+			Until:       candUntil,
+		})
+	}
+	return out
+}
+
+// EvaluateSchedulingThresholdCooldown evaluates whether a subscription Cell's quota_snapshot.windows
+// has reached the effective account_scheduling_threshold (Tier 2 hard cap above 85% Sticky-only).
+// During a [resets_at, resets_at+jitter) hold without a post-reset observation, the returned deadline
+// is resets_at.Add(jitter) so Retry-After remains strictly positive.
+func EvaluateSchedulingThresholdCooldown(
+	accountID int64,
+	credentials map[string]any,
+	extra map[string]any,
+	modelFamilies []string,
+	now time.Time,
+	platformThreshold int,
+) (bool, time.Time) {
+	threshold := ResolveEffectiveSchedulingThreshold(credentials, platformThreshold)
+	if threshold <= 0 || threshold >= 100 {
+		return false, time.Time{}
+	}
+
+	breached := false
+	var latestUntil time.Time
+	for _, cand := range ScanSchedulingThresholdWindows(accountID, extra, modelFamilies, now) {
+		if cand.UsedPercent >= float64(threshold) {
+			breached = true
+			if cand.Until.After(latestUntil) {
+				latestUntil = cand.Until
 			}
-			recordBreach(candUntil)
 		}
 	}
 

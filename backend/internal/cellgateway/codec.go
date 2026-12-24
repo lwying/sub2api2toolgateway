@@ -251,6 +251,7 @@ func containsInternalInfraToken(lower string) bool {
 		"tenant_not_ready",
 		"cell_route_unavailable",
 		"node_ingress",
+		"history_fork",
 	} {
 		if strings.Contains(lower, tok) {
 			return true
@@ -275,6 +276,9 @@ func containsInternalErrorText(msg string) bool {
 		"upstream_overloaded",
 		"upstream_safeguard_refused",
 		"upstream_invalid_request",
+		"upstream_permission_denied",
+		"upstream_request_too_large",
+		"conversation_history_diverged",
 		"tool_result_expired",
 	} {
 		if strings.Contains(lower, tok) {
@@ -338,9 +342,9 @@ func SanitizeClientErrorWithHeaders(statusCode int, respHeaders http.Header, raw
 
 	case http.StatusNotFound:
 		if IsModelNotFoundBody(rawBody) || errCode == "model_not_found" {
-			return http.StatusNotFound, "not_found_error", "model_not_found", MarshalAnthropicErrorJSON("not_found_error", "model_not_found"), ""
+			return http.StatusNotFound, "not_found_error", "model_not_found", MarshalAnthropicErrorJSON("not_found_error", "model_not_found"), "false"
 		}
-		return http.StatusNotFound, "not_found_error", "Route unavailable", MarshalAnthropicErrorJSON("not_found_error", "Route unavailable"), ""
+		return http.StatusNotFound, "not_found_error", "Route unavailable", MarshalAnthropicErrorJSON("not_found_error", "Route unavailable"), "false"
 
 	case http.StatusMethodNotAllowed:
 		const msg = "HTTP method not allowed for this endpoint."
@@ -354,6 +358,10 @@ func SanitizeClientErrorWithHeaders(statusCode int, respHeaders http.Header, raw
 		lowerErrField := strings.ToLower(strings.TrimSpace(jGetBytes(rawBody, "error").String()))
 		if errCode == "session_busy" || strings.Contains(lowerMsg, "session_busy") || lowerMsg == "busy" || lowerErrField == "busy" {
 			return http.StatusConflict, "conflict_error", ClientSessionBusyMessage, MarshalAnthropicErrorJSON("conflict_error", ClientSessionBusyMessage), ""
+		}
+		if errCode == "conversation_history_diverged" || strings.Contains(lowerMsg, "conversation_history_diverged") || strings.Contains(lowerMsg, "history_fork") {
+			const msg = "Conversation history has diverged from the server state. Please start a new conversation."
+			return http.StatusConflict, "conflict_error", msg, MarshalAnthropicErrorJSON("conflict_error", msg), "false"
 		}
 		et := rawErrType
 		if et == "" || et == "invalid_request_error" {
@@ -419,8 +427,12 @@ func sanitizeStreamErrorFrame(trimmed string) (statusCode int, errType, errMsg s
 		inferredStatus = http.StatusTooManyRequests
 	case lowerType == "overloaded_error" || strings.Contains(lowerMsg, "upstream_overloaded"):
 		inferredStatus = 529
-	case strings.EqualFold(rawErrMsg, "upstream_safeguard_refused"):
+	case strings.EqualFold(rawErrMsg, "upstream_safeguard_refused") || strings.EqualFold(rawErrMsg, "upstream_invalid_request"):
 		inferredStatus = http.StatusBadRequest
+	case strings.EqualFold(rawErrMsg, "upstream_permission_denied"):
+		inferredStatus = http.StatusForbidden
+	case strings.EqualFold(rawErrMsg, "upstream_request_too_large"):
+		inferredStatus = http.StatusRequestEntityTooLarge
 	case IsModelNotFoundBody([]byte(trimmed)):
 		inferredStatus = http.StatusNotFound
 	case containsInternalInfraToken(lowerMsg):

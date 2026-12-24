@@ -35,12 +35,13 @@ const (
 	ClientRateLimitMessage          = "Current account has reached its rate limit. Please try starting a new conversation."
 	ClientOverloadedMessage         = "Upstream service is temporarily overloaded. Please retry later."
 	ClientServiceUnavailableMessage = "Service temporarily unavailable. Please retry later or start a new conversation."
+	ClientServiceBusyMessage        = "Service is temporarily busy. Please retry later."
 	ClientSessionBusyMessage        = "Another request is currently in progress for this conversation. Please wait a moment and retry."
 )
 
 var (
 	ErrCellUnavailable        = errors.New(ClientServiceUnavailableMessage) //nolint:staticcheck // user-facing client sentence intentionally ends with a period
-	ErrCellBusy               = errors.New("all dedicated cells are busy")
+	ErrCellBusy               = errors.New(ClientServiceBusyMessage)        //nolint:staticcheck // user-facing client sentence intentionally ends with a period
 	ErrCellSessionOwner       = errors.New("conversation not resumable")
 	ErrInvalidCellSession     = errors.New("invalid conversation identifier")
 	ErrClientOSNotAllowed     = errors.New("client operating system is not permitted for this group")

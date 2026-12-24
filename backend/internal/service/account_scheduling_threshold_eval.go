@@ -2,10 +2,11 @@ package service
 
 import (
 	"encoding/json"
-	"math"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 )
 
 // AccountSchedulingThresholdDecision captures the pure pause decision for one account.
@@ -134,41 +135,7 @@ func accountSchedulingThresholdOverride(account *Account) (int, bool) {
 }
 
 func parseAccountSchedulingThresholdValue(raw any) (int, bool) {
-	var value int
-	switch v := raw.(type) {
-	case int:
-		value = v
-	case int64:
-		value = int(v)
-	case float64:
-		value = int(math.Round(v))
-	case float32:
-		value = int(math.Round(float64(v)))
-	case json.Number:
-		parsed, err := v.Float64()
-		if err != nil {
-			return 0, false
-		}
-		value = int(math.Round(parsed))
-	case string:
-		raw := strings.TrimSpace(v)
-		parsed, err := strconv.Atoi(raw)
-		if err == nil {
-			value = parsed
-			break
-		}
-		parsedFloat, floatErr := strconv.ParseFloat(raw, 64)
-		if floatErr != nil {
-			return 0, false
-		}
-		value = int(math.Round(parsedFloat))
-	default:
-		return 0, false
-	}
-	if value < 1 || value > 100 {
-		return 0, false
-	}
-	return value, true
+	return cellgateway.ParseAccountSchedulingThresholdValue(raw)
 }
 
 func lookupAccountSchedulingThreshold(thresholds map[string]int, platform string) (int, bool) {
@@ -320,54 +287,24 @@ func toolGatewayQuotaThresholdCandidates(account *Account, now time.Time) []*acc
 	if account == nil || len(account.Extra) == 0 {
 		return nil
 	}
-	quota, _ := account.Extra["quota_snapshot"].(map[string]any)
-	windows, _ := quota["windows"].([]any)
-	if len(windows) == 0 {
+	scanned := cellgateway.ScanSchedulingThresholdWindows(account.ID, account.Extra, nil, now)
+	if len(scanned) == 0 {
 		return nil
 	}
-	var candidates []*accountSchedulingThresholdCandidate
-	for _, rawWin := range windows {
-		w, ok := rawWin.(map[string]any)
-		if !ok {
+	candidates := make([]*accountSchedulingThresholdCandidate, 0, len(scanned))
+	for _, win := range scanned {
+		if win.UsedPercent <= 0 {
 			continue
 		}
-		kind, _ := w["kind"].(string)
-		kind = strings.ToLower(strings.TrimSpace(kind))
-		scope, _ := w["scope"].(string)
-		if strings.TrimSpace(scope) != "" {
-			continue
-		}
-		var winName string
-		switch kind {
-		case "five_hour":
-			winName = "5h"
-		case "seven_day":
-			winName = "7d"
-		default:
-			continue
-		}
-		freshness, _ := w["freshness"].(string)
-		freshness = strings.ToLower(strings.TrimSpace(freshness))
-		var observedAt time.Time
-		if rawObs, ok := w["observed_at"].(string); ok && strings.TrimSpace(rawObs) != "" {
-			if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawObs)); err == nil {
-				observedAt = parsed
-			}
-		}
-		if observedAt.IsZero() || (freshness != "" && freshness != "fresh") {
-			continue
-		}
-		until := parseSchedulingResetAt(w["resets_at"])
-		if until != nil && !until.After(now) && observedAt.Before(*until) {
-			continue
-		}
-		usedPercent := schedulingPercentValue(w["utilization"])
-		if usedPercent <= 0 {
-			continue
+		var until *time.Time
+		if !win.Until.IsZero() {
+			u := win.Until
+			until = &u
 		}
 		candidates = append(candidates, &accountSchedulingThresholdCandidate{
-			window:      winName,
-			usedPercent: usedPercent,
+			window:      win.Window,
+			scope:       win.Scope,
+			usedPercent: win.UsedPercent,
 			until:       until,
 		})
 	}

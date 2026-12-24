@@ -875,7 +875,7 @@ func (m *MemCellLedgerAdapter) beginLease(p CellPost, bound bool) (CellPost, Cel
 		stickyPolicy = ResolveGroupStickyPolicyFromSources(m.groupStickyPolicies, p.Key.Group, desc)
 		p.StickyPolicy = stickyPolicy
 	}
-	if p.PlatformSchedulingThreshold == 0 && len(m.platformSchedulingThresholds) > 0 {
+	if !p.PlatformSchedulingThresholdSet && p.PlatformSchedulingThreshold == 0 && len(m.platformSchedulingThresholds) > 0 {
 		p.PlatformSchedulingThreshold = m.platformSchedulingThresholds[domain.PlatformAnthropic]
 	}
 	wasGroupSticky := m.isGroupStickyLatchedLocked(acc.ID, p.Key.Group, now)

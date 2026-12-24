@@ -382,4 +382,111 @@ func TestQENT07_CrossRepoWireParityAndRollingUpgrade(t *testing.T) {
 		require.True(t, resPartial.hasBillableUsage)
 		require.Equal(t, 10, resPartial.usage.InputTokens)
 	})
+
+	t.Run("spec_review_fixes_history_diverged_sse_invalid_request_404_noretry_busy_and_mem_threshold_set", func(t *testing.T) {
+		// SPEC-M1: Legacy 409 leaking "conversation_history_diverged ... enable history_fork" is sanitized to canonical English.
+		recHist := httptest.NewRecorder()
+		WriteClientError(recHist, http.StatusConflict, nil, []byte(`{"type":"error","error":{"type":"conflict_error","message":"conversation_history_diverged: earlier messages were edited or rewound; start a new conversation or enable history_fork"}}`), false, nil)
+		require.Equal(t, http.StatusConflict, recHist.Code)
+		require.Equal(t, "false", recHist.Header().Get("X-Should-Retry"))
+		require.Contains(t, recHist.Body.String(), "Conversation history has diverged from the server state. Please start a new conversation.")
+		require.NotContains(t, strings.ToLower(recHist.Body.String()), "history_fork")
+
+		// SPEC-M3a: Legacy SSE emitting raw "upstream_invalid_request" is sanitized to canonical English.
+		mappedStatus, mappedType, mappedMsg, _ := sanitizeStreamErrorFrame(`{"type":"error","error":{"type":"invalid_request_error","message":"upstream_invalid_request"}}`)
+		require.Equal(t, http.StatusBadRequest, mappedStatus)
+		require.Equal(t, "invalid_request_error", mappedType)
+		require.Equal(t, "Invalid request rejected by upstream", mappedMsg)
+
+		// SPEC-M3b: 404 responses default X-Should-Retry: false even when upstream omitted the header.
+		rec404 := httptest.NewRecorder()
+		WriteClientError(rec404, http.StatusNotFound, nil, []byte(`{"type":"error","error":{"type":"not_found_error","message":"model_not_found"}}`), false, nil)
+		require.Equal(t, http.StatusNotFound, rec404.Code)
+		require.Equal(t, "false", rec404.Header().Get("X-Should-Retry"))
+		require.Contains(t, rec404.Body.String(), "model_not_found")
+
+		rec404Route := httptest.NewRecorder()
+		WriteClientError(rec404Route, http.StatusNotFound, nil, []byte(`{"type":"error","error":{"type":"not_found_error","message":"Not found"}}`), false, nil)
+		require.Equal(t, http.StatusNotFound, rec404Route.Code)
+		require.Equal(t, "false", rec404Route.Header().Get("X-Should-Retry"))
+
+		// SPEC-M3c: ErrCellBusy must not leak internal topology terminology ("dedicated cells").
+		require.NotContains(t, strings.ToLower(ErrCellBusy.Error()), "cell")
+		require.Equal(t, ClientServiceBusyMessage, ErrCellBusy.Error())
+
+		// SPEC-C2: MemCellLedgerAdapter.SelectAndLease respects PlatformSchedulingThresholdSet=true with threshold=0
+		// even when the ledger still holds a stale platform threshold map entry.
+		acc := newQENT01CellAccount(99703, "cell-mem-threshold-clear", "key-clear", 9903)
+		now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		_, ledger, gid := newQENT01Fixture(t, acc)
+		ledger.SetNow(func() time.Time { return now })
+
+		// Seed a confirmed binding while utilization is low.
+		seedErr := ledger.SelectAndLease(context.Background(), LeaseRequest{
+			Bound: false,
+			Post: CellPost{
+				Account: acc.ID,
+				Target:  acc.TargetDigest(),
+				Key:     SessionKey{Group: gid, User: 7, ID: "sess-mem-clear-1"},
+				Model:   "claude-sonnet-5-5",
+			},
+		}, func(c context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			disp := seg.MarkDispatched()
+			accSeg, aErr := disp.Accept(c)
+			require.NoError(t, aErr)
+			return accSeg.CompleteTurnTerminal(c)
+		})
+		require.NoError(t, seedErr)
+
+		// Now raise utilization to 96% and configure a stale 95% platform threshold on the ledger.
+		acc.Extra["quota_snapshot"] = map[string]any{
+			"windows": []any{
+				map[string]any{
+					"kind":        "five_hour",
+					"utilization": 96.0,
+					"freshness":   "fresh",
+					"observed_at": now.Add(-1 * time.Minute).Format(time.RFC3339),
+					"resets_at":   now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+			},
+		}
+		acc.GroupIDs = []int64{gid}
+		ledger.PutAccount(acc)
+		ledger.SetPlatformSchedulingThreshold("anthropic", 95)
+
+		// Without PlatformSchedulingThresholdSet, stale 95% ledger threshold blocks bound turn with CooldownError.
+		errBlocked := ledger.SelectAndLease(context.Background(), LeaseRequest{
+			Bound: true,
+			Post: CellPost{
+				Account: acc.ID,
+				Target:  acc.TargetDigest(),
+				Key:     SessionKey{Group: gid, User: 7, ID: "sess-mem-clear-1"},
+				Model:   "claude-sonnet-5-5",
+			},
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		})
+		var cdErr *CooldownError
+		require.ErrorAs(t, errBlocked, &cdErr)
+
+		// With PlatformSchedulingThresholdSet=true and PlatformSchedulingThreshold=0 (host cleared threshold),
+		// MemCellLedgerAdapter must NOT fall back to the stale 95% map entry (matching PG adapter).
+		entered := false
+		errCleared := ledger.SelectAndLease(context.Background(), LeaseRequest{
+			Bound: true,
+			Post: CellPost{
+				Account:                        acc.ID,
+				Target:                         acc.TargetDigest(),
+				Key:                            SessionKey{Group: gid, User: 7, ID: "sess-mem-clear-1"},
+				Model:                          "claude-sonnet-5-5",
+				PlatformSchedulingThreshold:    0,
+				PlatformSchedulingThresholdSet: true,
+			},
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			entered = true
+			return seg.AbortBeforeSend(), nil
+		})
+		require.NoError(t, errCleared)
+		require.True(t, entered)
+	})
 }
