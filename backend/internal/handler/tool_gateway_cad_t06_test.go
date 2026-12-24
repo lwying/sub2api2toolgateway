@@ -919,7 +919,8 @@ func TestToolGatewayAllCandidatesProfitVetoedFailsImmediatelyWithoutWaitStall(t 
 	require.Zero(t, blockingLedger.waitCalls.Load(), "all-profit-vetoed candidates must NEVER enter waiter.Wait")
 	require.Less(t, elapsed, 300*time.Millisecond, "must fail immediately without stalling on queue wait")
 	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
-	require.Contains(t, w.Body.String(), "rejected by group profit control")
+	require.Contains(t, w.Body.String(), cellgateway.ClientServiceUnavailableMessage)
+	require.NotContains(t, strings.ToLower(w.Body.String()), "profit control")
 
 	concCache.mu.Lock()
 	activeSlots := len(concCache.activeAccountSlots)

@@ -93,35 +93,34 @@ func (a *PostgresRedisCellLedgerAdapter) SelectAndLease(
 		req.Post.PlatformSchedulingThreshold = a.resolvePlatformSchedulingThreshold(ctx)
 	}
 
-	svcPost := toServiceCellPost(req.Post)
-	if err := a.pins.Begin(ctx, &svcPost, req.Bound); err != nil {
+	if err := a.pins.Begin(ctx, &req.Post, req.Bound); err != nil {
 		return err
 	}
 
 	ops := cellgateway.SegmentBackendOps{
 		Accept: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.Accept(c, toServiceCellPost(p))
+			return a.pins.Accept(c, p)
 		},
 		AbortOrPreBind: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.Finish(c, toServiceCellPost(p), true)
+			return a.pins.Finish(c, p, true)
 		},
 		CompleteTerminal: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.Finish(c, toServiceCellPost(p), false)
+			return a.pins.Finish(c, p, false)
 		},
 		CompleteToolWait: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.ToolWait(c, toServiceCellPost(p))
+			return a.pins.ToolWait(c, p)
 		},
 		Retain: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.Retain(c, toServiceCellPost(p))
+			return a.pins.Retain(c, p)
 		},
 		SettleParentToolWait: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.SettleParentToolWait(c, toServiceCellPost(p))
+			return a.pins.SettleParentToolWait(c, p)
 		},
 		MarkTerminalKeepPost: func(c context.Context, p cellgateway.CellPost) error {
-			return a.pins.MarkTerminalKeepPost(c, toServiceCellPost(p))
+			return a.pins.MarkTerminalKeepPost(c, p)
 		},
 	}
-	return cellgateway.DriveThreeStageLease(ctx, fromServiceCellPost(svcPost), *acc, ops, fn)
+	return cellgateway.DriveThreeStageLease(ctx, req.Post, *acc, ops, fn)
 }
 
 func (a *PostgresRedisCellLedgerAdapter) resolveGroupStickyPolicy(ctx context.Context, groupID int64) *cellgateway.StickyPolicy {
@@ -229,7 +228,7 @@ func (a *PostgresRedisCellLedgerAdapter) SnapshotFleet(ctx context.Context, req 
 
 // LookupSession returns a confirmed bound Cell account ID (0 if unbound, ErrCellBusy if provisional).
 func (a *PostgresRedisCellLedgerAdapter) LookupSession(ctx context.Context, key cellgateway.SessionKey) (int64, error) {
-	return a.pins.Lookup(ctx, service.CellSessionKey{Group: key.Group, User: key.User, ID: key.ID})
+	return a.pins.Lookup(ctx, key)
 }
 
 // GroupMode classifies groupID for ToolGateway routing.
@@ -592,60 +591,6 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 		} else if wasSticky {
 			_ = rdb.Del(lCtx, key).Err()
 		}
-	}
-}
-
-func toServiceCellPost(p cellgateway.CellPost) service.CellPost {
-	return service.CellPost{
-		Model:                          p.Model,
-		ToolResult:                     p.ToolResult,
-		ToolWait:                       p.ToolWait,
-		PenetratesHardCooldown:         p.PenetratesHardCooldown,
-		Continuation:                   p.Continuation,
-		HistoryForkSeed:                p.HistoryForkSeed,
-		Key:                            service.CellSessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
-		Account:                        p.Account,
-		Target:                         p.Target,
-		Fence:                          p.Fence,
-		CountOnly:                      p.CountOnly,
-		New:                            p.New,
-		SideRequest:                    p.SideRequest,
-		SubScope:                       p.SubScope,
-		CreatedHold:                    p.CreatedHold,
-		StickyPolicy:                   p.StickyPolicy,
-		PlatformSchedulingThreshold:    p.PlatformSchedulingThreshold,
-		PlatformSchedulingThresholdSet: p.PlatformSchedulingThresholdSet,
-		ClientEcosystem: service.CellClientEcosystem{
-			OS:      service.CellClientOS(p.ClientEcosystem.OS),
-			Surface: service.CellClientSurface(p.ClientEcosystem.Surface),
-		},
-	}
-}
-
-func fromServiceCellPost(p service.CellPost) cellgateway.CellPost {
-	return cellgateway.CellPost{
-		Model:                          p.Model,
-		ToolResult:                     p.ToolResult,
-		ToolWait:                       p.ToolWait,
-		PenetratesHardCooldown:         p.PenetratesHardCooldown,
-		Continuation:                   p.Continuation,
-		HistoryForkSeed:                p.HistoryForkSeed,
-		Key:                            cellgateway.SessionKey{Group: p.Key.Group, User: p.Key.User, ID: p.Key.ID},
-		Account:                        p.Account,
-		Target:                         p.Target,
-		Fence:                          p.Fence,
-		CountOnly:                      p.CountOnly,
-		New:                            p.New,
-		SideRequest:                    p.SideRequest,
-		SubScope:                       p.SubScope,
-		CreatedHold:                    p.CreatedHold,
-		StickyPolicy:                   p.StickyPolicy,
-		PlatformSchedulingThreshold:    p.PlatformSchedulingThreshold,
-		PlatformSchedulingThresholdSet: p.PlatformSchedulingThresholdSet,
-		ClientEcosystem: cellgateway.ClientEcosystem{
-			OS:      cellgateway.ClientOS(p.ClientEcosystem.OS),
-			Surface: cellgateway.ClientSurface(p.ClientEcosystem.Surface),
-		},
 	}
 }
 

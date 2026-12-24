@@ -7,36 +7,34 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/tidwall/gjson"
 )
 
 // CellClientOS is the normalized client workspace OS extracted read-only from
 // inbound /v1/messages metadata for anti-correlation Cell scheduling.
-type CellClientOS string
+type CellClientOS = cellgateway.ClientOS
 
 const (
-	CellClientOSUnknown CellClientOS = "unknown"
-	CellClientOSWindows CellClientOS = "windows"
-	CellClientOSMacOS   CellClientOS = "macos"
-	CellClientOSLinux   CellClientOS = "linux"
+	CellClientOSUnknown = cellgateway.ClientOSUnknown
+	CellClientOSWindows = cellgateway.ClientOSWindows
+	CellClientOSMacOS   = cellgateway.ClientOSMacOS
+	CellClientOSLinux   = cellgateway.ClientOSLinux
 )
 
 // CellClientSurface is the normalized client surface extracted read-only from
 // inbound /v1/messages tools and headers for anti-correlation Cell scheduling.
-type CellClientSurface string
+type CellClientSurface = cellgateway.ClientSurface
 
 const (
-	CellClientSurfaceAPI     CellClientSurface = "api"
-	CellClientSurfaceCLI     CellClientSurface = "cli"
-	CellClientSurfaceDesktop CellClientSurface = "desktop"
+	CellClientSurfaceAPI     = cellgateway.ClientSurfaceAPI
+	CellClientSurfaceCLI     = cellgateway.ClientSurfaceCLI
+	CellClientSurfaceDesktop = cellgateway.ClientSurfaceDesktop
 )
 
 // CellClientEcosystem captures the read-only client OS and surface signature
 // of an inbound request without altering a single byte of the request body.
-type CellClientEcosystem struct {
-	OS      CellClientOS
-	Surface CellClientSurface
-}
+type CellClientEcosystem = cellgateway.ClientEcosystem
 
 // CellRecentEcosystem records the most recent client ecosystem observed on a Cell.
 type CellRecentEcosystem struct {

@@ -27,34 +27,11 @@ func (a *Account) cellAdmitsPost(p CellPost, now time.Time) bool {
 	return a.CellAdmitsPostWithLatch(p, now, false)
 }
 
-func TestServiceCellPostToCellGatewayPreservesAllFields(t *testing.T) {
-	require.Equal(t, reflect.TypeOf(CellPost{}).NumField(), reflect.TypeOf(cellgateway.CellPost{}).NumField(),
-		"service.CellPost and cellgateway.CellPost field count must stay in sync")
-	src := CellPost{
-		Model:                          "claude-sonnet-5-5",
-		ToolResult:                     true,
-		ToolWait:                       true,
-		PenetratesHardCooldown:         true,
-		Continuation:                   true,
-		HistoryForkSeed:                true,
-		Key:                            CellSessionKey{Group: 1, User: 2, ID: "sess"},
-		Account:                        42,
-		Fence:                          "fence-1",
-		CountOnly:                      true,
-		New:                            true,
-		SideRequest:                    true,
-		SubScope:                       true,
-		CreatedHold:                    true,
-		StickyPolicy:                   &CellStickyPolicy{EnterPercent: 85, ExitPercent: 75},
-		PlatformSchedulingThreshold:    95,
-		PlatformSchedulingThresholdSet: true,
-		ClientEcosystem:                CellClientEcosystem{OS: CellClientOSWindows, Surface: CellClientSurfaceDesktop},
-	}
-	dst := serviceCellPostToCellGateway(src)
-	require.True(t, dst.PlatformSchedulingThresholdSet)
-	require.Equal(t, 95, dst.PlatformSchedulingThreshold)
-	require.Equal(t, src.Model, dst.Model)
-	require.Equal(t, src.Account, dst.Account)
+func TestServiceCellPostAliasesCellGatewayCellPost(t *testing.T) {
+	require.Equal(t, reflect.TypeOf(cellgateway.CellPost{}), reflect.TypeOf(CellPost{}),
+		"service.CellPost must remain an exact type alias of cellgateway.CellPost")
+	require.Equal(t, reflect.TypeOf(cellgateway.SessionKey{}), reflect.TypeOf(CellSessionKey{}))
+	require.Equal(t, reflect.TypeOf(cellgateway.ClientEcosystem{}), reflect.TypeOf(CellClientEcosystem{}))
 }
 
 type cellLifecycleTestRepo struct {

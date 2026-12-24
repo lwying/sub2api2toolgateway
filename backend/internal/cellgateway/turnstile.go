@@ -20,7 +20,6 @@ const (
 	defaultSelectionWaitTimeout         = 30 * time.Second
 	defaultQueueMaxWaiting              = 100
 	maxProfitControlVetoAttempts        = 10
-	profitVetoExhaustedMessage          = "No available accounts: all candidates rejected by group profit control"
 )
 
 var errProfitVetoExhausted = errors.New("all candidates rejected by group profit control")
@@ -221,7 +220,7 @@ func (g *Gateway) HandleSegment(ctx context.Context, req SegmentRequest) (bool, 
 					if req.Hooks.OnRoutingCapacityLimited != nil {
 						req.Hooks.OnRoutingCapacityLimited()
 					}
-					g.writeTurnstileError(req, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, nil)
+					g.writeTurnstileError(req, http.StatusServiceUnavailable, "api_error", ClientServiceUnavailableMessage, nil)
 					return true, receipt, nil
 				}
 				if isSelectionError(attemptErr) {
