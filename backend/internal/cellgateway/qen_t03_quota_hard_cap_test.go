@@ -46,7 +46,7 @@ func setQuotaWindows(acc *CellAccount, windows ...map[string]any) {
 	acc.Extra["quota_snapshot"] = map[string]any{"windows": list}
 }
 
-func TestQENT03_TwoTierQuotaHardCap_BoundIntercepts429_ToolResultPenetrates(t *testing.T) {
+func TestQENT03_TwoTierQuotaHardCap_BoundIntercepts429_ToolResultZeroPenetration(t *testing.T) {
 	baseNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	resetAt := baseNow.Add(2 * time.Hour)
 
@@ -254,17 +254,23 @@ func TestQENT03_TwoTierQuotaHardCap_BoundIntercepts429_ToolResultPenetrates(t *t
 		})
 	}
 
-	// 2c. Confirmed in-flight tool_result continuation PENETRATES 95% hard cap!
-	wPen, _, err := dispatch(sidToolWait, "claude-sonnet-5-5", toolResultBody, nil, func(acc *CellAccount) (*http.Response, error) {
-		require.Equal(t, accA.ID, acc.ID)
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     makeQENT01Header("Content-Type", "application/json", SegmentOutcomeHeader, "accepted", TurnTerminalHeader, "true"),
-			Body:       io.NopCloser(strings.NewReader(`{"id":"msg_settled","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"settled"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":5}}`)),
-		}, nil
+	// 2c. SQD-01 supersedes QEN-01: confirmed in-flight tool_result continuation is STRICTLY
+	// rejected with 429 at 95% (zero DoIngress, hold & binding preserved intact).
+	wPen, _, _ := dispatch(sidToolWait, "claude-sonnet-5-5", toolResultBody, nil, func(_ *CellAccount) (*http.Response, error) {
+		t.Fatal("in-flight tool_result must NOT penetrate 95% hard cap under SQD-01")
+		return nil, nil
 	})
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, wPen.Code, "in-flight tool_result must penetrate 95% hard cap")
+	require.Equal(t, http.StatusTooManyRequests, wPen.Code, "in-flight tool_result must return 429 at 95% hard cap")
+	require.NotEmpty(t, wPen.Header().Get("Retry-After"))
+	require.JSONEq(t, `{"type":"error","error":{"type":"rate_limit_error","message":"`+ClientRateLimitMessage+`"}}`, wPen.Body.String())
+	holdExists, holdProv, _, _, holdTerminal, holdTW := ledger.InspectHoldView(accA.ID, sidToolWait)
+	require.True(t, holdExists, "active run_hold must remain intact after local 429 rejection")
+	require.False(t, holdProv)
+	require.False(t, holdTerminal)
+	require.True(t, holdTW, "tool_wait must remain true after local 429 rejection")
+	pinnedID, boundOK := ledger.InspectBinding(gid, sidToolWait)
+	require.True(t, boundOK)
+	require.Equal(t, accA.ID, pinnedID)
 
 	// 2d. Jitter window [resets_at, resets_at + jitter) keeps positive Retry-After using resets_at.Add(jitter)!
 	jitter := StickyResetJitter(StickySeed(accA.ID, accA.Extra))
@@ -294,7 +300,7 @@ func TestQENT03_TwoTierQuotaHardCap_BoundIntercepts429_ToolResultPenetrates(t *t
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, wRecovered.Code)
 
-	// 2f. Raising account_scheduling_threshold to 100 immediately restores BOTH bound & fresh sessions at 96%!
+	// 2f. Raising account_scheduling_threshold to 100 immediately restores BOTH bound idle & in-flight tool_result at 96%!
 	setNow(baseNow)
 	setQuotaWindows(&accA, makeQuotaWindow("five_hour", "", 96.0, baseNow, resetAt))
 	accA.Credentials["account_scheduling_threshold"] = 100
@@ -309,6 +315,19 @@ func TestQENT03_TwoTierQuotaHardCap_BoundIntercepts429_ToolResultPenetrates(t *t
 	})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, wOverride.Code)
+
+	wTWRecovered, _, err := dispatch(sidToolWait, "claude-sonnet-5-5", toolResultBody, nil, func(acc *CellAccount) (*http.Response, error) {
+		require.Equal(t, accA.ID, acc.ID)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     makeQENT01Header("Content-Type", "application/json", SegmentOutcomeHeader, "accepted", TurnTerminalHeader, "true"),
+			Body:       io.NopCloser(strings.NewReader(`{"id":"msg_settled_100","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"settled"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":5}}`)),
+		}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, wTWRecovered.Code, "raising threshold to 100 must immediately unblock in-flight tool_result")
+	holdAfter, _, _, _, _, _ := ledger.InspectHoldView(accA.ID, sidToolWait)
+	require.False(t, holdAfter, "in-flight tool_wait hold must settle cleanly after recovery")
 }
 
 func TestQENT03_ModelWeekly_Fable_Mapping_CompositeScope_Overage_And_LegacyJSONImmunity(t *testing.T) {

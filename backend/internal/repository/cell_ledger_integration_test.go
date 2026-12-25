@@ -504,21 +504,20 @@ func TestQENT03_PostgresBeginQuotaHardCapAndTempUnschedImmunity(t *testing.T) {
 	require.Equal(t, "rate_limited", boundCD.State)
 	require.WithinDuration(t, resetAt, boundCD.Until, time.Second)
 
-	// 3. Confirmed active tool_wait tool_result MUST penetrate 96% hard cap AND legacy JSON temp_unschedulable_reason!
-	var penetrated bool
+	// 3. SQD-01: confirmed active tool_wait tool_result MUST NOT penetrate 96% hard cap (returns *CooldownError{State:"rate_limited"}, leaving hold intact).
 	penErr := ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
 		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidTW}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5", ToolResult: true},
 		Bound: true,
-	}, func(c context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
-		penetrated = seg.Post().PenetratesHardCooldown
-		accSeg, aErr := seg.MarkDispatched().Accept(c)
-		require.NoError(t, aErr)
-		return accSeg.CompleteTurnTerminal(c)
+	}, func(_ context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		t.Fatal("active tool_result must not penetrate 96% scheduling threshold")
+		return seg.AbortBeforeSend(), nil
 	})
-	require.NoError(t, penErr)
-	require.True(t, penetrated)
+	var penCD *cellgateway.CooldownError
+	require.ErrorAs(t, penErr, &penCD)
+	require.Equal(t, "rate_limited", penCD.State)
+	require.WithinDuration(t, resetAt, penCD.Until, time.Second)
 
-	// 4. Setting per-account credentials.account_scheduling_threshold = 100 immediately restores BOTH fresh and bound!
+	// 4. Setting per-account credentials.account_scheduling_threshold = 100 immediately restores BOTH bound idle and in-flight tool_result!
 	_, err = integrationDB.ExecContext(ctx,
 		`UPDATE accounts SET credentials = credentials || '{"account_scheduling_threshold":100}'::jsonb WHERE id = $1`, acc.ID)
 	require.NoError(t, err)
@@ -527,6 +526,14 @@ func TestQENT03_PostgresBeginQuotaHardCapAndTempUnschedImmunity(t *testing.T) {
 		Bound: true,
 	}, func(_ context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
 		return seg.AbortBeforeSend(), nil
+	}))
+	require.NoError(t, ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+		Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: g.ID, User: 7001, ID: sidTW}, Account: acc.ID, Target: target, Model: "claude-sonnet-5-5", ToolResult: true},
+		Bound: true,
+	}, func(c context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+		accSeg, aErr := seg.MarkDispatched().Accept(c)
+		require.NoError(t, aErr)
+		return accSeg.CompleteTurnTerminal(c)
 	}))
 
 	// 5. Non-threshold ops temp_unschedulable_reason MUST still reject as ErrCellUnavailable (NOT *CooldownError).

@@ -824,3 +824,61 @@ func TestCellContinuationTerminalRateLimitReleasesHold(t *testing.T) {
 		require.True(t, exists, "non-terminal 409 without X-AGW-Turn-Terminal must retain active run_hold")
 	})
 }
+
+func TestSQDT01_ServiceCellAdmits_ZeroPenetrationOnThreshold_TransientOverloadAllowed(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(time.Hour)
+	a := lifecycleTestAccount()
+	a.ID = 955
+	a.Credentials["account_scheduling_threshold"] = 95
+	a.Extra["quota_snapshot"] = map[string]any{
+		"windows": []any{
+			map[string]any{
+				"kind":        "five_hour",
+				"utilization": 96.0,
+				"freshness":   "fresh",
+				"observed_at": now.Format(time.RFC3339Nano),
+				"resets_at":   resetAt.Format(time.RFC3339Nano),
+			},
+		},
+	}
+
+	// Scheduling threshold MUST NOT be penetrated even with PenetratesHardCooldown=true.
+	threshActive, threshUntil := a.CellSchedulingThresholdDetail("claude-sonnet-5-5", now, 0)
+	require.True(t, threshActive)
+	require.Equal(t, resetAt, threshUntil)
+	baseState, _ := a.CellBaseHardCooldownDetail("claude-sonnet-5-5", now)
+	require.Empty(t, baseState)
+
+	require.False(t, a.CellAdmits(CellPost{
+		Model:                  "claude-sonnet-5-5",
+		ToolResult:             true,
+		PenetratesHardCooldown: true,
+	}, now))
+
+	// Under 95% with transient OverloadUntil -> PenetratesHardCooldown=true MUST still be admitted.
+	ovUntil := now.Add(5 * time.Minute)
+	a.OverloadUntil = &ovUntil
+	a.Extra["quota_snapshot"] = map[string]any{
+		"windows": []any{
+			map[string]any{
+				"kind":        "five_hour",
+				"utilization": 50.0,
+				"freshness":   "fresh",
+				"observed_at": now.Format(time.RFC3339Nano),
+				"resets_at":   resetAt.Format(time.RFC3339Nano),
+			},
+		},
+	}
+	threshActive2, _ := a.CellSchedulingThresholdDetail("claude-sonnet-5-5", now, 0)
+	require.False(t, threshActive2)
+	baseState2, baseUntil2 := a.CellBaseHardCooldownDetail("claude-sonnet-5-5", now)
+	require.Equal(t, "overloaded", baseState2)
+	require.Equal(t, ovUntil, baseUntil2)
+
+	require.True(t, a.CellAdmits(CellPost{
+		Model:                  "claude-sonnet-5-5",
+		ToolResult:             true,
+		PenetratesHardCooldown: true,
+	}, now))
+}

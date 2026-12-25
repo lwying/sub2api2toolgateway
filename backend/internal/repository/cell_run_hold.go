@@ -121,11 +121,17 @@ func (s *cellPinStore) Begin(ctx context.Context, post *service.CellPost, bound 
 	if !a.CellAdmitsPostWithLatch(p, now, wasGroupSticky) {
 		return service.ErrCellUnavailable
 	}
+	if threshActive, threshUntil := a.CellSchedulingThresholdDetail(p.Model, now, p.PlatformSchedulingThreshold); threshActive {
+		if bound {
+			return &cellgateway.CooldownError{State: "rate_limited", Until: threshUntil, Reason: "account_scheduling_threshold"}
+		}
+		return service.ErrCellUnavailable
+	}
 	if !p.PenetratesHardCooldown {
 		if !a.CellNodeSchedulable() {
 			return service.ErrCellUnavailable
 		}
-		if cdState, cdUntil := a.CellHardCooldownDetailWithThreshold(p.Model, now, p.PlatformSchedulingThreshold); cdState != "" {
+		if cdState, cdUntil := a.CellBaseHardCooldownDetail(p.Model, now); cdState != "" {
 			if bound && (cdState == "rate_limited" || cdState == "overloaded") {
 				return &cellgateway.CooldownError{State: cdState, Until: cdUntil}
 			}

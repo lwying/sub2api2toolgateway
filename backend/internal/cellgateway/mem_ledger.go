@@ -882,11 +882,17 @@ func (m *MemCellLedgerAdapter) beginLease(p CellPost, bound bool) (CellPost, Cel
 	if !acc.admitsPost(p, now, wasGroupSticky) {
 		return p, CellAccount{}, ErrCellUnavailable
 	}
+	if threshActive, threshUntil := acc.SchedulingThresholdDetail(p.Model, now, p.PlatformSchedulingThreshold); threshActive {
+		if bound {
+			return p, CellAccount{}, &CooldownError{State: "rate_limited", Until: threshUntil, Reason: "account_scheduling_threshold"}
+		}
+		return p, CellAccount{}, ErrCellUnavailable
+	}
 	if !p.PenetratesHardCooldown {
 		if !NodeSchedulable(acc.Extra) {
 			return p, CellAccount{}, ErrCellUnavailable
 		}
-		if cdState, cdUntil := acc.HardCooldownDetailWithThreshold(p.Model, now, p.PlatformSchedulingThreshold); cdState != "" {
+		if cdState, cdUntil := acc.BaseHardCooldownDetail(p.Model, now); cdState != "" {
 			if bound && (cdState == "rate_limited" || cdState == "overloaded") {
 				return p, CellAccount{}, &CooldownError{State: cdState, Until: cdUntil}
 			}

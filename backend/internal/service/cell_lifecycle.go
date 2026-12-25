@@ -45,6 +45,16 @@ func (a *Account) CellHardCooldown(requestedModel string, now time.Time) bool {
 	return a.toCellGatewayAccount().HardCooldown(requestedModel, now)
 }
 
+// CellSchedulingThresholdDetail delegates to cellgateway.CellAccount.SchedulingThresholdDetail.
+func (a *Account) CellSchedulingThresholdDetail(requestedModel string, now time.Time, platformThreshold int) (bool, time.Time) {
+	return a.toCellGatewayAccount().SchedulingThresholdDetail(requestedModel, now, platformThreshold)
+}
+
+// CellBaseHardCooldownDetail delegates to cellgateway.CellAccount.BaseHardCooldownDetail.
+func (a *Account) CellBaseHardCooldownDetail(requestedModel string, now time.Time) (string, time.Time) {
+	return a.toCellGatewayAccount().BaseHardCooldownDetail(requestedModel, now)
+}
+
 // CellHardCooldownDetailWithThreshold delegates to cellgateway.CellAccount.HardCooldownDetailWithThreshold.
 func (a *Account) CellHardCooldownDetailWithThreshold(requestedModel string, now time.Time, platformThreshold int) (string, time.Time) {
 	return a.toCellGatewayAccount().HardCooldownDetailWithThreshold(requestedModel, now, platformThreshold)

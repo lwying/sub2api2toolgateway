@@ -406,7 +406,7 @@ func (g *Gateway) selectAndRunAttempt(
 				freshPost.Account = latest.ID
 				freshPost.Target = latest.TargetDigest()
 
-				if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, latest, closeWaiter); shortWrote || shortErr != nil {
+				if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, latest, closeWaiter, false); shortWrote || shortErr != nil {
 					if slotRelease != nil {
 						slotRelease()
 					}
@@ -442,6 +442,11 @@ func (g *Gateway) selectAndRunAttempt(
 				if *profitVetoCount > 0 {
 					return nil, false, errProfitVetoExhausted
 				}
+				if len(excluded) == 0 {
+					if cdErr := g.findCappedCandidateCooldown(waitCtx, req, post, candidates, snap, now); cdErr != nil {
+						return nil, false, cdErr
+					}
+				}
 				return nil, false, ErrCellUnavailable
 			}
 		}
@@ -473,6 +478,9 @@ func (g *Gateway) runBoundAttempt(
 	if err != nil || acc == nil {
 		return nil, false, ErrCellUnavailable
 	}
+	if req.Hooks.OnAccountSelected != nil {
+		req.Hooks.OnAccountSelected(acc)
+	}
 	boundPost := post
 	boundPost.New = false
 	boundPost.SideRequest = false
@@ -480,19 +488,45 @@ func (g *Gateway) runBoundAttempt(
 	boundPost.Target = acc.TargetDigest()
 
 	now := g.now()
-	cdState, cdUntil := acc.HardCooldownDetailWithThreshold(boundPost.Model, now, boundPost.PlatformSchedulingThreshold)
 	if !g.isBoundPostEligible(ctx, req, acc, boundPost, now) {
-		return nil, false, ErrCellUnavailable
-	}
-	if cdState != "" && !boundPost.CanCheckCooldownException() {
-		if cdState == "rate_limited" || cdState == "overloaded" {
-			return nil, false, &CooldownError{State: cdState, Until: cdUntil}
-		}
 		return nil, false, ErrCellUnavailable
 	}
 	admitted, admErr := g.ledger.IsAdmitted(ctx, acc.ID, acc.TargetDigest())
 	if admErr != nil || !admitted {
 		return nil, false, ErrCellUnavailable
+	}
+
+	// Unconditional zero-penetration scheduling threshold hard-stop gate (ignores CanCheckCooldownException).
+	if threshActive, threshUntil := acc.SchedulingThresholdDetail(boundPost.Model, now, boundPost.PlatformSchedulingThreshold); threshActive {
+		if req.Hooks.OnClientBusinessLimited != nil {
+			req.Hooks.OnClientBusinessLimited("account_scheduling_threshold")
+		}
+		return nil, false, &CooldownError{State: "rate_limited", Until: threshUntil}
+	}
+
+	// Transient base hard cooldown (overloaded / rate_limited) keeps ADR-0010 tool_result settlement exemption.
+	if !boundPost.CanCheckCooldownException() {
+		if cdState, cdUntil := acc.BaseHardCooldownDetail(boundPost.Model, now); cdState != "" {
+			if cdState == "rate_limited" || cdState == "overloaded" {
+				return nil, false, &CooldownError{State: cdState, Until: cdUntil}
+			}
+			return nil, false, ErrCellUnavailable
+		}
+	}
+
+	// 85%..94% Sticky-only brand-new child subagent gate (strictly X-Claude-Code-Agent-Id without Continuation/ToolResult/CountOnly/subpath).
+	if !boundPost.CountOnly && !isSubpath && headerHasValue(req.Header, "X-Claude-Code-Agent-Id") && !boundPost.Continuation && !boundPost.ToolResult {
+		wasGroupSticky := false
+		if boundPost.Key.Group > 0 {
+			wasGroupSticky, _ = g.ledger.IsGroupStickyLatched(ctx, acc.ID, boundPost.Key.Group)
+		}
+		if EvaluateTrafficGroupStickyOnly(acc.ID, acc.Extra, now, boundPost.StickyPolicy, wasGroupSticky) {
+			if req.Hooks.OnClientBusinessLimited != nil {
+				req.Hooks.OnClientBusinessLimited("sticky_only_new_scope")
+			}
+			stickyUntil := StickyOnlyRetryUntil(acc.ID, acc.Extra, now, boundPost.StickyPolicy, wasGroupSticky)
+			return nil, false, &CooldownError{State: "rate_limited", Until: stickyUntil}
+		}
 	}
 
 	// HostAttemptGate Step 3: Account content moderation.
@@ -502,9 +536,6 @@ func (g *Gateway) runBoundAttempt(
 
 	// HostAttemptGate Step 4: Root Messages-only Warmup local intercept (zero hold, zero slot).
 	if !req.CountOnly && !isSubpath && acc.IsInterceptWarmupEnabled() && req.Hooks.TryInterceptWarmup != nil {
-		if req.Hooks.OnAccountSelected != nil {
-			req.Hooks.OnAccountSelected(acc)
-		}
 		if req.Hooks.TryInterceptWarmup(acc) {
 			return nil, true, nil
 		}
@@ -520,12 +551,157 @@ func (g *Gateway) runBoundAttempt(
 		}
 	}
 
-	if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, acc, nil); shortWrote || shortErr != nil {
+	if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, acc, nil, true); shortWrote || shortErr != nil {
 		return nil, shortWrote, shortErr
 	}
 
 	receipt, wroteResp, _, execErr := g.executeLeasedAttempt(ctx, req, boundPost, acc, false, false, isSubpath, nil, nil)
+	var cdErr *CooldownError
+	if errors.As(execErr, &cdErr) && cdErr.Reason != "" && req.Hooks.OnClientBusinessLimited != nil {
+		req.Hooks.OnClientBusinessLimited(cdErr.Reason)
+	}
 	return receipt, wroteResp, execErr
+}
+
+// findCappedCandidateCooldown verifies whether all candidates in the group were rejected
+// solely by scheduling threshold or rate-limit/overload cooldown (rather than structural
+// maintenance, unadmitted status, HistoryForkSeed mismatch, or pure 85%..94% Sticky-only).
+func (g *Gateway) findCappedCandidateCooldown(
+	ctx context.Context,
+	req SegmentRequest,
+	post CellPost,
+	candidates []CellAccount,
+	snap *FleetSnapshot,
+	now time.Time,
+) *CooldownError {
+	freshPost := post
+	freshPost.New = true
+
+	seen := make(map[int64]struct{})
+	var (
+		hasRateLimit            bool
+		firstRateLimitAcc       *CellAccount
+		firstRateLimitThreshold bool
+		earliestRateLimitUntil  time.Time
+
+		hasOverloaded           bool
+		firstOverloadedAcc      *CellAccount
+		earliestOverloadedUntil time.Time
+	)
+
+	inspectID := func(id int64) {
+		if id <= 0 {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+
+		latest, aErr := g.resolveAuthoritativeAccount(ctx, req, id)
+		if aErr != nil || latest == nil {
+			return
+		}
+		if !latest.admitsStructuralPost(freshPost, now) {
+			return
+		}
+		if trimmed := strings.TrimSpace(post.Model); trimmed != "" {
+			if IsRetiredModel(trimmed) {
+				return
+			}
+			if mapped, ok := latest.ResolveMappedModelNormalized(trimmed); ok && IsRetiredModel(mapped) {
+				return
+			}
+		}
+		if !latest.IsModelSupported(post.Model) || g.IsModelNotFoundCooledDown(latest.ID, post.Model, now) {
+			return
+		}
+		if req.Hooks.IsAccountHostEligible != nil && !req.Hooks.IsAccountHostEligible(ctx, latest, post.Key.Group, post.Model, true) {
+			return
+		}
+		admitted, admErr := g.ledger.IsAdmitted(ctx, latest.ID, latest.TargetDigest())
+		if admErr != nil || !admitted {
+			return
+		}
+
+		threshActive, threshUntil := latest.SchedulingThresholdDetail(post.Model, now, post.PlatformSchedulingThreshold)
+		baseState, baseUntil := latest.BaseHardCooldownDetail(post.Model, now)
+
+		if threshActive || baseState == "rate_limited" {
+			var candUntil time.Time
+			switch {
+			case threshActive && baseState == "rate_limited":
+				candUntil = threshUntil
+				if baseUntil.After(candUntil) {
+					candUntil = baseUntil
+				}
+			case threshActive:
+				candUntil = threshUntil
+			default:
+				candUntil = baseUntil
+			}
+			if !hasRateLimit {
+				hasRateLimit = true
+				firstRateLimitAcc = latest
+				firstRateLimitThreshold = threshActive
+			}
+			if candUntil.After(now) && (earliestRateLimitUntil.IsZero() || candUntil.Before(earliestRateLimitUntil)) {
+				earliestRateLimitUntil = candUntil
+			}
+			return
+		}
+
+		if baseState == "overloaded" {
+			if !hasOverloaded {
+				hasOverloaded = true
+				firstOverloadedAcc = latest
+			}
+			if baseUntil.After(now) && (earliestOverloadedUntil.IsZero() || baseUntil.Before(earliestOverloadedUntil)) {
+				earliestOverloadedUntil = baseUntil
+			}
+		}
+	}
+
+	for i := range candidates {
+		inspectID(candidates[i].ID)
+	}
+	if snap != nil {
+		for i := range snap.Accounts {
+			inspectID(snap.Accounts[i].ID)
+		}
+	}
+	// If host candidates were non-empty (so SnapshotFleet was narrowed to CandidateAccountIDs),
+	// also check remaining group CellIDs in case rate-limited/overloaded Cells were SQL-prefiltered.
+	if post.Key.Group > 0 {
+		if allIDs, err := g.ledger.CellIDs(ctx, post.Key.Group); err == nil {
+			for _, id := range allIDs {
+				inspectID(id)
+			}
+		}
+	}
+
+	if hasRateLimit {
+		if !earliestRateLimitUntil.After(now) {
+			earliestRateLimitUntil = now.Add(defaultSchedulingThresholdCooldown)
+		}
+		if req.Hooks.OnAccountSelected != nil && firstRateLimitAcc != nil {
+			req.Hooks.OnAccountSelected(firstRateLimitAcc)
+		}
+		if firstRateLimitThreshold && req.Hooks.OnClientBusinessLimited != nil {
+			req.Hooks.OnClientBusinessLimited("account_scheduling_threshold")
+		}
+		return &CooldownError{State: "rate_limited", Until: earliestRateLimitUntil}
+	}
+	if hasOverloaded {
+		if !earliestOverloadedUntil.After(now) {
+			earliestOverloadedUntil = now.Add(defaultSchedulingThresholdCooldown)
+		}
+		if req.Hooks.OnAccountSelected != nil && firstOverloadedAcc != nil {
+			req.Hooks.OnAccountSelected(firstOverloadedAcc)
+		}
+		return &CooldownError{State: "overloaded", Until: earliestOverloadedUntil}
+	}
+	return nil
 }
 
 func isSubscriptionToolGatewayCell(account *CellAccount) bool {
@@ -569,6 +745,7 @@ func (g *Gateway) tryShortCircuitCountTokens(
 	req SegmentRequest,
 	account *CellAccount,
 	onSelected func(),
+	alreadySelected bool,
 ) (bool, error) {
 	if !req.CountOnly || !isSubscriptionToolGatewayCell(account) || req.Hooks.EstimateCountTokens == nil {
 		return false, nil
@@ -576,7 +753,7 @@ func (g *Gateway) tryShortCircuitCountTokens(
 	if onSelected != nil {
 		onSelected()
 	}
-	if req.Hooks.OnAccountSelected != nil {
+	if !alreadySelected && req.Hooks.OnAccountSelected != nil {
 		req.Hooks.OnAccountSelected(account)
 	}
 	if vErr := ValidateAccountRequest(account, req.Body, req.Model); vErr != nil {
@@ -654,7 +831,7 @@ func (g *Gateway) executeLeasedAttempt(
 		if !leasedPost.CountOnly {
 			g.RecordEcosystem(leasedAcc.ID, leasedPost.ClientEcosystem, now)
 		}
-		if req.Hooks.OnAccountSelected != nil {
+		if isNew && req.Hooks.OnAccountSelected != nil {
 			req.Hooks.OnAccountSelected(&leasedAcc)
 		}
 

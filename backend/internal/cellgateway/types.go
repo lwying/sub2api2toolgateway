@@ -54,8 +54,9 @@ const defaultRetryAfterMaxSeconds = 300
 
 // CooldownError describes an active bound-Cell rate-limit or overload cooldown.
 type CooldownError struct {
-	State string
-	Until time.Time
+	State  string
+	Until  time.Time
+	Reason string
 }
 
 func (e *CooldownError) Error() string {
@@ -311,15 +312,14 @@ func (a *CellAccount) HardCooldownDetail(requestedModel string, now time.Time) (
 	return a.HardCooldownDetailWithThreshold(requestedModel, now, 0)
 }
 
-// HardCooldownDetailWithThreshold merges upstream/model cooldowns with the read-only
-// subscription account_scheduling_threshold hard cap, returning the active cooldown
-// state and latest effective recovery deadline.
-func (a *CellAccount) HardCooldownDetailWithThreshold(requestedModel string, now time.Time, platformThreshold int) (string, time.Time) {
+// SchedulingThresholdDetail evaluates ONLY the subscription account_scheduling_threshold
+// (account override > platform default) hard-stop cap for requestedModel at now.
+// This gate is strictly zero-penetration and never exempted by in-flight tool_result holds.
+func (a *CellAccount) SchedulingThresholdDetail(requestedModel string, now time.Time, platformThreshold int) (bool, time.Time) {
 	if a == nil {
-		return "", time.Time{}
+		return false, time.Time{}
 	}
-	baseState, baseUntil := a.baseHardCooldownDetail(requestedModel, now)
-	threshActive, threshUntil := EvaluateSchedulingThresholdCooldown(
+	return EvaluateSchedulingThresholdCooldown(
 		a.ID,
 		a.Credentials,
 		a.Extra,
@@ -327,6 +327,27 @@ func (a *CellAccount) HardCooldownDetailWithThreshold(requestedModel string, now
 		now,
 		platformThreshold,
 	)
+}
+
+// BaseHardCooldownDetail evaluates ONLY transient upstream/model cooldowns
+// (upstream_health, model_rate_limits, RateLimitResetAt, OverloadUntil),
+// excluding subscription account_scheduling_threshold.
+func (a *CellAccount) BaseHardCooldownDetail(requestedModel string, now time.Time) (string, time.Time) {
+	if a == nil {
+		return "", time.Time{}
+	}
+	return a.baseHardCooldownDetail(requestedModel, now)
+}
+
+// HardCooldownDetailWithThreshold merges upstream/model cooldowns with the read-only
+// subscription account_scheduling_threshold hard cap, returning the active cooldown
+// state and latest effective recovery deadline.
+func (a *CellAccount) HardCooldownDetailWithThreshold(requestedModel string, now time.Time, platformThreshold int) (string, time.Time) {
+	if a == nil {
+		return "", time.Time{}
+	}
+	baseState, baseUntil := a.BaseHardCooldownDetail(requestedModel, now)
+	threshActive, threshUntil := a.SchedulingThresholdDetail(requestedModel, now, platformThreshold)
 	if !threshActive {
 		return baseState, baseUntil
 	}
@@ -541,9 +562,22 @@ func IsAccountSchedulingThresholdTempReason(rawReason string) bool {
 
 // Admits evaluates row-locked Cell admission for p at now, incorporating Query 2
 // traffic-group Sticky-only evaluation with wasGroupSticky when p.New is true.
+// SchedulingThresholdDetail is enforced unconditionally before PenetratesHardCooldown.
 func (a *CellAccount) Admits(p CellPost, now time.Time, wasGroupSticky bool) bool {
-	return a.admitsPost(p, now, wasGroupSticky) &&
-		(p.PenetratesHardCooldown || (NodeSchedulable(a.Extra) && !a.HardCooldownWithThreshold(p.Model, now, p.PlatformSchedulingThreshold)))
+	if !a.admitsPost(p, now, wasGroupSticky) {
+		return false
+	}
+	if threshActive, _ := a.SchedulingThresholdDetail(p.Model, now, p.PlatformSchedulingThreshold); threshActive {
+		return false
+	}
+	if p.PenetratesHardCooldown {
+		return true
+	}
+	if !NodeSchedulable(a.Extra) {
+		return false
+	}
+	baseState, _ := a.BaseHardCooldownDetail(p.Model, now)
+	return baseState == ""
 }
 
 // AdmitsPost evaluates the non-cooldown Cell eligibility gate for p at now.
@@ -576,7 +610,7 @@ func (a *CellAccount) SupportsHistoryFork() bool {
 	return SupportsHistoryForkExtra(a.Extra)
 }
 
-func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool) bool {
+func (a *CellAccount) admitsStructuralPost(p CellPost, now time.Time) bool {
 	if !a.IsToolGateway() || !a.IsActive() || !a.Schedulable || ExtraBool(a.Extra, "route_auth_failed") ||
 		(a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt)) {
 		return false
@@ -600,6 +634,13 @@ func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool)
 		return false
 	}
 	if p.New && p.HistoryForkSeed && !a.SupportsHistoryFork() {
+		return false
+	}
+	return true
+}
+
+func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool) bool {
+	if !a.admitsStructuralPost(p, now) {
 		return false
 	}
 	if p.New && EvaluateTrafficGroupStickyOnly(a.ID, a.Extra, now, p.StickyPolicy, wasGroupSticky) {

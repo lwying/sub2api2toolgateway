@@ -410,6 +410,11 @@ func EvaluateStickyWindows(extra map[string]any, seed string, now time.Time, pol
 			}
 		}
 		util, hasUtil := ToFloat64(w["utilization"])
+		status := strings.ToLower(strings.TrimSpace(stringFromAny(w["status"])))
+		if status == "rejected" && (!hasUtil || util < 100.0) {
+			util = 100.0
+			hasUtil = true
+		}
 
 		if resetsAt != nil && !resetsAt.After(now) {
 			if !observedAt.IsZero() && !observedAt.Before(*resetsAt) && (freshness == "" || freshness == "fresh") && hasUtil {
@@ -624,6 +629,11 @@ func ScanSchedulingThresholdWindows(
 			}
 		}
 		util, hasUtil := ToFloat64(w["utilization"])
+		status := strings.ToLower(strings.TrimSpace(stringFromAny(w["status"])))
+		if status == "rejected" && (!hasUtil || util < 100.0) {
+			util = 100.0
+			hasUtil = true
+		}
 		if !hasUtil {
 			continue
 		}
@@ -754,6 +764,102 @@ func EvaluateTrafficGroupStickyOnly(accountID int64, extra map[string]any, now t
 	}
 	policy := ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
 	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, policy, wasGroupSticky)
+}
+
+// StickyOnlyRetryUntil computes a strictly positive recovery deadline (> now) for a
+// Sticky-only new-subagent rejection from active five_hour/seven_day windows (including
+// [resets_at, resets_at+jitter) holds), falling back to defaultSchedulingThresholdCooldown.
+func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) time.Time {
+	fallback := now.Add(defaultSchedulingThresholdCooldown)
+	if len(extra) == 0 {
+		return fallback
+	}
+	quota, _ := extra["quota_snapshot"].(map[string]any)
+	windows, _ := quota["windows"].([]any)
+	if len(windows) == 0 {
+		return fallback
+	}
+
+	policy := ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
+	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
+	effectiveEnter := min(policy.EnterPercent, physPolicy.EnterPercent)
+	effectiveExit := min(policy.ExitPercent, physPolicy.ExitPercent)
+	wasSticky := wasGroupSticky || HasFreshPhysicalUpstreamStickyVeto(accountID, extra, now)
+	jitter := StickyResetJitter(StickySeed(accountID, extra))
+
+	var triggeringUntil time.Time
+	var fallbackWindowUntil time.Time
+
+	for _, rawWin := range windows {
+		w, ok := rawWin.(map[string]any)
+		if !ok {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(stringFromAny(w["kind"])))
+		scope := strings.ToLower(strings.TrimSpace(stringFromAny(w["scope"])))
+		if (kind != "five_hour" && kind != "seven_day") || scope != "" {
+			continue
+		}
+
+		freshness := strings.ToLower(strings.TrimSpace(stringFromAny(w["freshness"])))
+		observedAt := parseRFC3339Time(w["observed_at"])
+		resetsAtVal := parseRFC3339Time(w["resets_at"])
+		var resetsAt *time.Time
+		if !resetsAtVal.IsZero() {
+			t := resetsAtVal
+			resetsAt = &t
+		}
+		util, hasUtil := ToFloat64(w["utilization"])
+		status := strings.ToLower(strings.TrimSpace(stringFromAny(w["status"])))
+		if status == "rejected" && (!hasUtil || util < 100.0) {
+			util = 100.0
+			hasUtil = true
+		}
+
+		if resetsAt != nil && !resetsAt.After(now) {
+			if !observedAt.IsZero() && !observedAt.Before(*resetsAt) && (freshness == "" || freshness == "fresh") && hasUtil {
+				if util >= effectiveEnter && fallback.After(triggeringUntil) {
+					triggeringUntil = fallback
+				}
+				continue
+			}
+			releaseAt := resetsAt.Add(jitter)
+			if now.Before(releaseAt) {
+				if releaseAt.After(fallbackWindowUntil) {
+					fallbackWindowUntil = releaseAt
+				}
+				if (hasUtil && util >= effectiveEnter) || (wasSticky && (!hasUtil || util >= effectiveExit)) {
+					if releaseAt.After(triggeringUntil) {
+						triggeringUntil = releaseAt
+					}
+				}
+			}
+			continue
+		}
+
+		var candUntil time.Time
+		if resetsAt != nil && resetsAt.After(now) {
+			candUntil = *resetsAt
+			if fallbackWindowUntil.IsZero() || candUntil.Before(fallbackWindowUntil) {
+				fallbackWindowUntil = candUntil
+			}
+		} else {
+			candUntil = fallback
+		}
+		if (hasUtil && util >= effectiveEnter) || (wasSticky && (!hasUtil || util >= effectiveExit)) {
+			if candUntil.After(triggeringUntil) {
+				triggeringUntil = candUntil
+			}
+		}
+	}
+
+	if triggeringUntil.After(now) {
+		return triggeringUntil
+	}
+	if fallbackWindowUntil.After(now) {
+		return fallbackWindowUntil
+	}
+	return fallback
 }
 
 // ComputeGroupStickyLatchState evaluates ONLY the per-(account, group) hysteresis latch

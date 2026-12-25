@@ -428,3 +428,136 @@ func TestQENT03_PostgresBeginPassesAccountIDForJitterSeedParity(t *testing.T) {
 	require.NotEqual(t, zeroUntil, cdErr.Until)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestSQDT01_PostgresBeginStrictThresholdZeroPenetration(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	resetsAt := now.Add(30 * time.Minute)
+	observedAt := now.Add(-1 * time.Minute)
+
+	extra96, err := json.Marshal(map[string]any{
+		"tool_gateway_mode": true,
+		"quota_snapshot": map[string]any{
+			"windows": []any{
+				map[string]any{
+					"kind":        "five_hour",
+					"utilization": 96.0,
+					"freshness":   "fresh",
+					"observed_at": observedAt.Format(time.RFC3339),
+					"resets_at":   resetsAt.Format(time.RFC3339),
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	t.Run("bound_inflight_tool_result_rejected_with_CooldownError_at_96pct", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		p := service.CellPost{
+			Key:        service.CellSessionKey{Group: 1, User: 2, ID: "sess-pg-96-tw"},
+			Account:    31,
+			Target:     sha256.Sum256([]byte("target-pg-96")),
+			Fence:      "fence-96-tw",
+			Model:      "claude-sonnet-5-5",
+			ToolResult: true,
+		}
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
+			"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+		}).AddRow(2, service.StatusActive, true, false, nil, nil, nil, nil, "",
+			extra96, nil, []byte("95"), true, true))
+		mock.ExpectRollback()
+
+		err = (&cellPinStore{db: db}).Begin(t.Context(), &p, true)
+		var cdErr *cellgateway.CooldownError
+		require.ErrorAs(t, err, &cdErr, "bound active tool_result must return CooldownError at 96%%")
+		require.Equal(t, "rate_limited", cdErr.State)
+		require.Equal(t, resetsAt, cdErr.Until)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("fresh_session_race_returns_ErrCellUnavailable_not_CooldownError_at_96pct", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		p := service.CellPost{
+			Key:     service.CellSessionKey{Group: 1, User: 2, ID: "sess-pg-96-fresh"},
+			Account: 31,
+			Target:  sha256.Sum256([]byte("target-pg-96")),
+			Fence:   "fence-96-fresh",
+			Model:   "claude-sonnet-5-5",
+		}
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
+			"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+		}).AddRow(2, service.StatusActive, true, false, nil, nil, nil, nil, "",
+			extra96, nil, []byte("95"), false, false))
+		mock.ExpectRollback()
+
+		err = (&cellPinStore{db: db}).Begin(t.Context(), &p, false)
+		require.ErrorIs(t, err, service.ErrCellUnavailable)
+		var cdErr *cellgateway.CooldownError
+		require.False(t, errors.As(err, &cdErr), "fresh (!bound) Begin must return ErrCellUnavailable, not CooldownError")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("transient_overload_without_threshold_breach_still_allows_inflight_tool_result", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		extra50, err := json.Marshal(map[string]any{
+			"tool_gateway_mode": true,
+			"quota_snapshot": map[string]any{
+				"windows": []any{
+					map[string]any{
+						"kind":        "five_hour",
+						"utilization": 50.0,
+						"freshness":   "fresh",
+						"observed_at": observedAt.Format(time.RFC3339),
+						"resets_at":   resetsAt.Format(time.RFC3339),
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		ovUntil := now.Add(5 * time.Minute)
+		p := service.CellPost{
+			Key:        service.CellSessionKey{Group: 1, User: 2, ID: "sess-pg-ov-tw"},
+			Account:    31,
+			Target:     sha256.Sum256([]byte("target-pg-ov")),
+			Fence:      "fence-ov-tw",
+			Model:      "claude-sonnet-5-5",
+			ToolResult: true,
+		}
+		session := sha256.Sum256([]byte(p.Key.ID))
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
+			"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+		}).AddRow(2, service.StatusActive, true, false, nil, nil, ovUntil, nil, "",
+			extra50, nil, []byte("95"), true, true))
+		mock.ExpectQuery("SELECT user_id FROM tool_gateway_session_owners").
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(p.Key.User))
+		mock.ExpectQuery("SELECT user_id,account_id,target_digest FROM tool_gateway_session_bindings").
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "account_id", "target_digest"}).AddRow(p.Key.User, p.Account, p.Target[:]))
+		mock.ExpectQuery("SELECT provisional FROM tool_gateway_run_holds").
+			WillReturnRows(sqlmock.NewRows([]string{"provisional"}).AddRow(false))
+		mock.ExpectExec("INSERT INTO tool_gateway_run_posts").
+			WithArgs(p.Fence, p.Account, session[:]).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		err = (&cellPinStore{db: db}).Begin(t.Context(), &p, true)
+		require.NoError(t, err)
+		require.True(t, p.PenetratesHardCooldown)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
