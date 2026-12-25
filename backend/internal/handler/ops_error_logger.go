@@ -474,6 +474,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 	service.ClearOpsUpstreamEndpoint(c)
 	service.ClearActualOpenAIUpstreamEndpoint(c)
 	service.SetOpsLocalErrorType(c, "", "")
+	service.ClearOpsGatewayPolicyRateLimit(c)
 	c.Set(opsAccountIDKey, accountID)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
@@ -1270,7 +1271,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 
 			ErrorPhase:        phase,
 			ErrorType:         normalizedType,
-			Severity:          classifyOpsSeverity(normalizedType, status),
+			Severity:          classifyOpsSeverityForContext(c, normalizedType, status),
 			StatusCode:        status,
 			IsBusinessLimited: isBusinessLimited,
 			IsCountTokens:     isCountTokensRequest(c),
@@ -1285,7 +1286,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		applyOpsLatencyFieldsFromContext(c, entry)
 		applyOpsUpstreamFieldsFromContext(c, entry)
-		if parsed.StreamFailure {
+		if parsed.StreamFailure && !isOpsGatewayPolicyRateLimit(c, status) {
 			if message := strings.TrimSpace(parsed.Message); message != "" {
 				entry.UpstreamErrorMessage = &message
 			}
@@ -1543,6 +1544,10 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		}
 	}
 
+	severity := classifyOpsSeverity(normalizedType, classifyStatus)
+	if !streamErr.RequestScoped {
+		severity = classifyOpsSeverityForContext(c, normalizedType, classifyStatus)
+	}
 	entry := &service.OpsInsertErrorLogInput{
 		RequestID:       requestID,
 		ClientRequestID: clientRequestID,
@@ -1585,7 +1590,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 
 		ErrorPhase:        phase,
 		ErrorType:         normalizedType,
-		Severity:          classifyOpsSeverity(normalizedType, classifyStatus),
+		Severity:          severity,
 		StatusCode:        recordedStatus,
 		IsBusinessLimited: isBusinessLimited,
 		IsCountTokens:     isCountTokensRequest(c),
@@ -2237,6 +2242,16 @@ func classifyOpsPhase(errType, message, code string) string {
 	}
 }
 
+func isOpsGatewayPolicyRateLimit(c *gin.Context, status int) bool {
+	return c != nil &&
+		status == http.StatusTooManyRequests &&
+		service.IsOpsGatewayPolicyRateLimited(c) &&
+		!hasOpsUpstreamErrorContext(c) &&
+		!hasOpsAccountAuthFailure(c) &&
+		strings.TrimSpace(c.GetString(service.OpsUpstreamErrorMessageKey)) == "" &&
+		strings.TrimSpace(c.GetString(service.OpsUpstreamErrorDetailKey)) == ""
+}
+
 func classifyOpsSeverity(errType string, status int) string {
 	switch errType {
 	case "invalid_request_error", "authentication_error", "permission_error", "forbidden_error", "not_found_error", "model_not_found", "billing_error", "subscription_error":
@@ -2254,6 +2269,13 @@ func classifyOpsSeverity(errType string, status int) string {
 	return "P3"
 }
 
+func classifyOpsSeverityForContext(c *gin.Context, errType string, status int) string {
+	if isOpsGatewayPolicyRateLimit(c, status) {
+		return "P3"
+	}
+	return classifyOpsSeverity(errType, status)
+}
+
 func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status int) (phase string, isBusinessLimited bool, errorOwner string, errorSource string) {
 	phase = classifyOpsPhase(errType, message, code)
 	if service.IsOpsRequestScopedError(c) {
@@ -2263,7 +2285,10 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	}
 	routingCapacityLimited := isOpsRoutingCapacityLimited(c)
 	clientBusinessLimited := service.HasOpsClientBusinessLimited(c)
+	policyRateLimitMarker := service.IsOpsGatewayPolicyRateLimited(c)
+	nonPolicyClientBusinessLimited := clientBusinessLimited && !policyRateLimitMarker
 	localModelConfiguration := clientBusinessLimited && service.OpsClientBusinessLimitedReason(c) == service.OpsClientBusinessLimitedReasonLocalModelConfiguration
+	gatewayPolicyRateLimited := isOpsGatewayPolicyRateLimit(c, status)
 	// 分组模型白名单的入口拒绝发生在调度之前（本地面请求策略，业务限流原因与
 	// 账号模型映射复用 local_model_configuration）：保持 classifyOpsPhase 的
 	// 自然分类（not_found/invalid_request → request，owner=client），不落到
@@ -2276,12 +2301,14 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	accountAuthFailure := hasOpsAccountAuthFailure(c)
 	if localModelConfiguration && !ingressModelNotAllowed {
 		phase = "routing"
+	} else if gatewayPolicyRateLimited {
+		phase = "routing"
 	} else if accountAuthFailure && !routingCapacityLimited {
 		phase = "account_auth"
 	} else if upstreamError && !routingCapacityLimited {
 		phase = "upstream"
 	}
-	if clientBusinessLimited && !upstreamError && !routingCapacityLimited && !localModelConfiguration {
+	if nonPolicyClientBusinessLimited && !upstreamError && !routingCapacityLimited && !localModelConfiguration {
 		phase = "auth"
 	}
 	if routingCapacityLimited {
@@ -2291,7 +2318,7 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	effectiveUpstreamError := upstreamError && !localModelConfiguration
 	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
 	localBusinessLimited := !effectiveUpstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
-	isBusinessLimited = localModelConfiguration || routingCapacityLimited || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
+	isBusinessLimited = localModelConfiguration || routingCapacityLimited || gatewayPolicyRateLimited || (nonPolicyClientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
 	errorOwner = classifyOpsErrorOwner(phase, message)
 	errorSource = classifyOpsErrorSource(phase, message)
 	return phase, isBusinessLimited, errorOwner, errorSource

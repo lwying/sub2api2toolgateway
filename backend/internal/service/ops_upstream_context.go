@@ -67,14 +67,16 @@ const (
 	// 上游错误上下文保留为明细但不参与归因。
 	OpsRequestScopedErrorKey = "ops_request_scoped_error"
 
-	OpsClientBusinessLimitedKey                           = "ops_client_business_limited"
-	OpsClientBusinessLimitedReasonKey                     = "ops_client_business_limited_reason"
-	OpsClientBusinessLimitedReasonIPRestriction           = "api_key_ip_restriction"
-	OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable  = "api_key_group_unavailable"
-	OpsClientBusinessLimitedReasonAPIKeyGroupUnassigned   = "api_key_group_unassigned"
-	OpsClientBusinessLimitedReasonLocalFeatureGate        = "local_feature_gate"
-	OpsClientBusinessLimitedReasonLocalPolicyDenied       = "local_policy_denied"
-	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
+	OpsClientBusinessLimitedKey                              = "ops_client_business_limited"
+	OpsClientBusinessLimitedReasonKey                        = "ops_client_business_limited_reason"
+	OpsClientBusinessLimitedReasonIPRestriction              = "api_key_ip_restriction"
+	OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable     = "api_key_group_unavailable"
+	OpsClientBusinessLimitedReasonAPIKeyGroupUnassigned      = "api_key_group_unassigned"
+	OpsClientBusinessLimitedReasonLocalFeatureGate           = "local_feature_gate"
+	OpsClientBusinessLimitedReasonLocalPolicyDenied          = "local_policy_denied"
+	OpsClientBusinessLimitedReasonLocalModelConfiguration    = "local_model_configuration"
+	OpsClientBusinessLimitedReasonStickyOnlyNewScope         = "sticky_only_new_scope"
+	OpsClientBusinessLimitedReasonAccountSchedulingThreshold = "account_scheduling_threshold"
 )
 
 func MarkResponseCommitted(c *gin.Context) { c.Set(ResponseCommittedKey, true) }
@@ -195,6 +197,36 @@ func OpsClientBusinessLimitedReason(c *gin.Context) string {
 	}
 	reason, _ := v.(string)
 	return strings.TrimSpace(reason)
+}
+
+// IsOpsGatewayPolicyRateLimitReason reports whether reason identifies an
+// intentional gateway-enforced quota/sticky policy 429 (such as 85%
+// sticky_only_new_scope or 95% account_scheduling_threshold), distinct from
+// genuine 100% upstream provider rate limits.
+func IsOpsGatewayPolicyRateLimitReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case OpsClientBusinessLimitedReasonStickyOnlyNewScope,
+		OpsClientBusinessLimitedReasonAccountSchedulingThreshold:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsOpsGatewayPolicyRateLimited reports whether c carries an active business-limited
+// marker with a gateway quota/sticky policy rate-limit reason.
+func IsOpsGatewayPolicyRateLimited(c *gin.Context) bool {
+	return HasOpsClientBusinessLimited(c) && IsOpsGatewayPolicyRateLimitReason(OpsClientBusinessLimitedReason(c))
+}
+
+// ClearOpsGatewayPolicyRateLimit resets attempt-scoped gateway policy rate-limit
+// markers before selecting another failover account.
+func ClearOpsGatewayPolicyRateLimit(c *gin.Context) {
+	if !IsOpsGatewayPolicyRateLimited(c) {
+		return
+	}
+	c.Set(OpsClientBusinessLimitedKey, false)
+	c.Set(OpsClientBusinessLimitedReasonKey, "")
 }
 
 // SetOpsLocalErrorType 登记响应错误体缺少的错误类型与错误码，并清除请求级失败标记；errType 为空表示不登记。

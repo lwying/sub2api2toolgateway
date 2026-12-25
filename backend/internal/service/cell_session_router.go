@@ -506,6 +506,10 @@ func (s *GatewayService) BuildCellSegmentHooks(
 				c.Set(OpsSkipPassthroughKey, true)
 				return
 			}
+			if isCellStickyOnlyNewScopeRefusal(ev) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonStickyOnlyNewScope)
+				return
+			}
 			var hostAcc *Account
 			if ev.AccountID > 0 {
 				hostAcc = getHost(context.Background(), ev.AccountID, nil)
@@ -667,6 +671,13 @@ func isCellNegotiableCapabilityRefusal(ev cellgateway.UpstreamErrorEvent) bool {
 	}
 	msg := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(ev.Body)))
 	return msg == "unsupported request field: safeguards" || msg == "unsupported request field: speed"
+}
+
+func isCellStickyOnlyNewScopeRefusal(ev cellgateway.UpstreamErrorEvent) bool {
+	if ev.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	return ev.Headers != nil && stringsEqualFoldTrim(ev.Headers.Get(cellgateway.ErrorCodeHeader), OpsClientBusinessLimitedReasonStickyOnlyNewScope)
 }
 
 func isCellPreWriteDialError(err error) bool {
