@@ -225,12 +225,13 @@ func TestCSRT07_CrossRepoStormWireProtocolAndDisconnectSeal(t *testing.T) {
 	var releaseOnce sync.Once
 	closeMains := func() { releaseOnce.Do(func() { close(releaseMains) }) }
 	defer closeMains()
-	mainsStarted := make(chan struct{}, 3)
+	mainsStarted := make(chan struct{}, 4)
 	var blockBoundMain atomic.Bool
 
 	var (
 		capturedMu            sync.Mutex
 		capturedTrailingBody  string
+		observedSessions      = make(map[string]int)
 		abortPath             string
 		abortSession          string
 		abortAgent            string
@@ -286,7 +287,13 @@ func TestCSRT07_CrossRepoStormWireProtocolAndDisconnectSeal(t *testing.T) {
 				sid := req.Header.Get(cellgateway.ClaudeCodeSessionHeader)
 				agentID := req.Header.Get("X-Claude-Code-Agent-Id")
 
-				if agentID == "" && (strings.HasPrefix(sid, "csr-t07-main-busy-") || (sid == "csr-t07-main-bound" && blockBoundMain.Load())) {
+				if agentID == "" && sid != "" {
+					capturedMu.Lock()
+					observedSessions[sid]++
+					capturedMu.Unlock()
+				}
+
+				if agentID == "" && (sid == "csr-t07-main-busy-1" || sid == "csr-t07-main-busy-2" || (sid == "csr-t07-main-bound" && blockBoundMain.Load())) {
 					mainsStarted <- struct{}{}
 					select {
 					case <-releaseMains:
@@ -403,7 +410,8 @@ func TestCSRT07_CrossRepoStormWireProtocolAndDisconnectSeal(t *testing.T) {
 		}
 	}
 
-	// 4. Verify a 4th distinct fresh main session is deterministically gated by Concurrency=3.
+	// 4. Verify a 4th distinct fresh main session is deterministically gated by Concurrency=3
+	//    and NEVER reaches the upstream Cell handler.
 	fourthCtx, fourthCancel := context.WithTimeout(baseCtx, 400*time.Millisecond)
 	defer fourthCancel()
 	rec4 := httptest.NewRecorder()
@@ -415,6 +423,11 @@ func TestCSRT07_CrossRepoStormWireProtocolAndDisconnectSeal(t *testing.T) {
 	if err4 == nil {
 		require.NotEqual(t, http.StatusOK, rec4.Code, "4th distinct main session must be gated by Concurrency=3")
 	}
+	capturedMu.Lock()
+	fourthUpstreamCalls := observedSessions["csr-t07-main-busy-4"]
+	capturedMu.Unlock()
+	require.Zero(t, fourthUpstreamCalls, "4th distinct fresh main session must never reach upstream Cell /v1/messages")
+	require.Zero(t, len(mainsStarted), "no extra main session may enter blocked upstream handler")
 
 	// 5. While all 3 main sessions are busy, run 6 concurrent subagents on csr-t07-main-bound
 	//    + interleaved health test (Stage1+Stage2) + model catalog sync + count_tokens.

@@ -523,14 +523,21 @@ func TestCSRT08SyncedLegacyCellAlignsTurnstileAndPreservesTransportPool(t *testi
 	var releaseMainOnce sync.Once
 	closeReleaseMain := func() { releaseMainOnce.Do(func() { close(releaseMain) }) }
 	defer closeReleaseMain()
-	mainStarted := make(chan struct{}, 3)
+	mainStarted := make(chan struct{}, 4)
 	var blockBoundMain atomic.Bool
+	var observedMu sync.Mutex
+	observedMainSessions := make(map[string]int)
 
 	recorder := &toolGatewayPoolRecordingUpstream{
 		handler: func(req *http.Request) (*http.Response, error) {
 			sid := req.Header.Get(claudeCodeSessionHeader)
 			isMainTurn := req.Header.Get("X-Claude-Code-Agent-Id") == "" && req.URL.Path == "/v1/messages"
-			if isMainTurn && (strings.HasPrefix(sid, "csrt08-main-") || (sid == "csrt08-bound" && blockBoundMain.Load())) {
+			if isMainTurn && sid != "" {
+				observedMu.Lock()
+				observedMainSessions[sid]++
+				observedMu.Unlock()
+			}
+			if isMainTurn && (sid == "csrt08-main-1" || sid == "csrt08-main-2" || (sid == "csrt08-bound" && blockBoundMain.Load())) {
 				mainStarted <- struct{}{}
 				select {
 				case <-releaseMain:
@@ -592,7 +599,7 @@ func TestCSRT08SyncedLegacyCellAlignsTurnstileAndPreservesTransportPool(t *testi
 		}
 	}
 
-	// 4th independent main session MUST be blocked at limit 3.
+	// 4th independent main session MUST be blocked at limit 3 and never reach upstream Cell.
 	fourthCtx, fourthCancel := context.WithTimeout(baseCtx, 350*time.Millisecond)
 	defer fourthCancel()
 	rec4 := httptest.NewRecorder()
@@ -604,6 +611,11 @@ func TestCSRT08SyncedLegacyCellAlignsTurnstileAndPreservesTransportPool(t *testi
 	if err4 == nil {
 		require.NotEqual(t, http.StatusOK, rec4.Code)
 	}
+	observedMu.Lock()
+	fourthCalls := observedMainSessions["csrt08-main-4"]
+	observedMu.Unlock()
+	require.Zero(t, fourthCalls, "4th independent main session must never penetrate to upstream Cell")
+	require.Zero(t, len(mainStarted), "no 4th main session may enter blocked upstream handler")
 
 	// Subagent on bound main session flows smoothly through transport pool of 48.
 	subRec := httptest.NewRecorder()
