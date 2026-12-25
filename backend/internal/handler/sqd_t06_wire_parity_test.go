@@ -112,6 +112,7 @@ func TestSQDT06_CrossRepoWireParity_CellStickyOnly429ToOpsRoutingP3(t *testing.T
 	now := time.Now().UTC()
 	resetAt := now.Add(40 * time.Minute)
 	const (
+		wantCanonicalRateLimitMsg = "Current account has reached its rate limit. Please try starting a new conversation."
 		// Exact JSON wire bytes emitted by agent-cli messages.WriteCanonicalError(ErrDescStickyOnlyNewScope).
 		agentCLIGoldenStickyBody = `{"error":{"message":"Current account has reached its rate limit. Please try starting a new conversation.","type":"rate_limit_error"},"type":"error"}` + "\n"
 		// Variant where an older/internal body echoes the raw snake_case code.
@@ -119,16 +120,33 @@ func TestSQDT06_CrossRepoWireParity_CellStickyOnly429ToOpsRoutingP3(t *testing.T
 		subagentStartBody         = `{"model":"claude-sonnet-5-5","max_tokens":128,"stream":false,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"spawn child subagent"}]}`
 	)
 
+	// Pin cross-repo wire header/code/message constants against raw literals
+	// matching agent-cli so symbol-level drift cannot pass circularly.
+	t.Run("wire_contract_literal_pins", func(t *testing.T) {
+		require.Equal(t, "X-AGW-Error-Code", cellgateway.ErrorCodeHeader)
+		require.Equal(t, "X-AGW-Segment-Outcome", cellgateway.SegmentOutcomeHeader)
+		require.Equal(t, "refused_before_start", cellgateway.SegmentOutcomeRefusedBeforeStart)
+		require.Equal(t, "X-AGW-Turn-Terminal", cellgateway.TurnTerminalHeader)
+		require.Equal(t, "true", cellgateway.TurnTerminalValueTrue)
+		require.Equal(t, "X-AGW-Operation-Id", cellgateway.OperationIDHeader)
+		require.Equal(t, "X-AGW-Billable-Usage", cellgateway.BillableUsageHeader)
+		require.Equal(t, "sticky_only_new_scope", service.OpsClientBusinessLimitedReasonStickyOnlyNewScope)
+		require.Equal(t, "account_scheduling_threshold", service.OpsClientBusinessLimitedReasonAccountSchedulingThreshold)
+		require.Equal(t, wantCanonicalRateLimitMsg, cellgateway.ClientRateLimitMessage)
+	})
+
+	// Construct the Cell wire frame strictly with raw string literals (never
+	// sub2api constants) so producer/consumer drift causes an immediate RED test.
 	makeCellWire429 := func(body string, retryAfter string) *http.Response {
 		h := make(http.Header)
 		h.Set("Content-Type", "application/json")
 		h.Set("Cache-Control", "no-store")
 		h.Set("Retry-After", retryAfter)
-		h.Set(cellgateway.ErrorCodeHeader, "sticky_only_new_scope")
-		h.Set(cellgateway.SegmentOutcomeHeader, cellgateway.SegmentOutcomeRefusedBeforeStart)
-		h.Set(cellgateway.TurnTerminalHeader, cellgateway.TurnTerminalValueTrue)
-		h.Set(cellgateway.OperationIDHeader, "op-sqd-t06-sticky-429")
-		h.Set(cellgateway.BillableUsageHeader, `{"input_tokens":0,"output_tokens":0}`)
+		h.Set("X-AGW-Error-Code", "sticky_only_new_scope")
+		h.Set("X-AGW-Segment-Outcome", "refused_before_start")
+		h.Set("X-AGW-Turn-Terminal", "true")
+		h.Set("X-AGW-Operation-Id", "op-sqd-t06-sticky-429")
+		h.Set("X-AGW-Billable-Usage", `{"input_tokens":0,"output_tokens":0}`)
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
 			Header:     h,
@@ -182,6 +200,7 @@ func TestSQDT06_CrossRepoWireParity_CellStickyOnly429ToOpsRoutingP3(t *testing.T
 			rec, entry := f.postThroughOps(t, "/v1/messages", sid, subagentStartBody, tc.extraHdrs)
 			require.Equal(t, int32(1), cellCalls.Load())
 			assertCanonicalRateLimit429(t, rec)
+			require.Contains(t, rec.Body.String(), wantCanonicalRateLimitMsg)
 			require.Equal(t, tc.retry, rec.Header().Get("Retry-After"))
 			require.NotContains(t, rec.Body.String(), "sticky_only_new_scope")
 			require.NotContains(t, strings.ToLower(rec.Body.String()), "x-agw")
@@ -304,8 +323,8 @@ func TestSQDT06_CrossRepoWireParity_NodeAdminCellsSyncToStrict95ToolResult429(t 
 					cellCalls.Add(1)
 					h := make(http.Header)
 					h.Set("Content-Type", "application/json")
-					h.Set(cellgateway.SegmentOutcomeHeader, "accepted")
-					h.Set(cellgateway.TurnTerminalHeader, cellgateway.TurnTerminalValueTrue)
+					h.Set("X-AGW-Segment-Outcome", "accepted")
+					h.Set("X-AGW-Turn-Terminal", "true")
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     h,
