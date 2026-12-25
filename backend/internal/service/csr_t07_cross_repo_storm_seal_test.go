@@ -523,24 +523,28 @@ func TestCSRT07_CrossRepoStormWireProtocolAndDisconnectSeal(t *testing.T) {
 	}()
 
 	// Interleaved management probes + count_tokens sharing the same account pool.
+	// Pass per-caller Account copies (matching production AccountRepository.GetByID)
+	// so Account.GetModelMapping's lazy per-instance cache never races across callers.
 	stormWG.Add(3)
 	go func() {
 		defer stormWG.Done()
+		probeAccount := *account
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/test", nil)
-		if err := testSvc.testToolGatewayAccountConnection(c, account, model, "Reply OK"); err != nil {
+		if err := testSvc.testToolGatewayAccountConnection(c, &probeAccount, model, "Reply OK"); err != nil {
 			stormErrs <- fmt.Errorf("health test probe: %w", err)
 		}
 	}()
 	go func() {
 		defer stormWG.Done()
-		mReq, err := testSvc.buildToolGatewayUpstreamModelsRequest(context.Background(), account)
+		modelsAccount := *account
+		mReq, err := testSvc.buildToolGatewayUpstreamModelsRequest(context.Background(), &modelsAccount)
 		if err != nil {
 			stormErrs <- fmt.Errorf("build models req: %w", err)
 			return
 		}
-		if _, err := testSvc.readUpstreamModelsResponse(mReq, account); err != nil {
+		if _, err := testSvc.readUpstreamModelsResponse(mReq, &modelsAccount); err != nil {
 			stormErrs <- fmt.Errorf("model catalog sync: %w", err)
 		}
 	}()
