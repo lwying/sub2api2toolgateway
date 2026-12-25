@@ -477,6 +477,16 @@ func (s *GatewayService) BuildCellSegmentHooks(
 		},
 		DoIngress: func(ctx context.Context, cellAcc *cellgateway.CellAccount, httpReq *http.Request) (*http.Response, error) {
 			hostAcc := getHost(ctx, cellAcc.ID, cellAcc)
+			if hostAcc != nil && cellAcc != nil {
+				merged := *hostAcc
+				if cellAcc.Extra != nil {
+					merged.Extra = cellAcc.Extra
+				}
+				if cellAcc.Concurrency > 0 {
+					merged.Concurrency = cellAcc.Concurrency
+				}
+				hostAcc = &merged
+			}
 			return s.doCellIngress(ctx, c, hostAcc, httpReq)
 		},
 		EstimateCountTokens: func(body []byte) (int, error) {
@@ -609,7 +619,7 @@ func (s *GatewayService) doCellIngress(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", cellgateway.ErrCellPreSendRejected, err)
 	}
-	resp, err := s.httpUpstream.Do(reqWithCtx, proxy, a.ID, a.Concurrency)
+	resp, err := s.httpUpstream.Do(reqWithCtx, proxy, a.ID, a.ToolGatewayTransportConcurrency())
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()

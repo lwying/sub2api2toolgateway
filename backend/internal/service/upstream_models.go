@@ -920,7 +920,7 @@ func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, accou
 		if proxyErr != nil {
 			return nil, newUpstreamModelSyncConfigError(proxyErr.Error(), proxyErr)
 		}
-		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.ToolGatewayTransportConcurrency())
 	} else {
 		resp, err = s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
 	}

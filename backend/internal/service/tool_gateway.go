@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -19,6 +20,38 @@ var ErrCellResponseWritten = errors.New("cell returned a protocol response")
 
 func isCellToollessSideRequest(body []byte) bool {
 	return cellgateway.IsToollessSideRequest(body)
+}
+
+const (
+	toolGatewayMinTransportConcurrency = 32
+	toolGatewayScopeConcurrencyFactor  = 4
+)
+
+// ToolGatewayTransportConcurrency computes the per-account HTTP transport
+// connection-pool concurrency for a ToolGateway Cell account.
+// It decouples multi-scope subagent and control traffic from business
+// main-session admission (Account.Concurrency / max_main_sessions) and is used
+// uniformly across data-plane and management-plane ToolGateway callers so every
+// caller resolves the exact same upstream client poolKey without churn.
+func (a *Account) ToolGatewayTransportConcurrency() int {
+	var base int64
+	if a != nil {
+		if int64(a.Concurrency) > base {
+			base = int64(a.Concurrency)
+		}
+		if syncedMaxScopes := cellgateway.ExtraInt64(a.Extra, "max_scopes"); syncedMaxScopes > base {
+			base = syncedMaxScopes
+		}
+	}
+	const maxSafeBase = int64(math.MaxInt) / int64(toolGatewayScopeConcurrencyFactor)
+	if base > maxSafeBase {
+		return math.MaxInt
+	}
+	scaled := int(base) * toolGatewayScopeConcurrencyFactor
+	if scaled < toolGatewayMinTransportConcurrency {
+		return toolGatewayMinTransportConcurrency
+	}
+	return scaled
 }
 
 // IsToolGateway is deliberately opt-in: ordinary Anthropic passthrough still applies its compatibility rewrites.

@@ -57,6 +57,17 @@ const (
 	// defaultResponseHeaderTimeout: 默认等待响应头超时时间（5分钟）
 	// LLM 请求可能排队较久，需要较长超时
 	defaultResponseHeaderTimeout = 300 * time.Second
+	// defaultToolGatewayMinConnsPerHost: ToolGateway 多作用域传输池每主机最小连接数下限。
+	// 与业务主会话并发槽位（Account.Concurrency / max_main_sessions）解耦，避免并行
+	// 子智能体、count_tokens 与 disconnect_abort 在本地连接池发生 TCP 队头阻塞。
+	defaultToolGatewayMinConnsPerHost = 32
+	// defaultToolGatewayMaxConnsPerHost: 全局 MaxConnsPerHost <= 0（不限/未配置）时
+	// ToolGateway 传输池的有界安全上限，避免与 0 取 min 错误归零。
+	defaultToolGatewayMaxConnsPerHost = defaultMaxConnsPerHost
+	// defaultToolGatewayResponseHeaderTimeout: ToolGateway 上游响应头等待默认预算（1900s），
+	// 与 Node Ingress 对齐，防止新派生子智能体首轮排队等待 max_active 推理槽位超过 300s
+	// 时被提前切断（响应头到达后的 SSE 流式正文不受影响）。
+	defaultToolGatewayResponseHeaderTimeout = 1900 * time.Second
 	// defaultUpstreamDialTimeout: 默认 TCP/DNS 建连超时（10秒）
 	// Transport 不设置 DialContext 时会退化为零值 net.Dialer（无超时），建连阶段
 	// 只能依赖内核默认 TCP 重传（Linux 约 130 秒）。ResponseHeaderTimeout 只约束
@@ -992,6 +1003,13 @@ func (s *httpUpstreamService) resolvePoolSettings(isolation string, accountConcu
 	return settings
 }
 
+func (s *httpUpstreamService) toolGatewayPoolMaxConnsCap() int {
+	if s != nil && s.cfg != nil && s.cfg.Gateway.MaxConnsPerHost > 0 {
+		return s.cfg.Gateway.MaxConnsPerHost
+	}
+	return defaultToolGatewayMaxConnsPerHost
+}
+
 func (s *httpUpstreamService) applyProfilePoolSettings(settings poolSettings, profile service.HTTPUpstreamProfile) poolSettings {
 	switch profile {
 	case service.HTTPUpstreamProfileOpenAI:
@@ -1006,6 +1024,33 @@ func (s *httpUpstreamService) applyProfilePoolSettings(settings poolSettings, pr
 		settings.responseHeaderTimeout = 120 * time.Second
 		if s != nil && s.cfg != nil {
 			settings.responseHeaderTimeout = time.Duration(s.cfg.Gateway.GrokResponseHeaderTimeout) * time.Second
+		}
+	case service.HTTPUpstreamProfileToolGateway:
+		maxCap := s.toolGatewayPoolMaxConnsCap()
+		poolConns := settings.maxConnsPerHost
+		if poolConns <= 0 {
+			poolConns = maxCap
+		} else {
+			if poolConns < defaultToolGatewayMinConnsPerHost {
+				poolConns = defaultToolGatewayMinConnsPerHost
+			}
+			if poolConns > maxCap {
+				poolConns = maxCap
+			}
+		}
+		settings.maxConnsPerHost = poolConns
+		if settings.maxIdleConnsPerHost <= 0 || settings.maxIdleConnsPerHost > poolConns {
+			settings.maxIdleConnsPerHost = poolConns
+		} else if settings.maxIdleConnsPerHost < defaultToolGatewayMinConnsPerHost {
+			settings.maxIdleConnsPerHost = min(poolConns, defaultToolGatewayMinConnsPerHost)
+		}
+		if settings.maxIdleConns < settings.maxIdleConnsPerHost {
+			settings.maxIdleConns = settings.maxIdleConnsPerHost
+		} else if settings.maxIdleConns > maxCap && settings.maxIdleConnsPerHost == poolConns {
+			settings.maxIdleConns = poolConns
+		}
+		if settings.responseHeaderTimeout < defaultToolGatewayResponseHeaderTimeout {
+			settings.responseHeaderTimeout = defaultToolGatewayResponseHeaderTimeout
 		}
 	}
 	return settings

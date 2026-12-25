@@ -890,7 +890,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 	stage1Req.Header.Set("X-Api-Key", authToken)
 	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(stage1Req.Context()), stage1Req.Header)
 
-	stage1Resp, err := s.httpUpstream.Do(stage1Req, proxyURL, account.ID, account.Concurrency)
+	stage1Resp, err := s.httpUpstream.Do(stage1Req, proxyURL, account.ID, account.ToolGatewayTransportConcurrency())
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Stage 1 control-plane check failed: %s", redactCellTestError(err.Error(), account, authToken)))
 	}
@@ -978,7 +978,7 @@ func (s *AccountTestService) testToolGatewayAccountConnection(c *gin.Context, ac
 	// Never forward auxiliary request class on a fresh probe session (would 409 turn_interrupted).
 	req.Header.Del("X-Claude-Code-Request-Class")
 
-	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.ToolGatewayTransportConcurrency())
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", redactCellTestError(err.Error(), account, authToken)))
 	}
