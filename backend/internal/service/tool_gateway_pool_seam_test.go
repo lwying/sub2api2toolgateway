@@ -469,3 +469,186 @@ func TestToolGatewayMainSessionAdmissionPreservedWhileSubagentsFlow(t *testing.T
 	closeReleaseMain()
 	mainWG.Wait()
 }
+
+func TestCSRT08SyncedLegacyCellAlignsTurnstileAndPreservesTransportPool(t *testing.T) {
+	adminSvc, ledger := newTestSyncAdminService(t)
+	groupID := int64(7)
+	grp := &Group{ID: groupID, Name: "toolgateway-login-prod", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+	authEnv := "env"
+	ready := true
+
+	// 1. Sync un-upgraded legacy Node Admin payload {Concurrency: 8, MaxScopes: 12, MaxMainSessions: 3}.
+	syncRes, err := adminSvc.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "node-csrt08",
+		IngressBaseURL: "https://node-csrt08.example",
+		TargetGroupID:  groupID,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:           "cell-20x",
+			Name:             "node-csrt08/cell-20x",
+			APIKey:           "agw_csrt08_20x_secret",
+			Concurrency:      8,
+			MaxScopes:        12,
+			MaxMainSessions:  3,
+			AuthMode:         &authEnv,
+			NodeSchedulable:  &ready,
+			FreshEmptyVolume: true,
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, syncRes.Items, 1)
+	accID := syncRes.Items[0].AccountID
+
+	syncedCellAcc, err := ledger.GetAccount(t.Context(), accID)
+	require.NoError(t, err)
+	require.Equal(t, 3, syncedCellAcc.Concurrency, "synced Account.Concurrency must normalize to effective max_main_sessions=3, not legacy MaxActive=8")
+
+	account := &Account{
+		ID:            syncedCellAcc.ID,
+		Name:          syncedCellAcc.Name,
+		Platform:      PlatformAnthropic,
+		Type:          AccountTypeAPIKey,
+		Status:        StatusActive,
+		Schedulable:   true,
+		Concurrency:   syncedCellAcc.Concurrency,
+		Credentials:   syncedCellAcc.Credentials,
+		Extra:         syncedCellAcc.Extra,
+		AccountGroups: []AccountGroup{{AccountID: syncedCellAcc.ID, GroupID: groupID}},
+	}
+	// Verify CSR-T01 transport pool stays decoupled at max(32, 12*4) = 48!
+	require.Equal(t, 48, account.ToolGatewayTransportConcurrency())
+
+	slotCache := &blockingSlotConcurrencyCache{}
+	releaseMain := make(chan struct{})
+	var releaseMainOnce sync.Once
+	closeReleaseMain := func() { releaseMainOnce.Do(func() { close(releaseMain) }) }
+	defer closeReleaseMain()
+	mainStarted := make(chan struct{}, 3)
+	var blockBoundMain atomic.Bool
+
+	recorder := &toolGatewayPoolRecordingUpstream{
+		handler: func(req *http.Request) (*http.Response, error) {
+			sid := req.Header.Get(claudeCodeSessionHeader)
+			isMainTurn := req.Header.Get("X-Claude-Code-Agent-Id") == "" && req.URL.Path == "/v1/messages"
+			if isMainTurn && (strings.HasPrefix(sid, "csrt08-main-") || (sid == "csrt08-bound" && blockBoundMain.Load())) {
+				mainStarted <- struct{}{}
+				select {
+				case <-releaseMain:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-AGW-Segment-Outcome": {"accepted"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)),
+			}, nil
+		},
+	}
+
+	gwSvc := &GatewayService{
+		cfg:                adminSvc.cfg,
+		accountRepo:        &toolGatewayConcurrentAccountRepo{account: account},
+		concurrencyService: NewConcurrencyService(slotCache),
+		httpUpstream:       recorder,
+	}
+	gwSvc.SetCellGateway(adminSvc.cellGateway)
+
+	key := &APIKey{ID: 1, GroupID: &groupID, UserID: 1, Group: grp}
+	baseCtx := context.WithValue(context.Background(), ctxkey.ForcePlatform, PlatformAnthropic)
+	baseCtx = context.WithValue(baseCtx, ctxkey.Group, grp)
+	const model = "claude-sonnet-5-5"
+	mainBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"start"}],"tools":[{"name":"Read","input_schema":{"type":"object"}}]}`)
+
+	// Bind csrt08-bound first.
+	boundRec := httptest.NewRecorder()
+	cBound, _ := gin.CreateTestContext(boundRec)
+	cBound.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	cBound.Request.Header.Set(claudeCodeSessionHeader, "csrt08-bound")
+	handledBound, _, _, errBound := runServiceTurnstile(baseCtx, gwSvc, cBound, key, mainBody, model, false, false, 0)
+	require.True(t, handledBound)
+	require.NoError(t, errBound)
+	require.Equal(t, http.StatusOK, boundRec.Code)
+
+	// Occupy all 3 main sessions (csrt08-bound + 2 fresh independent sessions).
+	blockBoundMain.Store(true)
+	var mainWG sync.WaitGroup
+	for _, sid := range []string{"csrt08-bound", "csrt08-main-1", "csrt08-main-2"} {
+		mainWG.Add(1)
+		go func(sessionID string) {
+			defer mainWG.Done()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Request.Header.Set(claudeCodeSessionHeader, sessionID)
+			_, _, _, _ = runServiceTurnstile(baseCtx, gwSvc, c, key, mainBody, model, false, false, 0)
+		}(sid)
+	}
+	for range 3 {
+		select {
+		case <-mainStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 3 main sessions")
+		}
+	}
+
+	// 4th independent main session MUST be blocked at limit 3.
+	fourthCtx, fourthCancel := context.WithTimeout(baseCtx, 350*time.Millisecond)
+	defer fourthCancel()
+	rec4 := httptest.NewRecorder()
+	c4, _ := gin.CreateTestContext(rec4)
+	c4.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(fourthCtx)
+	c4.Request.Header.Set(claudeCodeSessionHeader, "csrt08-main-4")
+	handled4, _, _, err4 := runServiceTurnstile(fourthCtx, gwSvc, c4, key, mainBody, model, false, false, 0)
+	require.True(t, handled4)
+	if err4 == nil {
+		require.NotEqual(t, http.StatusOK, rec4.Code)
+	}
+
+	// Subagent on bound main session flows smoothly through transport pool of 48.
+	subRec := httptest.NewRecorder()
+	cSub, _ := gin.CreateTestContext(subRec)
+	cSub.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	cSub.Request.Header.Set(claudeCodeSessionHeader, "csrt08-bound")
+	cSub.Request.Header.Set("X-Claude-Code-Agent-Id", "subagent-1")
+	handledSub, _, _, errSub := runServiceTurnstile(baseCtx, gwSvc, cSub, key, mainBody, model, false, false, 0)
+	require.True(t, handledSub)
+	require.NoError(t, errSub)
+	require.Equal(t, http.StatusOK, subRec.Code)
+
+	slotCache.mu.Lock()
+	maxSlotCap := slotCache.maxSeen
+	slotCache.mu.Unlock()
+	require.Equal(t, 3, maxSlotCap, "Turnstile AcquireAccountSlot cap must strictly equal synced max_main_sessions=3")
+
+	for _, r := range recorder.snapshot() {
+		require.Equal(t, 48, r.concurrency, "CSR-T01 transport pool must stay at max(32, 12*4)=48")
+	}
+
+	closeReleaseMain()
+	mainWG.Wait()
+
+	// 2. Legacy blank MaxMainSessions=0 with MaxScopes=9, Concurrency=3 -> normalizes to 9 & transport pool 36.
+	blankRes, err := adminSvc.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "node-csrt08",
+		IngressBaseURL: "https://node-csrt08.example",
+		TargetGroupID:  groupID,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-blank",
+			Name:            "node-csrt08/cell-blank",
+			APIKey:          "agw_csrt08_blank_secret",
+			Concurrency:     3,
+			MaxScopes:       9,
+			MaxMainSessions: 0,
+			AuthMode:        &authEnv,
+			NodeSchedulable: &ready,
+		}},
+	})
+	require.NoError(t, err)
+	blankAcc, err := ledger.GetAccount(t.Context(), blankRes.Items[0].AccountID)
+	require.NoError(t, err)
+	require.Equal(t, 9, blankAcc.Concurrency)
+	svcBlank := &Account{Concurrency: blankAcc.Concurrency, Extra: blankAcc.Extra}
+	require.Equal(t, 36, svcBlank.ToolGatewayTransportConcurrency())
+}

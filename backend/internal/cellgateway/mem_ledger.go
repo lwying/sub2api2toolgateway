@@ -1518,7 +1518,7 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 	}
 	if c.MaxMainSessions > 0 {
 		patch["max_main_sessions"] = c.MaxMainSessions
-	} else if !b.SnapshotOnly && (c.APIKey != "" || c.MaxScopes > 0) {
+	} else if c.MaxScopes > 0 || (!b.SnapshotOnly && c.APIKey != "") {
 		delete(extra, "max_main_sessions")
 	}
 
@@ -1576,6 +1576,7 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 	}
 
 	tr := mergeProjectionMap(out.AccountID, extra, patch, "nodeadm", c.OperationID, now)
+	effConcurrency := EffectiveSyncedCellConcurrency(c.Concurrency, c.MaxScopes, c.MaxMainSessions)
 
 	if existing == nil {
 		m.nextAccountID++
@@ -1592,7 +1593,7 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 			Type:        AccountTypeAPIKey,
 			Status:      StatusActive,
 			Schedulable: !blockedNonResProd,
-			Concurrency: max(1, c.Concurrency),
+			Concurrency: max(1, effConcurrency),
 			GroupIDs:    []int64{b.TargetGroupID},
 			Credentials: cred,
 			Extra:       extra,
@@ -1630,8 +1631,8 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		}
 		maps.Copy(existing.Credentials, cred)
 		existing.Extra = extra
-		if c.Concurrency > 0 {
-			existing.Concurrency = c.Concurrency
+		if effConcurrency > 0 {
+			existing.Concurrency = effConcurrency
 		}
 		existing.Schedulable = adminSchedulable
 	}

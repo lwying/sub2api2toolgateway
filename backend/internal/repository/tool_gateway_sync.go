@@ -14,6 +14,7 @@ import (
 
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -339,7 +340,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	}
 	if c.MaxMainSessions > 0 {
 		patch["max_main_sessions"] = c.MaxMainSessions
-	} else if !b.SnapshotOnly && (c.APIKey != "" || c.MaxScopes > 0) {
+	} else if c.MaxScopes > 0 || (!b.SnapshotOnly && c.APIKey != "") {
 		delete(extra, "max_main_sessions")
 	}
 	binding := cellExtraInt(extra, "account_binding_generation")
@@ -403,17 +404,18 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	if err != nil {
 		return out, nil, err
 	}
+	effConcurrency := cellgateway.EffectiveSyncedCellConcurrency(c.Concurrency, c.MaxScopes, c.MaxMainSessions)
 	if matches == 0 {
 		out.Action = "created"
 		out.Name = c.Name
 		if blockedNonResProd {
 			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency,schedulable)
 				VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4,false) RETURNING id`,
-				out.Name, string(credJSON), string(extraJSON), max(1, c.Concurrency)).Scan(&out.AccountID)
+				out.Name, string(credJSON), string(extraJSON), max(1, effConcurrency)).Scan(&out.AccountID)
 		} else {
 			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency)
 				VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4) RETURNING id`,
-				out.Name, string(credJSON), string(extraJSON), max(1, c.Concurrency)).Scan(&out.AccountID)
+				out.Name, string(credJSON), string(extraJSON), max(1, effConcurrency)).Scan(&out.AccountID)
 		}
 	} else {
 		out.Action = "updated"
@@ -425,7 +427,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 				- CASE WHEN $8 THEN ARRAY['control_base_url','node_control_token'] ELSE ARRAY[]::text[] END) || $3::jsonb,
 			extra=$4::jsonb,concurrency=CASE WHEN $6::int>0 THEN $6 ELSE concurrency END,
 			schedulable=$7,updated_at=now()
-			WHERE id=$1`, out.AccountID, out.Name, string(credJSON), string(extraJSON), out.CredentialUpdated, c.Concurrency, adminSchedulable, clearControl)
+			WHERE id=$1`, out.AccountID, out.Name, string(credJSON), string(extraJSON), out.CredentialUpdated, effConcurrency, adminSchedulable, clearControl)
 	}
 	if err == nil && c.APIKey != "" {
 		_, err = tx.ExecContext(ctx, `DELETE FROM account_groups WHERE account_id=$1 AND group_id<>$2`, out.AccountID, b.TargetGroupID)

@@ -587,4 +587,217 @@ func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) Cell
 			t.Fatalf("unexpected SelectAndLease error: %v", err)
 		}
 	})
+
+	t.Run("CSRT08_SyncedConcurrencyNormalizedToEffectiveMainSessions", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-csrt08-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		nodeID := "node-csrt08-" + NewFenceUUID()[:8]
+		origin := "https://" + nodeID + ".example"
+		apiKey := "agw_csrt08_key_" + NewFenceUUID()[:8]
+		ready := true
+		authLogin := "login"
+
+		// 1. Legacy un-upgraded Node Admin sends raw MaxActive=8 as Concurrency alongside MaxScopes=12, MaxMainSessions=3.
+		rec, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			Cells: []NodeSyncCellInput{{
+				CellID:           "cell-scoped",
+				Name:             nodeID + "/cell-scoped",
+				APIKey:           apiKey,
+				Revision:         1,
+				Concurrency:      8,
+				MaxScopes:        12,
+				MaxMainSessions:  3,
+				AuthMode:         &authLogin,
+				NodeSchedulable:  &ready,
+				FreshEmptyVolume: true,
+			}},
+		}, h.Cipher)
+		if err != nil {
+			t.Fatalf("SyncNodeBatch create failed: %v", err)
+		}
+		accID := rec.Items[0].AccountID
+		if !rec.Items[0].Admitted {
+			if _, err := h.Ledger.AdmitCell(ctx, accID); err != nil {
+				t.Fatalf("AdmitCell failed: %v", err)
+			}
+		}
+		acc, err := h.Ledger.GetAccount(ctx, accID)
+		if err != nil {
+			t.Fatalf("GetAccount failed: %v", err)
+		}
+		if acc.Concurrency != 3 {
+			t.Fatalf("normalized account concurrency = %d, want 3 (effective max_main_sessions)", acc.Concurrency)
+		}
+		if ExtraInt64(acc.Extra, "max_scopes") != 12 || ExtraInt64(acc.Extra, "max_main_sessions") != 3 {
+			t.Fatalf("unexpected capacity extra: %+v", acc.Extra)
+		}
+
+		// Verify run_holds enforces exactly 3 independent main sessions and rejects the 4th with ErrCellBusy.
+		target := ComputeTargetDigest(origin, "cell-scoped", apiKey)
+		holdEntered := make(chan struct{}, 3)
+		releaseHolds := make(chan struct{})
+		holdDone := make(chan error, 3)
+		for i := range 3 {
+			sessID := fmt.Sprintf("csrt08-main-%d-%s", i, NewFenceUUID())
+			go func(id string) {
+				holdDone <- h.Ledger.SelectAndLease(ctx, LeaseRequest{
+					Post: CellPost{
+						Key:     SessionKey{Group: gid, User: 801, ID: id},
+						Account: accID,
+						Target:  target,
+						Fence:   NewFenceUUID(),
+						Model:   "claude-sonnet-5-5",
+					},
+					Bound: false,
+				}, func(c context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+					accepted, aErr := seg.MarkDispatched().Accept(c)
+					if aErr != nil {
+						return nil, aErr
+					}
+					holdEntered <- struct{}{}
+					<-releaseHolds
+					return accepted.CompleteTurnTerminal(c)
+				})
+			}(sessID)
+		}
+		for range 3 {
+			select {
+			case <-holdEntered:
+			case <-time.After(5 * time.Second):
+				close(releaseHolds)
+				t.Fatal("timed out waiting for 3 main sessions to acquire holds")
+			}
+		}
+		fourthErr := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: gid, User: 801, ID: "csrt08-main-4-" + NewFenceUUID()},
+				Account: accID,
+				Target:  target,
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		})
+		close(releaseHolds)
+		for range 3 {
+			if err := <-holdDone; err != nil {
+				t.Fatalf("main session hold failed: %v", err)
+			}
+		}
+		if !errors.Is(fourthErr, ErrCellBusy) {
+			t.Fatalf("4th independent main session must fail with ErrCellBusy at limit 3, got %v", fourthErr)
+		}
+
+		// 2. SnapshotOnly sync from legacy Node Admin with Concurrency=8, MaxScopes=12, MaxMainSessions=2 -> normalizes to 2.
+		_, err = h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			SnapshotOnly:   true,
+			Cells: []NodeSyncCellInput{{
+				CellID:          "cell-scoped",
+				Revision:        2,
+				Concurrency:     8,
+				MaxScopes:       12,
+				MaxMainSessions: 2,
+				NodeSchedulable: &ready,
+			}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("SnapshotOnly sync (2) failed: %v", err)
+		}
+		acc, err = h.Ledger.GetAccount(ctx, accID)
+		if err != nil {
+			t.Fatalf("GetAccount after snapshot(2) failed: %v", err)
+		}
+		if acc.Concurrency != 2 || ExtraInt64(acc.Extra, "max_main_sessions") != 2 {
+			t.Fatalf("after snapshot(2): concurrency=%d max_main_sessions=%d, want 2/2", acc.Concurrency, ExtraInt64(acc.Extra, "max_main_sessions"))
+		}
+
+		// 3. SnapshotOnly sync with blank MaxMainSessions=0 (MaxScopes=9, legacy Concurrency=3) -> normalizes to 9 & clears max_main_sessions!
+		_, err = h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			SnapshotOnly:   true,
+			Cells: []NodeSyncCellInput{{
+				CellID:          "cell-scoped",
+				Revision:        3,
+				Concurrency:     3,
+				MaxScopes:       9,
+				MaxMainSessions: 0,
+				NodeSchedulable: &ready,
+			}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("SnapshotOnly sync (9/3/0) failed: %v", err)
+		}
+		acc, err = h.Ledger.GetAccount(ctx, accID)
+		if err != nil {
+			t.Fatalf("GetAccount after snapshot(9/3/0) failed: %v", err)
+		}
+		if acc.Concurrency != 9 || ExtraInt64(acc.Extra, "max_scopes") != 9 || ExtraInt64(acc.Extra, "max_main_sessions") != 0 {
+			t.Fatalf("after snapshot(9/3/0): concurrency=%d scopes=%d main=%d, want 9/9/0",
+				acc.Concurrency, ExtraInt64(acc.Extra, "max_scopes"), ExtraInt64(acc.Extra, "max_main_sessions"))
+		}
+
+		// 4. Keyless decommission without capacity fields preserves existing concurrency=9.
+		stopped := false
+		_, err = h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			Cells: []NodeSyncCellInput{{
+				CellID:      "cell-scoped",
+				Schedulable: &stopped,
+				Reason:      "decommissioned",
+			}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("decommission sync failed: %v", err)
+		}
+		acc, err = h.Ledger.GetAccount(ctx, accID)
+		if err != nil {
+			t.Fatalf("GetAccount after decommission failed: %v", err)
+		}
+		if acc.Concurrency != 9 {
+			t.Fatalf("keyless decommission must preserve concurrency=9, got %d", acc.Concurrency)
+		}
+
+		// 5. Single-session cell stays at Concurrency=1.
+		singleRec, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			Cells: []NodeSyncCellInput{{
+				CellID:          "cell-single",
+				Name:            nodeID + "/cell-single",
+				APIKey:          "agw_csrt08_single_" + NewFenceUUID()[:8],
+				Concurrency:     1,
+				AuthMode:        &authLogin,
+				NodeSchedulable: &ready,
+			}},
+		}, h.Cipher)
+		if err != nil {
+			t.Fatalf("single-session sync failed: %v", err)
+		}
+		singleAcc, err := h.Ledger.GetAccount(ctx, singleRec.Items[0].AccountID)
+		if err != nil {
+			t.Fatalf("GetAccount single failed: %v", err)
+		}
+		if singleAcc.Concurrency != 1 {
+			t.Fatalf("single-session concurrency = %d, want 1", singleAcc.Concurrency)
+		}
+	})
 }

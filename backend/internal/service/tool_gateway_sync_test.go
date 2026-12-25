@@ -58,16 +58,17 @@ func TestToolGatewaySyncMaxMainSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name, capacity string
 		want           int64
+		wantConcur     int
 		invalid        bool
 	}{
-		{"omitted", `"max_scopes":12`, 0, false},
-		{"zero", `"max_scopes":12,"max_main_sessions":0`, 0, false},
-		{"positive", `"max_scopes":12,"max_main_sessions":2`, 2, false},
-		{"upper boundary", `"max_scopes":64,"max_main_sessions":64`, 64, false},
-		{"without scopes", `"max_main_sessions":2`, 2, false},
-		{"negative", `"max_main_sessions":-1`, 0, true},
-		{"above 64", `"max_main_sessions":65`, 0, true},
-		{"above scopes", `"max_scopes":2,"max_main_sessions":3`, 0, true},
+		{"omitted", `"max_scopes":12`, 0, 12, false},
+		{"zero", `"max_scopes":12,"max_main_sessions":0`, 0, 12, false},
+		{"positive", `"max_scopes":12,"max_main_sessions":2`, 2, 2, false},
+		{"upper boundary", `"max_scopes":64,"max_main_sessions":64`, 64, 64, false},
+		{"without scopes", `"max_main_sessions":2`, 2, 2, false},
+		{"negative", `"max_main_sessions":-1`, 0, 0, true},
+		{"above 64", `"max_main_sessions":65`, 0, 0, true},
+		{"above scopes", `"max_scopes":2,"max_main_sessions":3`, 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ledger := newTestSyncAdminService(t)
@@ -92,6 +93,7 @@ func TestToolGatewaySyncMaxMainSessions(t *testing.T) {
 			acc, err := ledger.GetAccount(t.Context(), res.Items[0].AccountID)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, cellgateway.ExtraInt64(acc.Extra, "max_main_sessions"))
+			require.Equal(t, tc.wantConcur, acc.Concurrency)
 		})
 	}
 }
@@ -128,7 +130,7 @@ func TestToolGatewaySyncValidatesBeforeStorage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://node.example", acc.Credential("base_url"))
 	require.NotEmpty(t, acc.Credential("cell_key_ciphertext"))
-	require.Equal(t, 4, acc.Concurrency)
+	require.Equal(t, 12, acc.Concurrency)
 	require.Equal(t, int64(12), cellgateway.ExtraInt64(acc.Extra, "max_scopes"))
 
 	withControl := valid

@@ -132,7 +132,7 @@ func TestCellKeylessCapacityAndControlSync(t *testing.T) {
 			sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry"}).
 				AddRow(int64(12), "name", node, origin, true, true, []byte(`{"max_scopes":2,"max_main_sessions":1}`), "{44}", "digest", true, "hash", true, false))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2, .*control_base_url.*node_control_token.*schedulable=\\$7").
-			WithArgs(int64(12), "name", "{}", `{"max_main_sessions":4,"max_scopes":8}`, false, 3, true, !snapshot).
+			WithArgs(int64(12), "name", "{}", `{"max_main_sessions":4,"max_scopes":8}`, false, 4, true, !snapshot).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
 		batch := &service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: origin, TargetGroupID: 44, SnapshotOnly: snapshot}
@@ -140,6 +140,112 @@ func TestCellKeylessCapacityAndControlSync(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, mock.ExpectationsWereMet())
 	}
+}
+
+func TestCSRT08ApplySyncCellNormalizesConcurrency(t *testing.T) {
+	const node, origin = "node-1", "https://node.example"
+	t.Run("create normalizes legacy MaxActive concurrency to effective max_main_sessions", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			inConcur    int
+			maxScopes   int
+			maxMain     int
+			wantConcur  int
+		}{
+			{"explicit_12_8_3", 8, 12, 3, 3},
+			{"legacy_blank_9_3_0", 3, 9, 0, 9},
+			{"single_session_1_0_0", 1, 0, 0, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, mock, err := sqlmock.New()
+				require.NoError(t, err)
+				defer db.Close()
+				mock.ExpectBegin()
+				tx, err := db.BeginTx(t.Context(), nil)
+				require.NoError(t, err)
+				defer tx.Rollback()
+
+				mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+				mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(sqlmock.NewRows([]string{
+					"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				}))
+				mock.ExpectQuery("INSERT INTO accounts\\(name,platform,type,status,credentials,extra,concurrency\\)").
+					WithArgs("cell-01", sqlmock.AnyArg(), sqlmock.AnyArg(), tc.wantConcur).
+					WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(99)))
+				mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(99), int64(44)).
+					WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(99), int64(44)).
+					WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+
+				batch := &service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: origin, TargetGroupID: 44}
+				_, err = applySyncCell(t.Context(), tx, batch, service.ToolGatewaySyncCellInput{
+					CellID:          "cell-01",
+					Name:            "cell-01",
+					APIKey:          "agw_key",
+					Concurrency:     tc.inConcur,
+					MaxScopes:       tc.maxScopes,
+					MaxMainSessions: tc.maxMain,
+				}, stubCellEncryptor{})
+				require.NoError(t, err)
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	})
+
+	t.Run("snapshot update normalizes concurrency and clears max_main_sessions when blank", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			snapshot   bool
+			inConcur   int
+			maxScopes  int
+			maxMain    int
+			wantExtra  string
+			wantConcur int
+		}{
+			{"legacy_snapshot_8_12_2", true, 8, 12, 2, `{"max_main_sessions":2,"max_scopes":12}`, 2},
+			{"snapshot_blank_3_9_0_clears_limit", true, 3, 9, 0, `{"max_scopes":9}`, 9},
+			{"decommission_0_0_0_preserves_existing", false, 0, 0, 0, "", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, mock, err := sqlmock.New()
+				require.NoError(t, err)
+				defer db.Close()
+				mock.ExpectBegin()
+				tx, err := db.BeginTx(t.Context(), nil)
+				require.NoError(t, err)
+				defer tx.Rollback()
+
+				mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+				mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(
+					sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry"}).
+						AddRow(int64(12), "name", node, origin, true, true, []byte(`{"max_scopes":12,"max_main_sessions":3}`), "{44}", "digest", true, "hash", true, false))
+				var extraArg any = tc.wantExtra
+				if tc.wantExtra == "" {
+					extraArg = sqlmock.AnyArg()
+				}
+				mock.ExpectExec("UPDATE accounts SET name=\\$2").
+					WithArgs(int64(12), "name", "{}", extraArg, false, tc.wantConcur, true, !tc.snapshot).
+					WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+
+				cell := service.ToolGatewaySyncCellInput{
+					CellID:          "cell-01",
+					Concurrency:     tc.inConcur,
+					MaxScopes:       tc.maxScopes,
+					MaxMainSessions: tc.maxMain,
+				}
+				if tc.name == "decommission_0_0_0_preserves_existing" {
+					cell.Schedulable = new(false)
+					cell.Reason = "decommissioned"
+				}
+				batch := &service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: origin, TargetGroupID: 44, SnapshotOnly: tc.snapshot}
+				_, err = applySyncCell(t.Context(), tx, batch, cell, nil)
+				require.NoError(t, err)
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	})
 }
 
 func TestCellModelCooldownTransitionAlertsOnlyOnEntry(t *testing.T) {

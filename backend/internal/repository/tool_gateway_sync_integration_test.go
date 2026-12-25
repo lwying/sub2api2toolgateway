@@ -234,33 +234,31 @@ func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 	batch := service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: "https://" + node + ".example", TargetGroupID: group.ID}
 	for _, step := range []struct {
 		name, key, storedLimit string
-		scopes, limit          int
+		snapshotOnly           bool
+		inConcur, scopes, limit int
+		wantConcur             int
 	}{
-		{"create", "fixture", "2", 12, 2},
-		{"full update", "fixture", "3", 12, 3},
-		{"full clear", "fixture", "", 12, 0},
-		{"capacity update", "", "4", 12, 4},
-		{"status preserves limit", "", "4", 0, 0},
-		{"limit-only update", "", "5", 0, 5},
-		{"capacity clears limit", "", "", 12, 0},
+		{"create", "fixture", "2", false, 8, 12, 2, 2},
+		{"full update", "fixture", "3", false, 8, 12, 3, 3},
+		{"full clear", "fixture", "", false, 8, 12, 0, 12},
+		{"capacity update", "", "4", false, 9, 12, 4, 4},
+		{"status preserves limit", "", "4", false, 0, 0, 0, 4},
+		{"limit-only update", "", "5", false, 9, 0, 5, 5},
+		{"capacity clears limit", "", "", false, 9, 12, 0, 12},
+		{"snapshot sets limit", "", "2", true, 8, 12, 2, 2},
+		{"snapshot capacity clears limit", "", "", true, 3, 12, 0, 12},
 	} {
 		t.Run(step.name, func(t *testing.T) {
-			concurrency := 2
-			if step.key == "" {
-				concurrency = 9
-			}
-			batch.Cells = []service.ToolGatewaySyncCellInput{{CellID: "cell", Name: "cell", APIKey: step.key, Concurrency: concurrency, MaxScopes: step.scopes, MaxMainSessions: step.limit}}
+			batch.SnapshotOnly = step.snapshotOnly
+			batch.Cells = []service.ToolGatewaySyncCellInput{{CellID: "cell", Name: "cell", APIKey: step.key, Concurrency: step.inConcur, MaxScopes: step.scopes, MaxMainSessions: step.limit}}
 			result, err := repo.ApplyToolGatewaySync(ctx, &batch, enc)
 			require.NoError(t, err)
 			var storedLimit, storedScopes string
-			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COALESCE(extra->>'max_main_sessions',''), extra->>'max_scopes', concurrency FROM accounts WHERE id=$1`, result.Items[0].AccountID).Scan(&storedLimit, &storedScopes, &concurrency))
+			var storedConcur int
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COALESCE(extra->>'max_main_sessions',''), extra->>'max_scopes', concurrency FROM accounts WHERE id=$1`, result.Items[0].AccountID).Scan(&storedLimit, &storedScopes, &storedConcur))
 			require.Equal(t, step.storedLimit, storedLimit)
 			require.Equal(t, "12", storedScopes)
-			if step.key == "" {
-				require.Equal(t, 9, concurrency)
-			} else {
-				require.Equal(t, 2, concurrency)
-			}
+			require.Equal(t, step.wantConcur, storedConcur)
 		})
 	}
 }
@@ -290,7 +288,7 @@ func TestToolGatewaySyncKeylessSnapshotAndDecommissionPostgres(t *testing.T) {
 	var controlURL, controlToken string
 	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT concurrency,extra->>'max_scopes',extra->>'max_main_sessions',credentials->>'control_base_url',credentials->>'node_control_token' FROM accounts WHERE id=$1`, id).
 		Scan(&concurrency, &scopes, &sessions, &controlURL, &controlToken))
-	require.Equal(t, []int{5, 8, 3}, []int{concurrency, scopes, sessions})
+	require.Equal(t, []int{3, 8, 3}, []int{concurrency, scopes, sessions})
 	require.Equal(t, "https://control.example", controlURL)
 	require.Equal(t, "fixture-control-token", controlToken)
 
@@ -302,9 +300,10 @@ func TestToolGatewaySyncKeylessSnapshotAndDecommissionPostgres(t *testing.T) {
 	require.False(t, result.Items[0].Schedulable)
 	var adminEnabled, nodeEnabled, hasControl bool
 	var reason, identity string
-	var generation, revision int
-	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT schedulable,extra->>'node_schedulable',extra->>'node_reason',extra->>'account_binding_generation',extra->>'identity_state',extra->>'revision',credentials ?| ARRAY['control_base_url','node_control_token'] FROM accounts WHERE id=$1`, id).
-		Scan(&adminEnabled, &nodeEnabled, &reason, &generation, &identity, &revision, &hasControl))
+	var generation, revision, postDecommConcur int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT concurrency,schedulable,extra->>'node_schedulable',extra->>'node_reason',extra->>'account_binding_generation',extra->>'identity_state',extra->>'revision',credentials ?| ARRAY['control_base_url','node_control_token'] FROM accounts WHERE id=$1`, id).
+		Scan(&postDecommConcur, &adminEnabled, &nodeEnabled, &reason, &generation, &identity, &revision, &hasControl))
+	require.Equal(t, 3, postDecommConcur)
 	require.True(t, adminEnabled)
 	require.False(t, nodeEnabled)
 	require.Equal(t, "decommissioned", reason)

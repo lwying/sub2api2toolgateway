@@ -344,6 +344,25 @@ func (g *Gateway) SetCellSchedulableAccount(ctx context.Context, accountID int64
 	return g.ledger.SetCellSchedulable(ctx, accountID, schedulable)
 }
 
+// EffectiveSyncedCellConcurrency derives the authoritative accounts.concurrency
+// denominator (matching UI capacity, Turnstile AcquireAccountSlot, and run_holds)
+// across rolling upgrades between Node Admin and Commercial Gateway:
+//   - max_main_sessions > 0 -> max_main_sessions (clamped to max_scopes when present)
+//   - max_scopes > 0        -> max_scopes (legacy blank max_main_sessions fallback)
+//   - otherwise             -> concurrency (1 for single-session; 0 preserves existing DB value)
+func EffectiveSyncedCellConcurrency(concurrency, maxScopes, maxMainSessions int) int {
+	if maxMainSessions > 0 {
+		if maxScopes > 0 && maxMainSessions > maxScopes {
+			return maxScopes
+		}
+		return maxMainSessions
+	}
+	if maxScopes > 0 {
+		return maxScopes
+	}
+	return concurrency
+}
+
 // ValidateAndNormalizeSyncBatch validates a NodeSyncBatch and prepares any required SecretEncryptor.
 func ValidateAndNormalizeSyncBatch(batch *NodeSyncBatch, cfg *config.Config) (*NodeSyncBatch, SecretEncryptor, error) {
 	if batch == nil {
