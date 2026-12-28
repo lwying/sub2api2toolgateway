@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
@@ -24,6 +25,10 @@ func parseCellAccountID(c *gin.Context) (int64, bool) {
 	return id, true
 }
 
+func fleetControlCtx(c *gin.Context) context.Context {
+	return cellgateway.WithControlCorrelationID(c.Request.Context(), c.GetHeader("X-Request-ID"))
+}
+
 // GetCellHealthDetail returns live Node Admin health-detail (or latest S3-07 fallback).
 func (h *AccountHandler) GetCellHealthDetail(c *gin.Context) {
 	id, ok := parseCellAccountID(c)
@@ -35,7 +40,7 @@ func (h *AccountHandler) GetCellHealthDetail(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.GetCellHealthDetail(c.Request.Context(), id)
+	res, handled, err := svc.GetCellHealthDetail(fleetControlCtx(c), id)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -77,7 +82,7 @@ func (h *AccountHandler) RecoverCell(c *gin.Context) {
 		return
 	}
 	var req cellgateway.CellRecoverRequest
-	if c.Request.ContentLength > 0 {
+	if c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
 			response.BadRequest(c, "Invalid recover payload")
 			return
@@ -88,7 +93,7 @@ func (h *AccountHandler) RecoverCell(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.RecoverCell(c.Request.Context(), id, req, c.GetHeader("Idempotency-Key"))
+	res, handled, err := svc.RecoverCell(fleetControlCtx(c), id, req, c.GetHeader("Idempotency-Key"))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -107,7 +112,7 @@ func (h *AccountHandler) ResetCellLedger(c *gin.Context) {
 		return
 	}
 	var req cellgateway.CellResetLedgerRequest
-	if c.Request.ContentLength > 0 {
+	if c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
 			response.BadRequest(c, "Invalid reset-ledger payload")
 			return
@@ -118,7 +123,7 @@ func (h *AccountHandler) ResetCellLedger(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.ResetCellLedger(c.Request.Context(), id, req, c.GetHeader("Idempotency-Key"))
+	res, handled, err := svc.ResetCellLedger(fleetControlCtx(c), id, req, c.GetHeader("Idempotency-Key"))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -221,7 +226,7 @@ func (h *AccountHandler) BatchCellControl(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	receipt, err := svc.BatchCellControl(c.Request.Context(), req)
+	receipt, err := svc.BatchCellControl(fleetControlCtx(c), req)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

@@ -64,6 +64,8 @@
             <input v-model="stopForm.scope.tenant" class="input input-sm" placeholder="tenant" />
             <input v-model="stopForm.scope.runtime" class="input input-sm" placeholder="runtime" />
             <input v-model="stopForm.scope.session" class="input input-sm" placeholder="session" />
+            <input v-model="stopForm.scope.agent" class="input input-sm" placeholder="agent (optional)" />
+            <input v-model="stopForm.scope.branch" class="input input-sm" placeholder="branch (optional)" />
             <input v-model="stopForm.owner" class="input input-sm" placeholder="owner" />
             <input v-model="stopForm.incarnation" class="input input-sm" placeholder="incarnation" />
             <input v-model="stopForm.run" class="input input-sm" placeholder="run" />
@@ -77,14 +79,35 @@
 
         <div class="space-y-2 rounded border border-gray-200 p-3 text-xs dark:border-dark-600">
           <div class="font-medium">{{ t('admin.accounts.toolGatewayCell.fleetControl.policyTitle') }}</div>
-          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_reconcile_enabled" type="checkbox" /> auto_reconcile_enabled</label>
-          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_recover_enabled" type="checkbox" /> auto_recover_enabled</label>
-          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_enabled" type="checkbox" /> auto_ledger_reset_enabled</label>
-          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_allow_forced" type="checkbox" /> auto_ledger_reset_allow_forced</label>
+          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_reconcile_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReconcile') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_recover_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoRecover') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_allow_forced" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
           <div class="grid grid-cols-2 gap-2">
-            <input v-model.number="policyDraft.idle_quiet_window_seconds" type="number" min="60" max="86400" class="input input-sm" placeholder="idle_quiet_window_seconds" />
-            <input v-model.number="policyDraft.max_recover_attempts" type="number" min="1" max="10" class="input input-sm" placeholder="max_recover_attempts" />
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyQuietWindow') }}</span>
+              <input v-model.number="policyDraft.idle_quiet_window_seconds" type="number" min="60" max="86400" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyMaxAttempts') }}</span>
+              <input v-model.number="policyDraft.max_recover_attempts" type="number" min="1" max="10" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyWindowSeconds') }}</span>
+              <input v-model.number="policyDraft.window_seconds" type="number" min="60" max="86400" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyBackoffSeconds') }}</span>
+              <input v-model="backoffText" type="text" class="input input-sm w-full" placeholder="15,45,120" />
+            </label>
           </div>
+          <label class="block space-y-1">
+            <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyEgressRecovery') }}</span>
+            <select v-model="policyDraft.egress_challenge_recovery" class="input input-sm w-full">
+              <option value="strict_generation">strict_generation</option>
+              <option value="bounded_probe">bounded_probe</option>
+            </select>
+          </label>
           <button class="btn btn-secondary btn-sm" :disabled="busy" @click="savePolicy">
             {{ t('admin.accounts.toolGatewayCell.fleetControl.savePolicy') }}
           </button>
@@ -129,13 +152,15 @@ const confirmResetLedger = ref(false)
 const forceResetLedger = ref(false)
 
 const stopForm = reactive<StopRunPayload>({
-  scope: { tenant: '', runtime: '', session: '' },
+  scope: { tenant: '', runtime: '', session: '', agent: '', branch: '' },
   owner: '',
   incarnation: '',
   run: '',
   fence: 1,
   operation_id: '',
 })
+
+const backoffText = ref('15,45,120')
 
 const policyDraft = reactive<SelfHealPolicy>({
   auto_reconcile_enabled: true,
@@ -144,6 +169,9 @@ const policyDraft = reactive<SelfHealPolicy>({
   auto_ledger_reset_allow_forced: false,
   idle_quiet_window_seconds: 600,
   max_recover_attempts: 3,
+  window_seconds: 900,
+  backoff_seconds: [15, 45, 120],
+  egress_challenge_recovery: 'strict_generation',
 })
 
 async function load() {
@@ -157,6 +185,9 @@ async function load() {
     detail.value = res
     if (res.effective_self_heal_policy?.policy) {
       Object.assign(policyDraft, res.effective_self_heal_policy.policy)
+      if (Array.isArray(res.effective_self_heal_policy.policy.backoff_seconds)) {
+        backoffText.value = res.effective_self_heal_policy.policy.backoff_seconds.join(',')
+      }
     }
   } catch {
     detail.value = buildHealthDetailFallback({
@@ -232,11 +263,21 @@ async function runStop() {
 
 async function savePolicy() {
   if (!props.account) return
-  const vErr = validateSelfHealPolicyPatch(policyDraft)
+  const parsedBackoff = backoffText.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => Number(s))
+  if (parsedBackoff.length < 1 || parsedBackoff.length > 10 || parsedBackoff.some((n) => !Number.isInteger(n) || n < 1 || n > 3600)) {
+    errorMsg.value = 'backoff_seconds must contain 1..10 integers between 1 and 3600'
+    return
+  }
+  const payload: SelfHealPolicy = { ...policyDraft, backoff_seconds: parsedBackoff }
+  const vErr = validateSelfHealPolicyPatch(payload)
   if (vErr) { errorMsg.value = vErr; return }
   busy.value = true; errorMsg.value = ''; statusMsg.value = ''
   try {
-    await setCellSelfHealPolicy(props.account.id, { ...policyDraft })
+    await setCellSelfHealPolicy(props.account.id, payload)
     statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.actionSuccess')
     await load()
   } catch (err) {

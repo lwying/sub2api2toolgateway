@@ -567,6 +567,11 @@ func ValidateAndNormalizeSyncBatch(batch *NodeSyncBatch, cfg *config.Config) (*N
 		if c.MaxApprovalWaitMS != nil && *c.MaxApprovalWaitMS < 0 {
 			return nil, nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "max_approval_wait_ms must be >= 0")
 		}
+		switch strings.TrimSpace(c.AutoHealState) {
+		case "", "idle", "probing", "healing", "cooldown", "circuit_open", "blocked":
+		default:
+			return nil, nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid auto_heal_state")
+		}
 		c.ReadinessLatch = SanitizeTelemetryString(c.ReadinessLatch)
 		c.LastAutoHealError = SanitizeTelemetryString(c.LastAutoHealError)
 		c.NodeControlCapabilities = SanitizeCapabilities(c.NodeControlCapabilities)

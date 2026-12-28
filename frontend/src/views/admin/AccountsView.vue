@@ -337,7 +337,7 @@
                 @admit-cell="handleAdmitCell"
               />
               <button
-                v-if="row.extra?.tool_gateway_mode === true"
+                v-if="isToolGatewayAccount(row)"
                 type="button"
                 class="mt-1 text-[11px] font-medium text-primary-600 hover:underline dark:text-primary-400"
                 @click="openCellFleetDrawer(row)"
@@ -588,7 +588,7 @@ import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
-import { isToolGatewayPendingAdmission } from '@/utils/toolGatewayAccount'
+import { isToolGatewayAccount, isToolGatewayPendingAdmission } from '@/utils/toolGatewayAccount'
 import {
   CELL_FAULT_CATEGORIES,
   getCellFaultCategories,
@@ -1264,7 +1264,7 @@ const {
 
 const activeCellFaultFilter = ref<CellFaultCategory | null>(null)
 const hasToolGatewayAccounts = computed(() =>
-  accounts.value.some((a) => a.extra?.tool_gateway_mode === true || a.node_schedulable !== undefined)
+  accounts.value.some((a) => isToolGatewayAccount(a) || a.node_schedulable !== undefined)
 )
 const cellFaultLabelKeys: Record<CellFaultCategory, string> = {
   needs_recover: 'admin.accounts.toolGatewayCell.faultNeedsRecover',

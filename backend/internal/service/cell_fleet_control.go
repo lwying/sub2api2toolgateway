@@ -210,14 +210,17 @@ func (s *adminServiceImpl) BatchCellControl(ctx context.Context, req BatchCellCo
 	}
 
 	// Authorize every target before executing any heavy operation so a read-only
-	// caller always receives 403 FORBIDDEN consistently.
+	// caller always receives 403 FORBIDDEN consistently. Preserve non-403 lookup/DB
+	// errors per item instead of masking them as "unsupported".
 	targets := make([]*Account, len(req.AccountIDs))
+	authErrs := make([]error, len(req.AccountIDs))
 	for i, id := range req.AccountIDs {
 		a, handled, authErr := s.authorizeCellFleet(ctx, id, true)
 		if authErr != nil {
 			if infraerrors.Code(authErr) == http.StatusForbidden {
 				return nil, authErr
 			}
+			authErrs[i] = authErr
 			continue
 		}
 		if handled {
@@ -242,10 +245,22 @@ func (s *adminServiceImpl) BatchCellControl(ctx context.Context, req BatchCellCo
 
 	var wg sync.WaitGroup
 	for i, id := range req.AccountIDs {
-		i, id, a := i, id, targets[i]
+		i, id, a, preErr := i, id, targets[i], authErrs[i]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if preErr != nil {
+				status := "failed"
+				if infraerrors.Code(preErr) == http.StatusNotFound {
+					status = "unsupported"
+				}
+				items[i] = BatchCellControlItemReceipt{
+					AccountID: id,
+					Status:    status,
+					Error:     cellgateway.SanitizeTelemetryString(preErr.Error()),
+				}
+				return
+			}
 			if a == nil {
 				items[i] = BatchCellControlItemReceipt{AccountID: id, Status: "unsupported", Error: "not_tool_gateway_cell"}
 				return

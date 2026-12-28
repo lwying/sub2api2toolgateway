@@ -868,8 +868,8 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	if c.NeedsRecover != nil {
 		patch["needs_recover"] = *c.NeedsRecover
 	}
-	if latch := SanitizeTelemetryString(c.ReadinessLatch); latch != "" {
-		patch["readiness_latch"] = SafeCode(latch)
+	if c.RunsUnknown != nil || c.AutoHealState != "" || c.AllRolesRunning != nil || strings.TrimSpace(c.ReadinessLatch) != "" {
+		patch["readiness_latch"] = SafeCode(SanitizeTelemetryString(c.ReadinessLatch))
 	}
 	if c.RunsUnknown != nil {
 		patch["runs_unknown"] = *c.RunsUnknown
@@ -896,8 +896,8 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	if c.LastAutoHealAt != nil {
 		patch["last_auto_heal_at"] = c.LastAutoHealAt.UTC().Format(time.RFC3339Nano)
 	}
-	if errText := SanitizeTelemetryString(c.LastAutoHealError); errText != "" {
-		patch["last_auto_heal_error"] = errText
+	if c.RunsUnknown != nil || c.AutoHealState != "" || c.AllRolesRunning != nil || strings.TrimSpace(c.LastAutoHealError) != "" {
+		patch["last_auto_heal_error"] = SanitizeTelemetryString(c.LastAutoHealError)
 	}
 	if caps := SanitizeCapabilities(c.NodeControlCapabilities); len(caps) > 0 {
 		patch["node_control_capabilities"] = caps

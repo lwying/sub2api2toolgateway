@@ -123,13 +123,13 @@ func ValidateCellStopRunPayload(body map[string]any) error {
 
 func buildSnapshotHealthFallback(acc *CellAccount) map[string]any {
 	out := map[string]any{
-		"source":            "snapshot_fallback",
-		"cell_id":           acc.ExtraString("cell_id"),
-		"observed_at":       acc.ExtraString("observed_at"),
-		"node_reason":       acc.ExtraString("node_reason"),
-		"readiness_latch":   acc.ExtraString("readiness_latch"),
-		"auto_heal_state":   acc.ExtraString("auto_heal_state"),
-		"last_auto_heal_at": acc.ExtraString("last_auto_heal_at"),
+		"source":               "snapshot_fallback",
+		"cell_id":              acc.ExtraString("cell_id"),
+		"observed_at":          acc.ExtraString("observed_at"),
+		"node_reason":          acc.ExtraString("node_reason"),
+		"readiness_latch":      acc.ExtraString("readiness_latch"),
+		"auto_heal_state":      acc.ExtraString("auto_heal_state"),
+		"last_auto_heal_at":    acc.ExtraString("last_auto_heal_at"),
 		"last_auto_heal_error": SanitizeTelemetryString(acc.ExtraString("last_auto_heal_error")),
 	}
 	for _, key := range []string{
@@ -142,6 +142,29 @@ func buildSnapshotHealthFallback(acc *CellAccount) map[string]any {
 		}
 	}
 	return out
+}
+
+type controlCorrelationCtxKey struct{}
+
+// WithControlCorrelationID attaches an inbound request correlation ID to ctx
+// for forwarding as X-Request-ID on outbound Node Admin reverse-control calls.
+func WithControlCorrelationID(ctx context.Context, corrID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := SanitizeTelemetryString(corrID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, controlCorrelationCtxKey{}, trimmed)
+}
+
+func controlCorrelationFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(controlCorrelationCtxKey{}).(string)
+	return v
 }
 
 func (g *Gateway) callFleetAction(
@@ -157,6 +180,9 @@ func (g *Gateway) callFleetAction(
 	}
 	if !acc.HasControl() {
 		return nil, infraerrors.New(http.StatusNotImplemented, "CELL_CONTROL_UNSUPPORTED", "node control is not configured")
+	}
+	if corrID == "" {
+		corrID = controlCorrelationFromContext(ctx)
 	}
 	resp, err := g.transport.CallControl(ctx, ControlCallRequest{
 		ControlBaseURL:   acc.Credential("control_base_url"),

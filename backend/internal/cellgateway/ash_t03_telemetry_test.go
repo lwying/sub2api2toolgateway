@@ -81,3 +81,25 @@ func TestASHT03ValidateSyncBatchRejectsInvalidAutoHealStateAndNegativeCounts(t *
 		t.Fatal("expected error for negative unreconciled_count")
 	}
 }
+
+func TestASHT03ProjectionClearsStaleLatchAndErrorOnRecovery(t *testing.T) {
+	allRoles := true
+	runsUnknown := false
+	recovered := NodeSyncCellInput{
+		CellID:            "cell-01",
+		AllRolesRunning:   &allRoles,
+		RunsUnknown:       &runsUnknown,
+		ReadinessLatch:    "",
+		AutoHealState:     "idle",
+		LastAutoHealError: "",
+	}
+	patch := recovered.Projection()
+	latch, hasLatch := patch["readiness_latch"]
+	if !hasLatch || latch != "" {
+		t.Fatalf("expected explicit empty readiness_latch to clear stale value, got has=%v val=%v", hasLatch, latch)
+	}
+	errVal, hasErr := patch["last_auto_heal_error"]
+	if !hasErr || errVal != "" {
+		t.Fatalf("expected explicit empty last_auto_heal_error to clear stale value, got has=%v val=%v", hasErr, errVal)
+	}
+}

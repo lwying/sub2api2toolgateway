@@ -33,9 +33,17 @@
         </template>
 
         <div v-if="action === 'self-heal-policy'" class="space-y-2 rounded border border-gray-200 p-2 dark:border-dark-600">
-          <label class="flex items-center gap-2"><input v-model="policy.auto_reconcile_enabled" type="checkbox" /> auto_reconcile_enabled</label>
-          <label class="flex items-center gap-2"><input v-model="policy.auto_recover_enabled" type="checkbox" /> auto_recover_enabled</label>
-          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_enabled" type="checkbox" /> auto_ledger_reset_enabled</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_reconcile_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReconcile') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_recover_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoRecover') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_allow_forced" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
+          <label class="block space-y-1">
+            <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyEgressRecovery') }}</span>
+            <select v-model="policy.egress_challenge_recovery" class="input input-sm w-full">
+              <option value="strict_generation">strict_generation</option>
+              <option value="bounded_probe">bounded_probe</option>
+            </select>
+          </label>
         </div>
 
         <p v-if="errorMsg" class="rounded bg-red-50 p-2 text-red-700 dark:bg-red-900/30 dark:text-red-300">{{ errorMsg }}</p>
@@ -84,6 +92,8 @@ const policy = reactive<SelfHealPolicy>({
   auto_reconcile_enabled: true,
   auto_recover_enabled: true,
   auto_ledger_reset_enabled: false,
+  auto_ledger_reset_allow_forced: false,
+  egress_challenge_recovery: 'strict_generation',
 })
 
 async function submit() {
