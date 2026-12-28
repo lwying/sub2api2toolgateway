@@ -190,6 +190,7 @@
           @reset-status="handleBulkResetStatus"
           @refresh-token="handleBulkRefreshToken"
           @probe-upstream-billing="handleBulkProbeUpstreamBilling"
+          @cell-batch-control="showCellBatchModal = true"
           @edit-selected="openBulkEditSelected"
           @edit-filtered="openBulkEditFiltered"
           @clear="clearSelection"
@@ -335,6 +336,14 @@
                 @show-temp-unsched="handleShowTempUnsched"
                 @admit-cell="handleAdmitCell"
               />
+              <button
+                v-if="row.extra?.tool_gateway_mode === true"
+                type="button"
+                class="mt-1 text-[11px] font-medium text-primary-600 hover:underline dark:text-primary-400"
+                @click="openCellFleetDrawer(row)"
+              >
+                {{ t('admin.accounts.toolGatewayCell.fleetControl.openDrawer') }}
+              </button>
             </div>
           </template>
           <template #cell-schedulable="{ row }">
@@ -543,6 +552,8 @@
       @updated="handleBulkUpdated"
     />
     <TempUnschedStatusModal :show="showTempUnsched" :account="tempUnschedAcc" @close="showTempUnsched = false" @reset="handleTempUnschedReset" />
+    <CellFleetControlDrawer :show="showCellFleetDrawer" :account="cellFleetAcc" @close="showCellFleetDrawer = false" @updated="reload" />
+    <CellBatchControlModal :show="showCellBatchModal" :account-ids="selIds" @close="showCellBatchModal = false" @completed="reload" />
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.accounts.deleteAccount')" :message="t('admin.accounts.deleteConfirm', { name: deletingAcc?.name })" :confirm-text="t('common.delete')" :cancel-text="t('common.cancel')" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
     <ConfirmDialog :show="showCreateShadowDialog" :title="t('admin.accounts.createSparkShadow')" :message="t('admin.accounts.createSparkShadowConfirm', { name: creatingShadowAcc?.name })" @confirm="confirmCreateSparkShadow" @cancel="showCreateShadowDialog = false" />
     <ConfirmDialog
@@ -596,6 +607,8 @@ import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrs
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
+import CellFleetControlDrawer from '@/components/admin/account/CellFleetControlDrawer.vue'
+import CellBatchControlModal from '@/components/admin/account/CellBatchControlModal.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
@@ -687,6 +700,13 @@ const includeProxyOnExport = ref(true)
 const showBulkEdit = ref(false)
 const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
 const showTempUnsched = ref(false)
+const showCellFleetDrawer = ref(false)
+const showCellBatchModal = ref(false)
+const cellFleetAcc = ref<Account | null>(null)
+const openCellFleetDrawer = (acc: Account) => {
+  cellFleetAcc.value = acc
+  showCellFleetDrawer.value = true
+}
 const showDeleteDialog = ref(false)
 const showCreateShadowDialog = ref(false)
 const showAdmitCellDialog = ref(false)

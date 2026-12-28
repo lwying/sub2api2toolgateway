@@ -50,20 +50,46 @@ func controlHTTPHostAllowed(host string) bool {
 	return !strings.ContainsAny(host, ".:%[]")
 }
 
-// HTTPTransport implements CellTransportPort over a redirect-disabled 35s HTTP client.
+const (
+	defaultLightControlTimeout = 35 * time.Second
+	defaultHeavyControlTimeout = 330 * time.Second
+)
+
+// HTTPTransport implements CellTransportPort over redirect-disabled HTTP clients
+// with split timeouts: 35s for lightweight actions and 330s for heavy container/
+// ledger operations (recover, reset-ledger).
 type HTTPTransport struct {
-	client *http.Client
+	client      *http.Client
+	heavyClient *http.Client
 }
 
 // NewHTTPTransport constructs the default CellTransportPort implementation.
 func NewHTTPTransport() CellTransportPort {
+	return NewHTTPTransportWithTimeouts(defaultLightControlTimeout, defaultHeavyControlTimeout)
+}
+
+// NewHTTPTransportWithTimeouts constructs an HTTPTransport with explicit
+// lightweight and heavy reverse-control timeouts (redirects always disabled).
+func NewHTTPTransportWithTimeouts(lightTimeout, heavyTimeout time.Duration) *HTTPTransport {
+	if lightTimeout <= 0 {
+		lightTimeout = defaultLightControlTimeout
+	}
+	if heavyTimeout <= 0 {
+		heavyTimeout = defaultHeavyControlTimeout
+	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &HTTPTransport{
 		client: &http.Client{
-			Timeout:   35 * time.Second,
-			Transport: &http.Transport{},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       lightTimeout,
+			Transport:     &http.Transport{},
+			CheckRedirect: noRedirect,
+		},
+		heavyClient: &http.Client{
+			Timeout:       heavyTimeout,
+			Transport:     &http.Transport{},
+			CheckRedirect: noRedirect,
 		},
 	}
 }
@@ -79,11 +105,13 @@ func (t *HTTPTransport) DoIngress(_ context.Context, req *http.Request) (*http.R
 // CallControl sends a typed reverse-control request to Node Admin.
 func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest) (*ControlCallResponse, error) {
 	method := http.MethodPost
+	actionPath := string(req.Action)
 	var payload io.Reader
 	var idemHeader string
+	useHeavy := false
 
 	switch req.Action {
-	case ControlActionInspectResetCredits:
+	case ControlActionInspectResetCredits, ControlActionHealthDetail, ControlActionGetSelfHealPolicy:
 		method = http.MethodGet
 	case ControlActionRedeemResetCredit:
 		validKey, err := req.IdempotencyKey.Validate()
@@ -96,6 +124,54 @@ func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest)
 			payload = strings.NewReader(`{"force":true}`)
 		}
 	case ControlActionClearUpstreamState:
+	case ControlActionReconcileHistory:
+		payload = strings.NewReader(`{}`)
+	case ControlActionRecover:
+		useHeavy = true
+		if req.IdempotencyKey != "" {
+			validKey, err := req.IdempotencyKey.Validate()
+			if err != nil {
+				return nil, err
+			}
+			idemHeader = validKey
+		}
+		raw, err := json.Marshal(req.Body)
+		if err != nil || req.Body == nil {
+			payload = strings.NewReader(`{}`)
+		} else {
+			payload = strings.NewReader(string(raw))
+		}
+	case ControlActionResetLedger:
+		useHeavy = true
+		if req.IdempotencyKey != "" {
+			validKey, err := req.IdempotencyKey.Validate()
+			if err != nil {
+				return nil, err
+			}
+			idemHeader = validKey
+		}
+		raw, err := json.Marshal(req.Body)
+		if err != nil || req.Body == nil {
+			payload = strings.NewReader(`{}`)
+		} else {
+			payload = strings.NewReader(string(raw))
+		}
+	case ControlActionStopRun:
+		if err := ValidateCellStopRunPayload(req.Body); err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(req.Body)
+		if err != nil {
+			return nil, infraerrors.BadRequest("INVALID_STOP_REQUEST", "invalid stop-run payload")
+		}
+		payload = strings.NewReader(string(raw))
+	case ControlActionSetSelfHealPolicy:
+		actionPath = "self-heal-policy"
+		raw, err := json.Marshal(req.Body)
+		if err != nil || req.Body == nil {
+			return nil, infraerrors.BadRequest("INVALID_SELF_HEAL_POLICY", "policy payload is required")
+		}
+		payload = strings.NewReader(string(raw))
 	default:
 		return nil, errors.New("unsupported Cell control action")
 	}
@@ -112,7 +188,7 @@ func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest)
 		return nil, infraerrors.New(http.StatusServiceUnavailable, "CELL_CONTROL_UNAVAILABLE", "Cell control is unavailable")
 	}
 
-	endpoint := origin.String() + "/api/v1/node-control/cells/" + url.PathEscape(cellID) + "/" + string(req.Action)
+	endpoint := origin.String() + "/api/v1/node-control/cells/" + url.PathEscape(cellID) + "/" + actionPath
 	httpReq, err := http.NewRequestWithContext(ctx, method, endpoint, payload)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusServiceUnavailable, "CELL_CONTROL_UNAVAILABLE", "Cell control is unavailable")
@@ -124,11 +200,21 @@ func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest)
 	if idemHeader != "" {
 		httpReq.Header.Set("Idempotency-Key", idemHeader)
 	}
+	if corr := SanitizeTelemetryString(req.CorrelationID); corr != "" {
+		httpReq.Header.Set("X-Request-ID", corr)
+	}
 
 	client := t.client
+	if useHeavy && t.heavyClient != nil {
+		client = t.heavyClient
+	}
 	if client == nil {
+		timeout := defaultLightControlTimeout
+		if useHeavy {
+			timeout = defaultHeavyControlTimeout
+		}
 		client = &http.Client{
-			Timeout: 35 * time.Second,
+			Timeout: timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -158,6 +244,7 @@ func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest)
 	if data, ok := raw["data"].(map[string]any); ok {
 		raw = data
 	}
+	raw = SanitizeControlPayload(raw)
 
 	opID := resp.Header.Get("X-Nodeadm-Audit-ID")
 	if opID == "" {

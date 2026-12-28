@@ -1079,7 +1079,7 @@ type QueueWaiter interface {
 	Close()
 }
 
-// ControlAction identifies one of the 4 Node Admin reverse-control endpoints.
+// ControlAction identifies one of the Node Admin reverse-control endpoints.
 type ControlAction string
 
 const (
@@ -1087,6 +1087,13 @@ const (
 	ControlActionInspectResetCredits ControlAction = "reset-credits"
 	ControlActionRedeemResetCredit   ControlAction = "reset-credits/redeem"
 	ControlActionClearUpstreamState  ControlAction = "clear-upstream-state"
+	ControlActionHealthDetail        ControlAction = "health-detail"
+	ControlActionReconcileHistory    ControlAction = "reconcile-history"
+	ControlActionRecover             ControlAction = "recover"
+	ControlActionResetLedger         ControlAction = "reset-ledger"
+	ControlActionStopRun             ControlAction = "stop-run"
+	ControlActionGetSelfHealPolicy   ControlAction = "self-heal-policy"
+	ControlActionSetSelfHealPolicy   ControlAction = "self-heal-policy-write"
 )
 
 // ControlCallRequest describes an outbound Node Admin reverse-control HTTP call.
@@ -1097,6 +1104,8 @@ type ControlCallRequest struct {
 	Action           ControlAction
 	IdempotencyKey   IdempotencyKey
 	Force            bool
+	Body             map[string]any
+	CorrelationID    string
 }
 
 // ControlCallResponse contains the decoded Node Admin reverse-control response and audit ID.
