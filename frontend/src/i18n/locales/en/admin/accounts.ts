@@ -123,7 +123,13 @@ export default {
         usageUnknown: 'Unknown',
         usageStale: 'Past reset · refresh pending',
         refreshQuota: 'Refresh quota',
-        quotaRefreshFailed: 'Quota refresh failed'
+        quotaRefreshFailed: 'Quota refresh failed',
+        faultNeedsRecover: 'Needs recovery',
+        faultReadinessLatch: 'Readiness latch',
+        faultRunsUnknown: 'Unreconciled',
+        faultCircuitOpen: 'Circuit open',
+        faultOrphanWaiting: 'Long wait',
+        faultFilterAll: 'All cells'
       },
       schedulableDisabled: 'Scheduling disabled',
       failedToToggleSchedulable: 'Failed to toggle scheduling status',

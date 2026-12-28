@@ -458,6 +458,31 @@ func ValidateAndNormalizeSyncBatch(batch *NodeSyncBatch, cfg *config.Config) (*N
 		if utf8.RuneCountInString(c.Reason) > 256 {
 			c.Reason = string([]rune(c.Reason)[:256])
 		}
+		c.AutoHealState = strings.TrimSpace(c.AutoHealState)
+		switch c.AutoHealState {
+		case "", "idle", "probing", "healing", "cooldown", "circuit_open", "blocked":
+		default:
+			return nil, nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "invalid auto_heal_state")
+		}
+		for _, pair := range []struct {
+			name string
+			val  *int
+		}{
+			{"unreconciled_count", c.UnreconciledCount},
+			{"safe_reconcilable_count", c.SafeReconcilableCount},
+			{"active_run_count", c.ActiveRunCount},
+			{"auto_heal_attempts", c.AutoHealAttempts},
+		} {
+			if pair.val != nil && *pair.val < 0 {
+				return nil, nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", pair.name+" must be >= 0")
+			}
+		}
+		if c.MaxApprovalWaitMS != nil && *c.MaxApprovalWaitMS < 0 {
+			return nil, nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_SYNC", "max_approval_wait_ms must be >= 0")
+		}
+		c.ReadinessLatch = SanitizeTelemetryString(c.ReadinessLatch)
+		c.LastAutoHealError = SanitizeTelemetryString(c.LastAutoHealError)
+		c.NodeControlCapabilities = SanitizeCapabilities(c.NodeControlCapabilities)
 		if c.StickyOnlyEnterPercent == nil && batch.StickyOnlyEnterPercent != nil {
 			v := *batch.StickyOnlyEnterPercent
 			c.StickyOnlyEnterPercent = &v

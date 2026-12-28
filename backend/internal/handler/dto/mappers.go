@@ -1008,6 +1008,80 @@ func PromoCodeUsageFromService(u *service.PromoCodeUsage) *PromoCodeUsage {
 	}
 }
 
+func extraBoolPtr(extra map[string]any, key string) *bool {
+	v, ok := extra[key].(bool)
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+func extraIntPtr(extra map[string]any, key string) *int {
+	switch v := extra[key].(type) {
+	case float64:
+		n := int(v)
+		return &n
+	case int:
+		n := v
+		return &n
+	case int64:
+		n := int(v)
+		return &n
+	default:
+		return nil
+	}
+}
+
+func extraInt64Ptr(extra map[string]any, key string) *int64 {
+	switch v := extra[key].(type) {
+	case float64:
+		n := int64(v)
+		return &n
+	case int:
+		n := int64(v)
+		return &n
+	case int64:
+		n := v
+		return &n
+	default:
+		return nil
+	}
+}
+
+func extraSafeStringList(extra map[string]any, key string) []string {
+	var raw []string
+	switch v := extra[key].(type) {
+	case []string:
+		raw = v
+	case []any:
+		raw = make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				raw = append(raw, s)
+			}
+		}
+	default:
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		code := service.CellSafeCode(s)
+		if code == "" {
+			continue
+		}
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		out = append(out, code)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	return out
+}
+
 func cellAccountProjection(a *service.Account) *CellAccountProjection {
 	if !a.IsToolGateway() {
 		return nil
@@ -1028,17 +1102,35 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 	if a.CellNonResidentialTestBlocked() && nodeReason == "" {
 		nodeReason = service.CellNonResidentialTestProdReason
 	}
+	autoHealState := service.CellSafeCode(a.GetExtraString("auto_heal_state"))
+	nodeSched := a.CellNodeSchedulable()
+	if autoHealState == "circuit_open" || nodeReason == "auto_heal_circuit_open" {
+		nodeSched = false
+	}
 	return &CellAccountProjection{
-		NodeSchedulable:    a.CellNodeSchedulable(),
-		NodeReason:         nodeReason,
-		CellAuthMode:       service.CellSafeCode(a.GetExtraString("auth_mode")),
-		SubscriptionType:   service.CellSafeCode(a.GetExtraString("subscription_type")),
-		LoginExpiresAt:     service.CellSafeCode(a.GetExtraString("login_expires_at")),
-		IdentityState:      identityState,
-		RouteAuthFailed:    a.CellRouteAuthFailed(),
-		CellUpstreamHealth: health,
-		CellQuotaSnapshot:  a.CellPublicSnapshot("quota_snapshot"),
-		CellResetCredits:   a.CellPublicSnapshot("reset_credits"),
+		NodeSchedulable:         nodeSched,
+		NodeReason:              nodeReason,
+		CellAuthMode:            service.CellSafeCode(a.GetExtraString("auth_mode")),
+		SubscriptionType:        service.CellSafeCode(a.GetExtraString("subscription_type")),
+		LoginExpiresAt:          service.CellSafeCode(a.GetExtraString("login_expires_at")),
+		IdentityState:           identityState,
+		RouteAuthFailed:         a.CellRouteAuthFailed(),
+		CellUpstreamHealth:      health,
+		CellQuotaSnapshot:       a.CellPublicSnapshot("quota_snapshot"),
+		CellResetCredits:        a.CellPublicSnapshot("reset_credits"),
+		AllRolesRunning:         extraBoolPtr(a.Extra, "all_roles_running"),
+		NeedsRecover:            extraBoolPtr(a.Extra, "needs_recover"),
+		ReadinessLatch:          service.CellSafeCode(a.GetExtraString("readiness_latch")),
+		RunsUnknown:             extraBoolPtr(a.Extra, "runs_unknown"),
+		UnreconciledCount:       extraIntPtr(a.Extra, "unreconciled_count"),
+		SafeReconcilableCount:   extraIntPtr(a.Extra, "safe_reconcilable_count"),
+		ActiveRunCount:          extraIntPtr(a.Extra, "active_run_count"),
+		MaxApprovalWaitMS:       extraInt64Ptr(a.Extra, "max_approval_wait_ms"),
+		AutoHealState:           autoHealState,
+		AutoHealAttempts:        extraIntPtr(a.Extra, "auto_heal_attempts"),
+		LastAutoHealAt:          service.CellSafeCode(a.GetExtraString("last_auto_heal_at")),
+		LastAutoHealError:       service.CellSafeCode(a.GetExtraString("last_auto_heal_error")),
+		NodeControlCapabilities: extraSafeStringList(a.Extra, "node_control_capabilities"),
 	}
 }
 
@@ -1049,7 +1141,11 @@ func redactCellAccountExtra(extra map[string]any) map[string]any {
 		case "subject_hash", "node_control_token", "email", "account_email":
 			continue
 		case "upstream_health", "quota_snapshot", "reset_credits", "auth_mode", "identity_state", "subscription_type",
-			"login_expires_at", "node_schedulable", "node_reason", "route_auth_failed", "cell_admitted":
+			"login_expires_at", "node_schedulable", "node_reason", "route_auth_failed", "cell_admitted",
+			"all_roles_running", "needs_recover", "readiness_latch", "runs_unknown",
+			"unreconciled_count", "safe_reconcilable_count", "active_run_count", "max_approval_wait_ms",
+			"auto_heal_state", "auto_heal_attempts", "last_auto_heal_at", "last_auto_heal_error",
+			"node_control_capabilities":
 			continue // Exposed through the explicit read-only Cell projection.
 		case "sync_reason":
 			reason, _ := value.(string)

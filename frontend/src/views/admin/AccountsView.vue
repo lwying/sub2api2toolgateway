@@ -197,11 +197,34 @@
           @select-all-results="handleSelectAllResults"
           @toggle-schedulable="handleBulkToggleSchedulable"
         />
+        <div
+          v-if="hasToolGatewayAccounts"
+          class="mb-2 flex flex-wrap items-center gap-1.5"
+          data-testid="cell-fault-filter-chips"
+        >
+          <button
+            type="button"
+            :class="['badge cursor-pointer text-xs', activeCellFaultFilter === null ? 'badge-primary' : 'badge-gray']"
+            @click="activeCellFaultFilter = null"
+          >
+            {{ t('admin.accounts.toolGatewayCell.faultFilterAll') }}
+          </button>
+          <button
+            v-for="chip in cellFaultFilterChips"
+            :key="chip.key"
+            type="button"
+            :class="['badge cursor-pointer text-xs', activeCellFaultFilter === chip.key ? 'badge-danger' : 'badge-gray']"
+            @click="activeCellFaultFilter = activeCellFaultFilter === chip.key ? null : chip.key"
+          >
+            {{ t(chip.labelKey) }}
+            <span v-if="chip.count > 0" class="ml-1 tabular-nums">{{ chip.count }}</span>
+          </button>
+        </div>
         <div ref="accountTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden" :aria-busy="loading" :inert="loading && accounts.length > 0">
         <DataTable
           ref="dataTableRef"
           :columns="cols"
-          :data="accounts"
+          :data="displayedAccounts"
           :loading="loading && accounts.length === 0"
           row-key="id"
           :server-side-sort="true"
@@ -555,6 +578,12 @@ import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
 import { isToolGatewayPendingAdmission } from '@/utils/toolGatewayAccount'
+import {
+  CELL_FAULT_CATEGORIES,
+  getCellFaultCategories,
+  matchesCellFaultFilter,
+  type CellFaultCategory,
+} from '@/utils/cellHealthFilters'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -1212,6 +1241,42 @@ const {
     sort_order: sortState.sort_order
   }
 })
+
+const activeCellFaultFilter = ref<CellFaultCategory | null>(null)
+const hasToolGatewayAccounts = computed(() =>
+  accounts.value.some((a) => a.extra?.tool_gateway_mode === true || a.node_schedulable !== undefined)
+)
+const cellFaultLabelKeys: Record<CellFaultCategory, string> = {
+  needs_recover: 'admin.accounts.toolGatewayCell.faultNeedsRecover',
+  readiness_latch: 'admin.accounts.toolGatewayCell.faultReadinessLatch',
+  runs_unknown: 'admin.accounts.toolGatewayCell.faultRunsUnknown',
+  circuit_open: 'admin.accounts.toolGatewayCell.faultCircuitOpen',
+  orphan_waiting: 'admin.accounts.toolGatewayCell.faultOrphanWaiting',
+}
+const cellFaultFilterChips = computed(() => {
+  const counts: Record<CellFaultCategory, number> = {
+    needs_recover: 0,
+    readiness_latch: 0,
+    runs_unknown: 0,
+    circuit_open: 0,
+    orphan_waiting: 0,
+  }
+  for (const a of accounts.value) {
+    for (const cat of getCellFaultCategories(a)) {
+      counts[cat]++
+    }
+  }
+  return CELL_FAULT_CATEGORIES.map((key) => ({
+    key,
+    labelKey: cellFaultLabelKeys[key],
+    count: counts[key],
+  }))
+})
+const displayedAccounts = computed(() =>
+  activeCellFaultFilter.value
+    ? accounts.value.filter((a) => matchesCellFaultFilter(a, activeCellFaultFilter.value))
+    : accounts.value
+)
 
 const {
   selectedSet,

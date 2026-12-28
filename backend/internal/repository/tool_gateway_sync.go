@@ -295,10 +295,11 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 		return out, nil, nil
 	}
 	patch := c.Projection()
-	if enabled, ok := patch["node_schedulable"].(bool); ok {
-		out.Schedulable = (matches == 0 || adminSchedulable) && enabled
+	forcedSched, hasForcedSched := patch["node_schedulable"].(bool)
+	if hasForcedSched {
+		out.Schedulable = (matches == 0 || adminSchedulable) && forcedSched
 	}
-	if c.Schedulable != nil {
+	if c.Schedulable != nil && (!hasForcedSched || forcedSched) {
 		out.Schedulable = *c.Schedulable
 	}
 	cred := map[string]any{}

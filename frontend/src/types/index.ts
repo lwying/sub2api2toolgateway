@@ -1367,6 +1367,19 @@ export interface Account {
   login_expires_at?: string | null
   identity_state?: 'ready' | 'signed_out' | 'identity_changed' | 'duplicate_subject' | 'unknown' | string
   route_auth_failed?: boolean
+  all_roles_running?: boolean
+  needs_recover?: boolean
+  readiness_latch?: string
+  runs_unknown?: boolean
+  unreconciled_count?: number
+  safe_reconcilable_count?: number
+  active_run_count?: number
+  max_approval_wait_ms?: number
+  auto_heal_state?: 'idle' | 'probing' | 'healing' | 'cooldown' | 'circuit_open' | 'blocked' | string
+  auto_heal_attempts?: number
+  last_auto_heal_at?: string | null
+  last_auto_heal_error?: string
+  node_control_capabilities?: string[]
   cell_upstream_health?: {
     state: 'available' | 'cooldown' | 'probing' | 'action_required' | string
     sticky_only: boolean

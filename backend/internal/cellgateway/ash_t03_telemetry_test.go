@@ -1,0 +1,83 @@
+package cellgateway
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestASHT03SyncTelemetryProjectionAndCircuitOpenForcesUnschedulable(t *testing.T) {
+	allRoles := true
+	needsRecover := false
+	runsUnknown := true
+	unrecCount := 2
+	safeCount := 1
+	activeCount := 3
+	maxWait := int64(900_000)
+	attempts := 3
+	lastAt := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
+	schedTrue := true
+	reason := "auto_heal_circuit_open"
+
+	cell := NodeSyncCellInput{
+		CellID:                  "cell-01",
+		NodeSchedulable:         &schedTrue,
+		NodeReason:              &reason,
+		AllRolesRunning:         &allRoles,
+		NeedsRecover:            &needsRecover,
+		ReadinessLatch:          "termination_unconfirmed",
+		RunsUnknown:             &runsUnknown,
+		UnreconciledCount:       &unrecCount,
+		SafeReconcilableCount:   &safeCount,
+		ActiveRunCount:          &activeCount,
+		MaxApprovalWaitMS:       &maxWait,
+		AutoHealState:           "circuit_open",
+		AutoHealAttempts:        &attempts,
+		LastAutoHealAt:          &lastAt,
+		LastAutoHealError:       "recover_failed\n" + strings.Repeat("x", 400),
+		NodeControlCapabilities: []string{"health-detail", "recover", "recover"},
+	}
+
+	patch := cell.Projection()
+	if patch["node_schedulable"] != false {
+		t.Fatalf("Projection() node_schedulable = %v, want false when circuit_open", patch["node_schedulable"])
+	}
+	if patch["auto_heal_state"] != "circuit_open" {
+		t.Fatalf("Projection() auto_heal_state = %v, want circuit_open", patch["auto_heal_state"])
+	}
+	if patch["all_roles_running"] != true || patch["max_approval_wait_ms"] != int64(900_000) {
+		t.Fatalf("Projection() missing telemetry fields: %+v", patch)
+	}
+	if errStr, ok := patch["last_auto_heal_error"].(string); !ok || len([]rune(errStr)) > 256 || strings.Contains(errStr, "\n") {
+		t.Fatalf("last_auto_heal_error not sanitized/bounded: %q", errStr)
+	}
+
+	// Legacy cell omitting all 13 new fields must NOT synthesize false fault booleans.
+	legacy := NodeSyncCellInput{CellID: "cell-legacy", NodeSchedulable: &schedTrue}
+	lp := legacy.Projection()
+	for _, k := range []string{"all_roles_running", "needs_recover", "readiness_latch", "runs_unknown", "auto_heal_state", "max_approval_wait_ms"} {
+		if _, present := lp[k]; present {
+			t.Fatalf("legacy Projection() unexpectedly synthesized %q=%v", k, lp[k])
+		}
+	}
+}
+
+func TestASHT03ValidateSyncBatchRejectsInvalidAutoHealStateAndNegativeCounts(t *testing.T) {
+	neg := -1
+	badBatch := &NodeSyncBatch{
+		SchemaVersion:  SyncSchemaVersion,
+		NodeID:         "node-01",
+		IngressBaseURL: "https://node.example.com",
+		TargetGroupID:  1,
+		Cells: []NodeSyncCellInput{
+			{CellID: "cell-01", AutoHealState: "bogus_state"},
+		},
+	}
+	if _, _, err := ValidateAndNormalizeSyncBatch(badBatch, nil); err == nil {
+		t.Fatal("expected error for invalid auto_heal_state")
+	}
+	badBatch.Cells[0] = NodeSyncCellInput{CellID: "cell-01", UnreconciledCount: &neg}
+	if _, _, err := ValidateAndNormalizeSyncBatch(badBatch, nil); err == nil {
+		t.Fatal("expected error for negative unreconciled_count")
+	}
+}

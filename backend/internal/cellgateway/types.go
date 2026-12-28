@@ -721,6 +721,61 @@ type NodeSyncCellInput struct {
 	MainOnly                 *bool          `json:"main_only,omitempty"`
 	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
 	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
+	AllRolesRunning          *bool          `json:"all_roles_running,omitempty"`
+	NeedsRecover             *bool          `json:"needs_recover,omitempty"`
+	ReadinessLatch           string         `json:"readiness_latch,omitempty"`
+	RunsUnknown              *bool          `json:"runs_unknown,omitempty"`
+	UnreconciledCount        *int           `json:"unreconciled_count,omitempty"`
+	SafeReconcilableCount    *int           `json:"safe_reconcilable_count,omitempty"`
+	ActiveRunCount           *int           `json:"active_run_count,omitempty"`
+	MaxApprovalWaitMS        *int64         `json:"max_approval_wait_ms,omitempty"`
+	AutoHealState            string         `json:"auto_heal_state,omitempty"`
+	AutoHealAttempts         *int           `json:"auto_heal_attempts,omitempty"`
+	LastAutoHealAt           *time.Time     `json:"last_auto_heal_at,omitempty"`
+	LastAutoHealError        string         `json:"last_auto_heal_error,omitempty"`
+	NodeControlCapabilities  []string       `json:"node_control_capabilities,omitempty"`
+}
+
+// SanitizeTelemetryString strips control characters, trims whitespace, and
+// bounds the value to at most 256 runes.
+func SanitizeTelemetryString(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if utf8.RuneCountInString(cleaned) > 256 {
+		return string([]rune(cleaned)[:256])
+	}
+	return cleaned
+}
+
+// SanitizeCapabilities filters, deduplicates, and caps capability labels to 32 entries.
+func SanitizeCapabilities(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		code := SafeCode(s)
+		if code == "" {
+			continue
+		}
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		out = append(out, code)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Projection projects NodeSyncCellInput into accounts.extra patch fields.
@@ -805,6 +860,55 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	} {
 		if value != nil {
 			patch[key] = PublicSnapshot(key, value)
+		}
+	}
+	if c.AllRolesRunning != nil {
+		patch["all_roles_running"] = *c.AllRolesRunning
+	}
+	if c.NeedsRecover != nil {
+		patch["needs_recover"] = *c.NeedsRecover
+	}
+	if latch := SanitizeTelemetryString(c.ReadinessLatch); latch != "" {
+		patch["readiness_latch"] = SafeCode(latch)
+	}
+	if c.RunsUnknown != nil {
+		patch["runs_unknown"] = *c.RunsUnknown
+	}
+	if c.UnreconciledCount != nil {
+		patch["unreconciled_count"] = *c.UnreconciledCount
+	}
+	if c.SafeReconcilableCount != nil {
+		patch["safe_reconcilable_count"] = *c.SafeReconcilableCount
+	}
+	if c.ActiveRunCount != nil {
+		patch["active_run_count"] = *c.ActiveRunCount
+	}
+	if c.MaxApprovalWaitMS != nil {
+		patch["max_approval_wait_ms"] = *c.MaxApprovalWaitMS
+	}
+	healState := strings.TrimSpace(c.AutoHealState)
+	if healState != "" {
+		patch["auto_heal_state"] = SafeCode(healState)
+	}
+	if c.AutoHealAttempts != nil {
+		patch["auto_heal_attempts"] = *c.AutoHealAttempts
+	}
+	if c.LastAutoHealAt != nil {
+		patch["last_auto_heal_at"] = c.LastAutoHealAt.UTC().Format(time.RFC3339Nano)
+	}
+	if errText := SanitizeTelemetryString(c.LastAutoHealError); errText != "" {
+		patch["last_auto_heal_error"] = errText
+	}
+	if caps := SanitizeCapabilities(c.NodeControlCapabilities); len(caps) > 0 {
+		patch["node_control_capabilities"] = caps
+	}
+	// Hard circuit-breaker gate: CellNodeSchedulable() reads only the boolean
+	// extra["node_schedulable"], so force it false whenever circuit_open is set.
+	if reasonStr, _ := patch["node_reason"].(string); healState == "circuit_open" || reasonStr == "auto_heal_circuit_open" {
+		patch["node_schedulable"] = false
+		if reasonStr == "" {
+			patch["node_reason"] = "auto_heal_circuit_open"
+			patch["sync_reason"] = "auto_heal_circuit_open"
 		}
 	}
 	return patch

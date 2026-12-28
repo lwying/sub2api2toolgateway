@@ -91,6 +91,22 @@
     <span v-if="account.identity_state === 'identity_changed'" class="badge badge-danger text-xs">
       {{ t('admin.accounts.toolGatewayCell.identityChanged') }}
     </span>
+    <span v-if="account.auto_heal_state === 'circuit_open' || account.node_reason === 'auto_heal_circuit_open'" class="badge badge-danger text-xs" :title="account.last_auto_heal_error">
+      {{ t('admin.accounts.toolGatewayCell.faultCircuitOpen') }}
+    </span>
+    <span v-if="account.needs_recover === true" class="badge badge-danger text-xs">
+      {{ t('admin.accounts.toolGatewayCell.faultNeedsRecover') }}
+    </span>
+    <span v-if="account.readiness_latch" class="badge badge-warning text-xs" :title="account.readiness_latch">
+      {{ t('admin.accounts.toolGatewayCell.faultReadinessLatch') }}
+    </span>
+    <span v-if="account.runs_unknown === true" class="badge badge-warning text-xs">
+      {{ t('admin.accounts.toolGatewayCell.faultRunsUnknown') }}
+      <span v-if="typeof account.unreconciled_count === 'number' && account.unreconciled_count > 0" class="ml-0.5 tabular-nums">({{ account.unreconciled_count }})</span>
+    </span>
+    <span v-if="orphanWaitLabel" class="badge badge-warning text-xs tabular-nums">
+      {{ t('admin.accounts.toolGatewayCell.faultOrphanWaiting') }} {{ orphanWaitLabel }}
+    </span>
 
     <!-- Error Info Indicator -->
     <div v-if="hasError && account.error_message" class="group/error relative">
@@ -226,12 +242,19 @@ import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
 import { isToolGatewayAccount } from '@/utils/toolGatewayAccount'
+import { ORPHAN_WAIT_THRESHOLD_MS, formatApprovalWaitDuration } from '@/utils/cellHealthFilters'
 
 const { t } = useI18n()
 
 const props = defineProps<{
   account: Account
 }>()
+
+const orphanWaitLabel = computed(() => {
+  const ms = props.account.max_approval_wait_ms
+  if (typeof ms !== 'number' || ms < ORPHAN_WAIT_THRESHOLD_MS) return ''
+  return formatApprovalWaitDuration(ms)
+})
 
 const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void

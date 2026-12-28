@@ -213,17 +213,30 @@ type AdminGroup struct {
 }
 
 type CellAccountProjection struct {
-	NodeSchedulable    bool           `json:"node_schedulable"`
-	CellAdmitted       bool           `json:"cell_admitted"`
-	NodeReason         string         `json:"node_reason,omitempty"`
-	CellAuthMode       string         `json:"cell_auth_mode,omitempty"`
-	SubscriptionType   string         `json:"subscription_type,omitempty"`
-	LoginExpiresAt     string         `json:"login_expires_at,omitempty"`
-	IdentityState      string         `json:"identity_state,omitempty"`
-	RouteAuthFailed    bool           `json:"route_auth_failed"`
-	CellUpstreamHealth map[string]any `json:"cell_upstream_health,omitempty"`
-	CellQuotaSnapshot  map[string]any `json:"cell_quota_snapshot,omitempty"`
-	CellResetCredits   map[string]any `json:"cell_reset_credits,omitempty"`
+	NodeSchedulable         bool           `json:"node_schedulable"`
+	CellAdmitted            bool           `json:"cell_admitted"`
+	NodeReason              string         `json:"node_reason,omitempty"`
+	CellAuthMode            string         `json:"cell_auth_mode,omitempty"`
+	SubscriptionType        string         `json:"subscription_type,omitempty"`
+	LoginExpiresAt          string         `json:"login_expires_at,omitempty"`
+	IdentityState           string         `json:"identity_state,omitempty"`
+	RouteAuthFailed         bool           `json:"route_auth_failed"`
+	CellUpstreamHealth      map[string]any `json:"cell_upstream_health,omitempty"`
+	CellQuotaSnapshot       map[string]any `json:"cell_quota_snapshot,omitempty"`
+	CellResetCredits        map[string]any `json:"cell_reset_credits,omitempty"`
+	AllRolesRunning         *bool          `json:"all_roles_running,omitempty"`
+	NeedsRecover            *bool          `json:"needs_recover,omitempty"`
+	ReadinessLatch          string         `json:"readiness_latch,omitempty"`
+	RunsUnknown             *bool          `json:"runs_unknown,omitempty"`
+	UnreconciledCount       *int           `json:"unreconciled_count,omitempty"`
+	SafeReconcilableCount   *int           `json:"safe_reconcilable_count,omitempty"`
+	ActiveRunCount          *int           `json:"active_run_count,omitempty"`
+	MaxApprovalWaitMS       *int64         `json:"max_approval_wait_ms,omitempty"`
+	AutoHealState           string         `json:"auto_heal_state,omitempty"`
+	AutoHealAttempts        *int           `json:"auto_heal_attempts,omitempty"`
+	LastAutoHealAt          string         `json:"last_auto_heal_at,omitempty"`
+	LastAutoHealError       string         `json:"last_auto_heal_error,omitempty"`
+	NodeControlCapabilities []string       `json:"node_control_capabilities,omitempty"`
 }
 
 type Account struct {

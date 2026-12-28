@@ -121,7 +121,13 @@ export default {
         usageUnknown: '未知',
         usageStale: '已过重置点·待刷新',
         refreshQuota: '刷新额度',
-        quotaRefreshFailed: '额度刷新失败'
+        quotaRefreshFailed: '额度刷新失败',
+        faultNeedsRecover: '需恢复',
+        faultReadinessLatch: '就绪闩锁',
+        faultRunsUnknown: '未对账',
+        faultCircuitOpen: '自愈熔断',
+        faultOrphanWaiting: '长时等待',
+        faultFilterAll: '全部实例'
       },
       schedulableDisabled: '调度已关闭',
       failedToToggleSchedulable: '切换调度状态失败',

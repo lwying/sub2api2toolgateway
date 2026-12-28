@@ -5,8 +5,12 @@ import (
 	"time"
 )
 
-// CellNodeSchedulable defaults to true for manually registered and legacy Cells.
+// CellNodeSchedulable defaults to true for manually registered and legacy Cells,
+// and fails closed whenever the self-heal circuit breaker is open.
 func (a *Account) CellNodeSchedulable() bool {
+	if a.GetExtraString("auto_heal_state") == "circuit_open" || a.CellNodeReason() == "auto_heal_circuit_open" {
+		return false
+	}
 	enabled, ok := a.Extra["node_schedulable"].(bool)
 	return !ok || enabled
 }
