@@ -2,11 +2,15 @@ import type { CellHealthDetail, SelfHealPolicy, StopRunPayload, BatchCellControl
 
 export function sanitizeDisplayMessage(raw: string | null | undefined): string {
   if (!raw) return ''
-  const stripped = raw
+  const redacted = raw
     .replace(/bearer\s+\S+/gi, 'Bearer ***')
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '***')
-    .replace(/[\x00-\x1F\x7F]+/g, ' ')
-    .trim()
+  let stripped = ''
+  for (let i = 0; i < redacted.length; i++) {
+    const code = redacted.charCodeAt(i)
+    stripped += code <= 0x1f || code === 0x7f ? ' ' : redacted[i]
+  }
+  stripped = stripped.replace(/ {2,}/g, ' ').trim()
   return stripped.length > 256 ? stripped.slice(0, 256) : stripped
 }
 
