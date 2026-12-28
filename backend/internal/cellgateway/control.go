@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -126,22 +127,7 @@ func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest)
 	case ControlActionClearUpstreamState:
 	case ControlActionReconcileHistory:
 		payload = strings.NewReader(`{}`)
-	case ControlActionRecover:
-		useHeavy = true
-		if req.IdempotencyKey != "" {
-			validKey, err := req.IdempotencyKey.Validate()
-			if err != nil {
-				return nil, err
-			}
-			idemHeader = validKey
-		}
-		raw, err := json.Marshal(req.Body)
-		if err != nil || req.Body == nil {
-			payload = strings.NewReader(`{}`)
-		} else {
-			payload = strings.NewReader(string(raw))
-		}
-	case ControlActionResetLedger:
+	case ControlActionRecover, ControlActionResetLedger:
 		useHeavy = true
 		if req.IdempotencyKey != "" {
 			validKey, err := req.IdempotencyKey.Validate()
@@ -229,11 +215,24 @@ func (t *HTTPTransport) CallControl(ctx context.Context, req ControlCallRequest)
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		status := resp.StatusCode
-		if status < 400 || status == http.StatusUnauthorized || status == http.StatusForbidden {
-			status = http.StatusBadGateway
+		if resp.StatusCode < 400 || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, infraerrors.New(http.StatusBadGateway, "CELL_CONTROL_FAILED", "Cell control request failed")
 		}
-		return nil, infraerrors.New(status, "CELL_CONTROL_FAILED", "Cell control request failed")
+		var errBody struct {
+			Error  string `json:"error"`
+			Reason string `json:"reason"`
+		}
+		msg := "Cell control request failed"
+		if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&errBody) == nil {
+			code := strings.TrimSpace(errBody.Error)
+			if code == "" {
+				code = strings.TrimSpace(errBody.Reason)
+			}
+			if safe := SanitizeTelemetryString(code); safe != "" {
+				msg = "Cell control request failed: " + safe
+			}
+		}
+		return nil, infraerrors.New(resp.StatusCode, "CELL_CONTROL_FAILED", msg)
 	}
 
 	var raw map[string]any
@@ -307,6 +306,9 @@ type Gateway struct {
 	ecosystem            ecosystemTracker
 	modelNotFound        modelNotFoundTracker
 	drainTimeoutOverride time.Duration
+	orphanReclaimMu      sync.Mutex
+	hardLimitRejects     map[int64]hardLimitRejectState
+	orphanStopCooldowns  map[string]time.Time
 }
 
 // SetDisconnectDrainTimeoutForTest overrides the 90s post-disconnect drain window in tests.
@@ -610,7 +612,27 @@ func (g *Gateway) SyncNodeBatch(ctx context.Context, batch *NodeSyncBatch) (*Nod
 	if err != nil {
 		return nil, err
 	}
-	return g.ledger.SyncNodeBatch(ctx, normalized, cipher)
+	res, err := g.ledger.SyncNodeBatch(ctx, normalized, cipher)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil {
+		activeByCell := make(map[string]bool, len(normalized.Cells))
+		for _, c := range normalized.Cells {
+			if c.ActiveRunCount != nil && *c.ActiveRunCount > 0 {
+				activeByCell[c.CellID] = true
+			}
+		}
+		if len(activeByCell) > 0 {
+			now := g.now()
+			for _, item := range res.Items {
+				if item.AccountID > 0 && activeByCell[item.CellID] {
+					g.seedOrphanReclaimCandidate(item.AccountID, now)
+				}
+			}
+		}
+	}
+	return res, nil
 }
 
 // RefreshUsage invokes Node Admin refresh-usage (or returns passive snapshot when unconfigured).

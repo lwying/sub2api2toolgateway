@@ -28,7 +28,7 @@ describe('cellControlHelpers', () => {
     expect(fb.runs_unknown).toBe(true)
   })
 
-  it('validates strict 7-tuple stop-run and rejects wildcards', () => {
+  it('validates strict 7-tuple stop-run with required generation and rejects wildcards', () => {
     expect(
       validateStopRunForm({
         scope: { tenant: 't1', runtime: 'rt1', session: 's1' },
@@ -36,6 +36,7 @@ describe('cellControlHelpers', () => {
         incarnation: 'i1',
         run: 'r1',
         fence: 3,
+        generation: 'gen-1',
         operation_id: 'op-1',
       })
     ).toBeNull()
@@ -46,6 +47,7 @@ describe('cellControlHelpers', () => {
         incarnation: 'i1',
         run: 'r1',
         fence: 3,
+        generation: 'gen-1',
         operation_id: 'op-1',
       })
     ).not.toBeNull()
@@ -56,13 +58,54 @@ describe('cellControlHelpers', () => {
         incarnation: 'i1',
         run: 'r1',
         fence: 0,
+        generation: 'gen-1',
+        operation_id: 'op-1',
+      })
+    ).not.toBeNull()
+    expect(
+      validateStopRunForm({
+        scope: { tenant: 't1', runtime: 'rt1', session: 's1' },
+        owner: 'o1',
+        incarnation: 'i1',
+        run: 'r1',
+        fence: 3,
+        generation: '',
+        operation_id: 'op-1',
+      })
+    ).not.toBeNull()
+    expect(
+      validateStopRunForm({
+        scope: { tenant: 't1', runtime: 'rt1', session: 's1' },
+        owner: 'o1',
+        incarnation: 'i1',
+        run: 'r1',
+        fence: 3,
+        generation: 'gen-*',
         operation_id: 'op-1',
       })
     ).not.toBeNull()
   })
 
   it('validates self-heal policy bounds and formats batch summary', () => {
-    expect(validateSelfHealPolicyPatch({ idle_quiet_window_seconds: 600, max_recover_attempts: 3 })).toBeNull()
+    expect(
+      validateSelfHealPolicyPatch({
+        idle_quiet_window_seconds: 600,
+        max_recover_attempts: 3,
+        backoff_seconds: [15, 45, 120],
+        rate_limited_orphan_subagent_grace_seconds: 180,
+        rate_limited_orphan_main_grace_seconds: 600,
+      })
+    ).toBeNull()
+    expect(validateSelfHealPolicyPatch({ backoff_seconds: [30, 30, 60] })).toBeNull()
+    expect(validateSelfHealPolicyPatch({ backoff_seconds: [60, 30] })).not.toBeNull()
+    expect(validateSelfHealPolicyPatch({ backoff_seconds: [] })).not.toBeNull()
+    expect(validateSelfHealPolicyPatch({ rate_limited_orphan_subagent_grace_seconds: 30 })).not.toBeNull()
+    expect(
+      validateSelfHealPolicyPatch({
+        rate_limited_orphan_subagent_grace_seconds: 300,
+        rate_limited_orphan_main_grace_seconds: 200,
+      })
+    ).not.toBeNull()
     expect(validateSelfHealPolicyPatch({ idle_quiet_window_seconds: 10 })).not.toBeNull()
     expect(
       summarizeBatchReceipts({ total: 4, succeeded: 2, unsupported: 1, denied: 0, failed: 1, items: [] })

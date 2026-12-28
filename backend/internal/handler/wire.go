@@ -132,6 +132,15 @@ func ProvideGatewayHandler(
 			slog.Warn("tool_gateway_prune_failed")
 		}
 	})
+	if reclaimer, ok := cellGateway.(cellgateway.OrphanReclaimer); ok {
+		wheel.ScheduleRecurring("tool_gateway_orphan_reclaim", time.Minute, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := reclaimer.ReclaimRateLimitedOrphans(ctx); err != nil {
+				slog.Warn("tool_gateway_orphan_reclaim_failed", "err", err)
+			}
+		})
+	}
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
 		errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)

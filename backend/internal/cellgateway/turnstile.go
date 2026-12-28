@@ -498,6 +498,7 @@ func (g *Gateway) runBoundAttempt(
 
 	// Unconditional zero-penetration scheduling threshold hard-stop gate (ignores CanCheckCooldownException).
 	if threshActive, threshUntil := acc.SchedulingThresholdDetail(boundPost.Model, now, boundPost.PlatformSchedulingThreshold); threshActive {
+		g.recordHardLimitBoundReject(acc.ID, boundPost.Model, threshUntil, true, now)
 		if req.Hooks.OnClientBusinessLimited != nil {
 			req.Hooks.OnClientBusinessLimited("account_scheduling_threshold")
 		}
@@ -507,6 +508,9 @@ func (g *Gateway) runBoundAttempt(
 	// Transient base hard cooldown (overloaded / rate_limited) keeps ADR-0010 tool_result settlement exemption.
 	if !boundPost.CanCheckCooldownException() {
 		if cdState, cdUntil := acc.BaseHardCooldownDetail(boundPost.Model, now); cdState != "" {
+			if cdState == "rate_limited" {
+				g.recordHardLimitBoundReject(acc.ID, boundPost.Model, cdUntil, true, now)
+			}
 			if cdState == "rate_limited" || cdState == "overloaded" {
 				return nil, false, &CooldownError{State: cdState, Until: cdUntil}
 			}
@@ -557,8 +561,13 @@ func (g *Gateway) runBoundAttempt(
 
 	receipt, wroteResp, _, execErr := g.executeLeasedAttempt(ctx, req, boundPost, acc, false, false, isSubpath, nil, nil)
 	var cdErr *CooldownError
-	if errors.As(execErr, &cdErr) && cdErr.Reason != "" && req.Hooks.OnClientBusinessLimited != nil {
-		req.Hooks.OnClientBusinessLimited(cdErr.Reason)
+	if errors.As(execErr, &cdErr) {
+		if cdErr.State == "rate_limited" {
+			g.recordHardLimitBoundReject(acc.ID, boundPost.Model, cdErr.Until, true, g.now())
+		}
+		if cdErr.Reason != "" && req.Hooks.OnClientBusinessLimited != nil {
+			req.Hooks.OnClientBusinessLimited(cdErr.Reason)
+		}
 	}
 	return receipt, wroteResp, execErr
 }

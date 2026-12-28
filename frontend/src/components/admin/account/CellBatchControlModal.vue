@@ -37,6 +37,17 @@
           <label class="flex items-center gap-2"><input v-model="policy.auto_recover_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoRecover') }}</label>
           <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
           <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_allow_forced" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_reclaim_rate_limited_orphans_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReclaimOrphans') }}</label>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanSubagentGrace') }}</span>
+              <input v-model.number="policy.rate_limited_orphan_subagent_grace_seconds" type="number" min="60" max="3600" :disabled="!policy.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanMainGrace') }}</span>
+              <input v-model.number="policy.rate_limited_orphan_main_grace_seconds" type="number" min="60" max="7200" :disabled="!policy.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
+            </label>
+          </div>
           <label class="block space-y-1">
             <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyEgressRecovery') }}</span>
             <select v-model="policy.egress_challenge_recovery" class="input input-sm w-full">
@@ -75,7 +86,7 @@
 import { reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { batchCellControl, type BatchCellAction, type BatchCellControlReceipt, type SelfHealPolicy } from '@/api/admin/cellControl'
-import { sanitizeDisplayMessage, summarizeBatchReceipts } from '@/utils/cellControlHelpers'
+import { sanitizeDisplayMessage, summarizeBatchReceipts, validateSelfHealPolicyPatch } from '@/utils/cellControlHelpers'
 
 const props = defineProps<{ show: boolean; accountIds: number[] }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'completed'): void }>()
@@ -93,11 +104,21 @@ const policy = reactive<SelfHealPolicy>({
   auto_recover_enabled: true,
   auto_ledger_reset_enabled: false,
   auto_ledger_reset_allow_forced: false,
+  auto_reclaim_rate_limited_orphans_enabled: false,
+  rate_limited_orphan_subagent_grace_seconds: 180,
+  rate_limited_orphan_main_grace_seconds: 600,
   egress_challenge_recovery: 'strict_generation',
 })
 
 async function submit() {
   if (props.accountIds.length === 0 || props.accountIds.length > 50) return
+  if (action.value === 'self-heal-policy') {
+    const vErr = validateSelfHealPolicyPatch(policy)
+    if (vErr) {
+      errorMsg.value = vErr
+      return
+    }
+  }
   busy.value = true; errorMsg.value = ''; receipt.value = null
   try {
     receipt.value = await batchCellControl({

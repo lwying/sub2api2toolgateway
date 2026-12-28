@@ -1189,6 +1189,40 @@ func (m *MemCellLedgerAdapter) JoinQueue(_ context.Context, _ int64, _ int) (Que
 // WakeQueue wakes waiting queue subscribers (no-op in memory).
 func (m *MemCellLedgerAdapter) WakeQueue(_ context.Context, _ int64) error { return nil }
 
+// PlatformSchedulingThreshold returns the configured platform-level scheduling threshold (1..100, or 0 when unset).
+func (m *MemCellLedgerAdapter) PlatformSchedulingThreshold(_ context.Context, platform string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.platformSchedulingThresholds == nil {
+		return 0
+	}
+	return m.platformSchedulingThresholds[strings.ToLower(strings.TrimSpace(platform))]
+}
+
+// ReleaseStoppedToolWaitHold releases an orphaned tool_wait hold strictly after
+// a confirmed main/branch stop-run, without deleting 30-day sticky session
+// bindings or any hold that still has active run_posts.
+func (m *MemCellLedgerAdapter) ReleaseStoppedToolWaitHold(_ context.Context, accountID int64, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if accountID <= 0 || sessionID == "" {
+		return nil
+	}
+	d := sha256.Sum256([]byte(sessionID))
+	key := memHoldKey(accountID, d)
+	h, ok := m.holds[key]
+	if !ok || !h.ToolWait {
+		return nil
+	}
+	for _, p := range m.posts {
+		if p.AccountID == accountID && p.SessionDigest == d {
+			return nil
+		}
+	}
+	delete(m.holds, key)
+	return nil
+}
+
 // Prune removes expired 30d bindings and stale run holds.
 func (m *MemCellLedgerAdapter) Prune(_ context.Context) error {
 	m.mu.Lock()

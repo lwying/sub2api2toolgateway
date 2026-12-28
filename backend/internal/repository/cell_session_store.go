@@ -273,3 +273,51 @@ func (s *cellPinStore) pruneOneStaleRunHold(ctx context.Context, c staleRunHoldC
 	}
 	return n > 0, nil
 }
+
+// ReleaseStoppedToolWaitHold deletes an orphaned tool_wait hold strictly under
+// the session advisory lock when zero tool_gateway_run_posts remain. It never
+// modifies tool_gateway_session_bindings.
+func (s *cellPinStore) ReleaseStoppedToolWaitHold(ctx context.Context, accountID int64, sessionID string) error {
+	if s == nil || s.db == nil || accountID <= 0 || sessionID == "" {
+		return nil
+	}
+	digest := sha256.Sum256([]byte(sessionID))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var locked bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, cellSessionLockKeyBytes(digest[:])).Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return nil
+	}
+	var groupID int64
+	err = tx.QueryRowContext(ctx, `
+		DELETE FROM tool_gateway_run_holds h
+		WHERE h.account_id = $1
+		  AND h.session_digest = $2
+		  AND h.tool_wait = true
+		  AND NOT EXISTS (
+			SELECT 1 FROM tool_gateway_run_posts p
+			WHERE p.account_id = h.account_id AND p.session_digest = h.session_digest
+		  )
+		RETURNING h.group_id
+	`, accountID, digest[:]).Scan(&groupID)
+	deleted := true
+	if errors.Is(err, sql.ErrNoRows) {
+		deleted = false
+	} else if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if deleted && s.redis != nil && groupID > 0 {
+		_ = s.Wake(ctx, groupID)
+	}
+	return nil
+}

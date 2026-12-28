@@ -53,11 +53,35 @@ export function validateStopRunForm(form: StopRunPayload): string | null {
   if (!isStrictToken(form.incarnation)) return 'incarnation is required and cannot contain *'
   if (!isStrictToken(form.run)) return 'run is required and cannot contain *'
   if (!Number.isInteger(form.fence) || form.fence <= 0) return 'fence must be a positive integer'
+  if (!isStrictToken(form.generation)) return 'generation is required and cannot contain *'
   if (!isStrictToken(form.operation_id)) return 'operation_id is required and cannot contain *'
   return null
 }
 
 export function validateSelfHealPolicyPatch(patch: SelfHealPolicy): string | null {
+  if (
+    patch.rate_limited_orphan_subagent_grace_seconds !== undefined &&
+    (!Number.isInteger(patch.rate_limited_orphan_subagent_grace_seconds) ||
+      patch.rate_limited_orphan_subagent_grace_seconds < 60 ||
+      patch.rate_limited_orphan_subagent_grace_seconds > 3600)
+  ) {
+    return 'rate_limited_orphan_subagent_grace_seconds must be between 60 and 3600'
+  }
+  if (
+    patch.rate_limited_orphan_main_grace_seconds !== undefined &&
+    (!Number.isInteger(patch.rate_limited_orphan_main_grace_seconds) ||
+      patch.rate_limited_orphan_main_grace_seconds < 60 ||
+      patch.rate_limited_orphan_main_grace_seconds > 7200)
+  ) {
+    return 'rate_limited_orphan_main_grace_seconds must be between 60 and 7200'
+  }
+  if (
+    patch.rate_limited_orphan_subagent_grace_seconds !== undefined &&
+    patch.rate_limited_orphan_main_grace_seconds !== undefined &&
+    patch.rate_limited_orphan_main_grace_seconds < patch.rate_limited_orphan_subagent_grace_seconds
+  ) {
+    return 'rate_limited_orphan_main_grace_seconds must be >= rate_limited_orphan_subagent_grace_seconds'
+  }
   if (
     patch.idle_quiet_window_seconds !== undefined &&
     (!Number.isInteger(patch.idle_quiet_window_seconds) ||
@@ -77,6 +101,24 @@ export function validateSelfHealPolicyPatch(patch: SelfHealPolicy): string | nul
     (!Number.isInteger(patch.window_seconds) || patch.window_seconds < 60 || patch.window_seconds > 86400)
   ) {
     return 'window_seconds must be between 60 and 86400'
+  }
+  if (patch.backoff_seconds !== undefined) {
+    if (
+      !Array.isArray(patch.backoff_seconds) ||
+      patch.backoff_seconds.length < 1 ||
+      patch.backoff_seconds.length > 10
+    ) {
+      return 'backoff_seconds must contain between 1 and 10 entries'
+    }
+    for (let i = 0; i < patch.backoff_seconds.length; i++) {
+      const s = patch.backoff_seconds[i]
+      if (!Number.isInteger(s) || s < 1 || s > 3600) {
+        return 'backoff_seconds entries must be integers between 1 and 3600'
+      }
+      if (i > 0 && s < patch.backoff_seconds[i - 1]) {
+        return 'backoff_seconds must be non-decreasing'
+      }
+    }
   }
   if (
     patch.egress_challenge_recovery !== undefined &&

@@ -31,6 +31,12 @@
         <p v-if="detail.last_auto_heal_error" class="rounded bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
           {{ sanitizeDisplayMessage(detail.last_auto_heal_error) }}
         </p>
+        <p
+          v-if="(detail.ordinary_tool_timeout_ms ?? 0) > 1800000 || (detail.pending_idle_ms ?? 0) > 1800000"
+          class="rounded bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
+        >
+          {{ t('admin.accounts.toolGatewayCell.fleetControl.legacyTimeoutWarning') }}
+        </p>
 
         <div class="flex flex-wrap gap-2">
           <button class="btn btn-secondary btn-sm" :disabled="busy" @click="runReconcile">
@@ -70,6 +76,7 @@
             <input v-model="stopForm.incarnation" class="input input-sm" placeholder="incarnation" />
             <input v-model="stopForm.run" class="input input-sm" placeholder="run" />
             <input v-model.number="stopForm.fence" type="number" min="1" class="input input-sm" placeholder="fence" />
+            <input v-model="stopForm.generation" class="input input-sm" placeholder="generation" />
             <input v-model="stopForm.operation_id" class="input input-sm" placeholder="operation_id" />
           </div>
           <button class="btn btn-danger btn-sm mt-2" :disabled="busy" @click="runStop">
@@ -83,7 +90,16 @@
           <label class="flex items-center gap-2"><input v-model="policyDraft.auto_recover_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoRecover') }}</label>
           <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
           <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_allow_forced" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policyDraft.auto_reclaim_rate_limited_orphans_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReclaimOrphans') }}</label>
           <div class="grid grid-cols-2 gap-2">
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanSubagentGrace') }}</span>
+              <input v-model.number="policyDraft.rate_limited_orphan_subagent_grace_seconds" type="number" min="60" max="3600" :disabled="!policyDraft.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanMainGrace') }}</span>
+              <input v-model.number="policyDraft.rate_limited_orphan_main_grace_seconds" type="number" min="60" max="7200" :disabled="!policyDraft.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
+            </label>
             <label class="space-y-1">
               <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyQuietWindow') }}</span>
               <input v-model.number="policyDraft.idle_quiet_window_seconds" type="number" min="60" max="86400" class="input input-sm w-full" />
@@ -157,6 +173,7 @@ const stopForm = reactive<StopRunPayload>({
   incarnation: '',
   run: '',
   fence: 1,
+  generation: '',
   operation_id: '',
 })
 
@@ -167,6 +184,9 @@ const policyDraft = reactive<SelfHealPolicy>({
   auto_recover_enabled: true,
   auto_ledger_reset_enabled: false,
   auto_ledger_reset_allow_forced: false,
+  auto_reclaim_rate_limited_orphans_enabled: false,
+  rate_limited_orphan_subagent_grace_seconds: 180,
+  rate_limited_orphan_main_grace_seconds: 600,
   idle_quiet_window_seconds: 600,
   max_recover_attempts: 3,
   window_seconds: 900,
@@ -268,10 +288,6 @@ async function savePolicy() {
     .map((s) => s.trim())
     .filter(Boolean)
     .map((s) => Number(s))
-  if (parsedBackoff.length < 1 || parsedBackoff.length > 10 || parsedBackoff.some((n) => !Number.isInteger(n) || n < 1 || n > 3600)) {
-    errorMsg.value = 'backoff_seconds must contain 1..10 integers between 1 and 3600'
-    return
-  }
   const payload: SelfHealPolicy = { ...policyDraft, backoff_seconds: parsedBackoff }
   const vErr = validateSelfHealPolicyPatch(payload)
   if (vErr) { errorMsg.value = vErr; return }

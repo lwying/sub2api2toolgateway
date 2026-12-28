@@ -113,6 +113,7 @@ func TestASHT07SplitTimeoutsAndSixActions(t *testing.T) {
 			"incarnation":  "i1",
 			"run":          "r1",
 			"fence":        float64(3),
+			"generation":   "gen-1",
 			"operation_id": "op-stop-1",
 		}},
 	} {
@@ -138,7 +139,25 @@ func TestASHT07SplitTimeoutsAndSixActions(t *testing.T) {
 			"incarnation":  "i1",
 			"run":          "r1",
 			"fence":        float64(1),
+			"generation":   "gen-1",
 			"operation_id": "op-bad",
+		},
+	})
+	require.Error(t, err)
+
+	// Missing generation must be rejected locally before hitting remote.
+	_, err = tr.CallControl(context.Background(), ControlCallRequest{
+		ControlBaseURL:   srv.URL,
+		NodeControlToken: "ctrl-tok-123456",
+		CellID:           "cell-01",
+		Action:           ControlActionStopRun,
+		Body: map[string]any{
+			"scope":        map[string]any{"tenant": "t1", "runtime": "rt1", "session": "s1"},
+			"owner":        "o1",
+			"incarnation":  "i1",
+			"run":          "r1",
+			"fence":        float64(1),
+			"operation_id": "op-no-gen",
 		},
 	})
 	require.Error(t, err)
@@ -182,4 +201,39 @@ func TestASHT07HealthDetailSnapshotFallback(t *testing.T) {
 	require.Equal(t, "snapshot_fallback", detail["source"])
 	require.Equal(t, "2026-12-28T05:00:00Z", detail["observed_at"])
 	require.Equal(t, true, detail["runs_unknown"])
+}
+
+func TestASHT07CallControlPropagates409CodeAndRedacts401(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/recover") {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"cell_still_has_active_runs"}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"bad_secret_token"}`))
+	}))
+	defer srv.Close()
+
+	tr := NewHTTPTransportWithTimeouts(time.Second, 2*time.Second)
+
+	_, err := tr.CallControl(context.Background(), ControlCallRequest{
+		ControlBaseURL:   srv.URL,
+		NodeControlToken: "ctrl-tok-123456",
+		CellID:           "cell-01",
+		Action:           ControlActionRecover,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cell_still_has_active_runs")
+
+	_, err = tr.CallControl(context.Background(), ControlCallRequest{
+		ControlBaseURL:   srv.URL,
+		NodeControlToken: "ctrl-tok-123456",
+		CellID:           "cell-01",
+		Action:           ControlActionHealthDetail,
+	})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "bad_secret_token")
+	require.Contains(t, err.Error(), "Cell control request failed")
 }

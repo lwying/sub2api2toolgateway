@@ -1271,6 +1271,7 @@ const cellFaultLabelKeys: Record<CellFaultCategory, string> = {
   readiness_latch: 'admin.accounts.toolGatewayCell.faultReadinessLatch',
   runs_unknown: 'admin.accounts.toolGatewayCell.faultRunsUnknown',
   circuit_open: 'admin.accounts.toolGatewayCell.faultCircuitOpen',
+  egress_challenged: 'admin.accounts.toolGatewayCell.faultEgressChallenged',
   orphan_waiting: 'admin.accounts.toolGatewayCell.faultOrphanWaiting',
 }
 const cellFaultFilterChips = computed(() => {
@@ -1279,6 +1280,7 @@ const cellFaultFilterChips = computed(() => {
     readiness_latch: 0,
     runs_unknown: 0,
     circuit_open: 0,
+    egress_challenged: 0,
     orphan_waiting: 0,
   }
   for (const a of accounts.value) {
@@ -1313,7 +1315,7 @@ const {
   selectVisible: selectCurrentPage,
   batchUpdate
 } = useTableSelection<AccountListItem>({
-  rows: accounts,
+  rows: displayedAccounts,
   getId: (account) => account.id
 })
 
@@ -1332,6 +1334,7 @@ const clearSelection = () => {
   selectedAllResultIDs.value = null
   clearSelectedIds()
 }
+watch(activeCellFaultFilter, () => clearSelection())
 
 const selectPage = () => {
   selectCurrentPage()

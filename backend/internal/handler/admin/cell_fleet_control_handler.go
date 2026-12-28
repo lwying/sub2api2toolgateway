@@ -63,7 +63,7 @@ func (h *AccountHandler) ReconcileCellHistory(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.ReconcileCellHistory(c.Request.Context(), id, c.GetHeader("Idempotency-Key"))
+	res, handled, err := svc.ReconcileCellHistory(fleetControlCtx(c), id, c.GetHeader("Idempotency-Key"))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -151,7 +151,7 @@ func (h *AccountHandler) StopCellRun(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.StopCellRun(c.Request.Context(), id, body)
+	res, handled, err := svc.StopCellRun(fleetControlCtx(c), id, body)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -174,7 +174,7 @@ func (h *AccountHandler) GetCellSelfHealPolicy(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.GetCellSelfHealPolicy(c.Request.Context(), id)
+	res, handled, err := svc.GetCellSelfHealPolicy(fleetControlCtx(c), id)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -202,7 +202,7 @@ func (h *AccountHandler) SetCellSelfHealPolicy(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Cell fleet control unavailable")
 		return
 	}
-	res, handled, err := svc.SetCellSelfHealPolicy(c.Request.Context(), id, patch)
+	res, handled, err := svc.SetCellSelfHealPolicy(fleetControlCtx(c), id, patch)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

@@ -15,6 +15,7 @@ describe('cellHealthFilters', () => {
     expect(matchesCellFaultFilter(legacy, 'readiness_latch')).toBe(false)
     expect(matchesCellFaultFilter(legacy, 'runs_unknown')).toBe(false)
     expect(matchesCellFaultFilter(legacy, 'circuit_open')).toBe(false)
+    expect(matchesCellFaultFilter(legacy, 'egress_challenged')).toBe(false)
     expect(matchesCellFaultFilter(legacy, 'orphan_waiting')).toBe(false)
   })
 
@@ -24,6 +25,7 @@ describe('cellHealthFilters', () => {
       readiness_latch: 'termination_unconfirmed',
       runs_unknown: true,
       auto_heal_state: 'circuit_open',
+      cell_upstream_health: { state: 'action_required', sticky_only: false, reason_code: 'egress_challenged' },
       max_approval_wait_ms: ORPHAN_WAIT_THRESHOLD_MS,
     }
     expect(getCellFaultCategories(account)).toEqual([
@@ -31,10 +33,12 @@ describe('cellHealthFilters', () => {
       'readiness_latch',
       'runs_unknown',
       'circuit_open',
+      'egress_challenged',
       'orphan_waiting',
     ])
     expect(matchesCellFaultFilter(account, 'circuit_open')).toBe(true)
     expect(matchesCellFaultFilter({ node_reason: 'auto_heal_circuit_open' }, 'circuit_open')).toBe(true)
+    expect(matchesCellFaultFilter({ node_reason: 'egress_challenged' }, 'egress_challenged')).toBe(true)
     expect(matchesCellFaultFilter({ max_approval_wait_ms: ORPHAN_WAIT_THRESHOLD_MS - 1 }, 'orphan_waiting')).toBe(false)
   })
 

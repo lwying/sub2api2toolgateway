@@ -5,6 +5,7 @@ export type CellFaultCategory =
   | 'readiness_latch'
   | 'runs_unknown'
   | 'circuit_open'
+  | 'egress_challenged'
   | 'orphan_waiting'
 
 export const ORPHAN_WAIT_THRESHOLD_MS = 15 * 60 * 1000 // 15m
@@ -14,6 +15,7 @@ export const CELL_FAULT_CATEGORIES: CellFaultCategory[] = [
   'readiness_latch',
   'runs_unknown',
   'circuit_open',
+  'egress_challenged',
   'orphan_waiting',
 ]
 
@@ -25,6 +27,7 @@ export type CellHealthFilterable = Pick<
   | 'auto_heal_state'
   | 'node_reason'
   | 'max_approval_wait_ms'
+  | 'cell_upstream_health'
 >
 
 export function getCellFaultCategories(account: CellHealthFilterable): CellFaultCategory[] {
@@ -40,6 +43,12 @@ export function getCellFaultCategories(account: CellHealthFilterable): CellFault
   }
   if (account.auto_heal_state === 'circuit_open' || account.node_reason === 'auto_heal_circuit_open') {
     out.push('circuit_open')
+  }
+  if (
+    account.cell_upstream_health?.reason_code === 'egress_challenged' ||
+    account.node_reason === 'egress_challenged'
+  ) {
+    out.push('egress_challenged')
   }
   if (typeof account.max_approval_wait_ms === 'number' && account.max_approval_wait_ms >= ORPHAN_WAIT_THRESHOLD_MS) {
     out.push('orphan_waiting')

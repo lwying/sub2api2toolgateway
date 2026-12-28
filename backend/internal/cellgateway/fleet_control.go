@@ -100,7 +100,7 @@ func ValidateCellStopRunPayload(body map[string]any) error {
 			}
 		}
 	}
-	for _, field := range []string{"owner", "incarnation", "run", "operation_id"} {
+	for _, field := range []string{"owner", "incarnation", "run", "generation", "operation_id"} {
 		val, _ := body[field].(string)
 		if !validStrictStopToken(val) {
 			return infraerrors.BadRequest("INVALID_STOP_REQUEST", "invalid stop-run field: "+field)
@@ -157,6 +157,11 @@ func WithControlCorrelationID(ctx context.Context, corrID string) context.Contex
 		return ctx
 	}
 	return context.WithValue(ctx, controlCorrelationCtxKey{}, trimmed)
+}
+
+// ControlCorrelationID returns the sanitized correlation ID attached to ctx, or "".
+func ControlCorrelationID(ctx context.Context) string {
+	return controlCorrelationFromContext(ctx)
 }
 
 func controlCorrelationFromContext(ctx context.Context) string {

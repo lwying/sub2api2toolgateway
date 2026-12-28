@@ -126,6 +126,7 @@ export default {
         faultReadinessLatch: '就绪闩锁',
         faultRunsUnknown: '未对账',
         faultCircuitOpen: '自愈熔断',
+        faultEgressChallenged: '出口受限',
         faultOrphanWaiting: '长时等待',
         faultFilterAll: '全部实例',
         fleetControl: {
@@ -152,6 +153,9 @@ export default {
           policyAutoRecover: '启用 L2 容器/闩锁受控自动恢复',
           policyAutoLedgerReset: '启用 L3 空闲脏账本自动重建',
           policyAutoLedgerResetAllowForced: '允许 L3 清理陈旧未确认历史（仍拒接 process_exit_unconfirmed）',
+          policyAutoReclaimOrphans: '启用硬限流孤儿任务自动回收（默认关闭，开启前请评估长工具与 24h 人工审批影响）',
+          policyOrphanSubagentGrace: '孤儿回收子代理宽限（秒）',
+          policyOrphanMainGrace: '孤儿回收主会话宽限（秒）',
           policyQuietWindow: '空闲静默窗口（秒）',
           policyMaxAttempts: '熔断最大尝试次数',
           policyWindowSeconds: '熔断滑动窗口（秒）',
@@ -159,6 +163,7 @@ export default {
           policyEgressRecovery: '出口挑战恢复模式',
           savePolicy: '保存策略',
           actionSuccess: '操作已完成',
+          legacyTimeoutWarning: '检测到存量工具/挂起空闲超时超过 30 分钟，建议将 ordinary_tool_timeout_ms 与 pending_idle_ms 下调至 20-30 分钟。',
           batchButton: '批量总控',
           batchTitle: '批量 Cell 总控（已选 {count} 个，单次上限 50）',
           batchSubmit: '执行批量操作'

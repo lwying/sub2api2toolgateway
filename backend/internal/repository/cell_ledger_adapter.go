@@ -27,7 +27,11 @@ type PostgresRedisCellLedgerAdapter struct {
 	pins     *cellPinStore
 }
 
-var _ cellgateway.CellLedgerPort = (*PostgresRedisCellLedgerAdapter)(nil)
+var (
+	_ cellgateway.CellLedgerPort                    = (*PostgresRedisCellLedgerAdapter)(nil)
+	_ cellgateway.StoppedToolWaitHoldReleaser       = (*PostgresRedisCellLedgerAdapter)(nil)
+	_ cellgateway.PlatformSchedulingThresholdReader = (*PostgresRedisCellLedgerAdapter)(nil)
+)
 
 // NewCellLedgerAdapter constructs the PostgreSQL + Redis CellLedgerPort adapter.
 func NewCellLedgerAdapter(
@@ -401,6 +405,20 @@ func (a *PostgresRedisCellLedgerAdapter) WakeQueue(ctx context.Context, groupID 
 // Prune reclaims expired session bindings and stale run holds under session advisory locks.
 func (a *PostgresRedisCellLedgerAdapter) Prune(ctx context.Context) error {
 	return a.pins.Prune(ctx)
+}
+
+// PlatformSchedulingThreshold returns the platform-level scheduling threshold fallback (1..100, or 0 when unset).
+func (a *PostgresRedisCellLedgerAdapter) PlatformSchedulingThreshold(ctx context.Context, _ string) int {
+	return a.resolvePlatformSchedulingThreshold(ctx)
+}
+
+// ReleaseStoppedToolWaitHold releases an orphaned tool_wait hold strictly after
+// a confirmed main/branch stop-run, without touching 30-day sticky session bindings.
+func (a *PostgresRedisCellLedgerAdapter) ReleaseStoppedToolWaitHold(ctx context.Context, accountID int64, sessionID string) error {
+	if a == nil || a.pins == nil {
+		return nil
+	}
+	return a.pins.ReleaseStoppedToolWaitHold(ctx, accountID, sessionID)
 }
 
 // IsGroupStickyLatched reads the Redis per-(account, group) hysteresis latch tg_sticky:<acc>:<grp>.

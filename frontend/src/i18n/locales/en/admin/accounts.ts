@@ -128,6 +128,7 @@ export default {
         faultReadinessLatch: 'Readiness latch',
         faultRunsUnknown: 'Unreconciled',
         faultCircuitOpen: 'Circuit open',
+        faultEgressChallenged: 'Egress challenged',
         faultOrphanWaiting: 'Long wait',
         faultFilterAll: 'All cells',
         fleetControl: {
@@ -154,6 +155,9 @@ export default {
           policyAutoRecover: 'Enable L2 guarded auto-recovery',
           policyAutoLedgerReset: 'Enable L3 idle ledger auto-rebuild',
           policyAutoLedgerResetAllowForced: 'Allow L3 forced stale history cleanup (still blocks process_exit_unconfirmed)',
+          policyAutoReclaimOrphans: 'Enable hard rate-limit orphan auto-reclaim (default off; assess long tools & 24h human approvals first)',
+          policyOrphanSubagentGrace: 'Orphan reclaim subagent grace (seconds)',
+          policyOrphanMainGrace: 'Orphan reclaim main grace (seconds)',
           policyQuietWindow: 'Idle quiet window (seconds)',
           policyMaxAttempts: 'Max recover attempts',
           policyWindowSeconds: 'Breaker sliding window (seconds)',
@@ -161,6 +165,7 @@ export default {
           policyEgressRecovery: 'Egress challenge recovery mode',
           savePolicy: 'Save policy',
           actionSuccess: 'Action completed',
+          legacyTimeoutWarning: 'Legacy tool/pending idle timeout exceeds 30m. Consider lowering ordinary_tool_timeout_ms and pending_idle_ms to 20m-30m.',
           batchButton: 'Batch Control',
           batchTitle: 'Batch Cell Control ({count} selected, max 50)',
           batchSubmit: 'Run batch action'

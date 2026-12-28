@@ -13,6 +13,8 @@ export interface CellHealthDetail {
   runs_unknown?: boolean
   active_run_count?: number
   max_approval_wait_ms?: number
+  ordinary_tool_timeout_ms?: number
+  pending_idle_ms?: number
   unreconciled_count?: number
   safe_reconcilable_count?: number
   auto_heal_state?: string
@@ -30,6 +32,9 @@ export interface SelfHealPolicy {
   auto_recover_enabled?: boolean
   auto_ledger_reset_enabled?: boolean
   auto_ledger_reset_allow_forced?: boolean
+  auto_reclaim_rate_limited_orphans_enabled?: boolean
+  rate_limited_orphan_subagent_grace_seconds?: number
+  rate_limited_orphan_main_grace_seconds?: number
   idle_quiet_window_seconds?: number
   max_recover_attempts?: number
   window_seconds?: number
@@ -49,6 +54,7 @@ export interface StopRunPayload {
   incarnation: string
   run: string
   fence: number
+  generation: string
   operation_id: string
 }
 

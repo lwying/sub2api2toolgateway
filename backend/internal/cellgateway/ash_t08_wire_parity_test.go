@@ -118,6 +118,7 @@ func TestASHT08CrossRepoWireParityModernAndLegacyCells(t *testing.T) {
 			"incarnation":  "inc1",
 			"run":          "run1",
 			"fence":        1,
+			"generation":   "gen-1",
 			"operation_id": "op-1",
 		}},
 		{ControlActionGetSelfHealPolicy, nil},
