@@ -153,7 +153,7 @@ export default {
           policyAutoRecover: '启用 L2 容器/闩锁受控自动恢复',
           policyAutoLedgerReset: '启用 L3 空闲脏账本自动重建',
           policyAutoLedgerResetAllowForced: '允许 L3 清理陈旧未确认历史（仍拒接 process_exit_unconfirmed）',
-          policyAutoReclaimOrphans: '启用硬限流孤儿任务自动回收（默认关闭，开启前请评估长工具与 24h 人工审批影响）',
+          policyAutoReclaimOrphans: '启用硬限流孤儿任务自动回收（默认开启；仅在硬限流且超宽限期后回收孤儿任务，不影响健康 Cell）',
           policyOrphanSubagentGrace: '孤儿回收子代理宽限（秒）',
           policyOrphanMainGrace: '孤儿回收主会话宽限（秒）',
           policyQuietWindow: '空闲静默窗口（秒）',

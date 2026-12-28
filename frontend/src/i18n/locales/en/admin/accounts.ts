@@ -155,7 +155,7 @@ export default {
           policyAutoRecover: 'Enable L2 guarded auto-recovery',
           policyAutoLedgerReset: 'Enable L3 idle ledger auto-rebuild',
           policyAutoLedgerResetAllowForced: 'Allow L3 forced stale history cleanup (still blocks process_exit_unconfirmed)',
-          policyAutoReclaimOrphans: 'Enable hard rate-limit orphan auto-reclaim (default off; assess long tools & 24h human approvals first)',
+          policyAutoReclaimOrphans: 'Enable hard rate-limit orphan auto-reclaim (default on; strictly stops rate-limited orphans past grace without affecting healthy cells)',
           policyOrphanSubagentGrace: 'Orphan reclaim subagent grace (seconds)',
           policyOrphanMainGrace: 'Orphan reclaim main grace (seconds)',
           policyQuietWindow: 'Idle quiet window (seconds)',

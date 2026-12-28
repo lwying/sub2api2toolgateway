@@ -184,7 +184,7 @@ const policyDraft = reactive<SelfHealPolicy>({
   auto_recover_enabled: true,
   auto_ledger_reset_enabled: false,
   auto_ledger_reset_allow_forced: false,
-  auto_reclaim_rate_limited_orphans_enabled: false,
+  auto_reclaim_rate_limited_orphans_enabled: true,
   rate_limited_orphan_subagent_grace_seconds: 180,
   rate_limited_orphan_main_grace_seconds: 600,
   idle_quiet_window_seconds: 600,
