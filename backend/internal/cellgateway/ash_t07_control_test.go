@@ -42,10 +42,10 @@ func TestASHT07SplitTimeoutsAndSixActions(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Nodeadm-Audit-ID", "audit-01")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":                 true,
-			"node_control_token": "MUST-NOT-LEAK",
-			"email":              "secret@example.com",
-			"password":           "hunter2",
+			"ok":                   true,
+			"node_control_token":   "MUST-NOT-LEAK",
+			"email":                "secret@example.com",
+			"password":             "hunter2",
 			"last_auto_heal_error": "clean_err\x00" + strings.Repeat("e", 300),
 		})
 	}))
