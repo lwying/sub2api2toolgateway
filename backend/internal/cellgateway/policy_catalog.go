@@ -470,11 +470,12 @@ func ParseSessionRequest(header http.Header, body []byte) (SessionRequest, error
 	if id == "" || !utf8.ValidString(id) || len(id) > 256 || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
 		return SessionRequest{}, errors.New("invalid conversation identifier")
 	}
-	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false) || IsEphemeralSideQuery(header, body)}
+	isEphemeralSide := IsEphemeralSideQuery(header, body)
+	r := SessionRequest{ID: id, SideRequest: isSideRequest(body, false) || isEphemeralSide}
 	isCompaction := IsOfficialCompactionRequest(body)
 	isPreservedContinuation := !isCompaction && IsPreservedCompactionContinuationRequest(body)
 	turns := trimTrailingSystemTurns(jGetBytes(body, "messages").Array())
-	if !isCompaction && !isPreservedContinuation && len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
+	if !isCompaction && !isPreservedContinuation && !isEphemeralSide && len(turns) > 0 && turns[len(turns)-1].Get("role").String() == "user" {
 		for _, block := range turns[len(turns)-1].Get("content").Array() {
 			if block.Get("type").String() == "tool_result" {
 				r.ToolResult = true
@@ -740,7 +741,116 @@ func IsExplicitSubScopeHeader(header http.Header) bool {
 		headerHasValue(header, "X-AGW-Branch")
 }
 
-const sideQueryBetaToken = "claude-code-side-query-2026-09-29"
+const (
+	sideQueryBetaToken          = "claude-code-side-query-2026-09-29"
+	officialSideQuestionPrefix  = "<system-reminder>This is a side question from the user. You must answer this question directly in a single response."
+	officialSideQuestionContext = "You are a separate, lightweight agent spawned to answer this one question"
+	officialSideQuestionNoTools = "You have NO tools available"
+)
+
+func isOfficialSideQuestionPrompt(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return strings.HasPrefix(trimmed, officialSideQuestionPrefix) &&
+		strings.Contains(trimmed, officialSideQuestionContext) &&
+		strings.Contains(trimmed, officialSideQuestionNoTools)
+}
+
+func precedingAssistantToolUseIDs(turns []jNode) map[string]struct{} {
+	if len(turns) < 2 {
+		return nil
+	}
+	prev := turns[len(turns)-2]
+	if !prev.IsObject() || hasAmbiguousJSONFields(prev, "role", "content") || prev.Get("role").String() != "assistant" || !prev.Get("content").IsArray() {
+		return nil
+	}
+	ids := make(map[string]struct{})
+	for _, pb := range prev.Get("content").Array() {
+		if !pb.IsObject() || hasDuplicateObjectKeys(pb) || hasAmbiguousJSONFields(pb, "type", "id") {
+			continue
+		}
+		if pb.Get("type").Type != jString || pb.Get("type").String() != "tool_use" {
+			continue
+		}
+		if idNode := pb.Get("id"); idNode.Type == jString && strings.TrimSpace(idNode.String()) != "" {
+			ids[idNode.String()] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func isOfficialSideQuestionTurns(turns []jNode) bool {
+	if len(turns) == 0 {
+		return false
+	}
+	last := turns[len(turns)-1]
+	if !last.IsObject() || hasAmbiguousJSONFields(last, "role", "content") || last.Get("role").String() != "user" {
+		return false
+	}
+	content := last.Get("content")
+	if content.Type == jString {
+		return isOfficialSideQuestionPrompt(content.String())
+	}
+	if !content.IsArray() {
+		return false
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		return false
+	}
+	if blocks[0].Get("type").Type != jString {
+		return false
+	}
+	if blocks[0].Get("type").String() != "tool_result" {
+		var firstText string
+		for i, block := range blocks {
+			text, ok := isValidCompactionTextBlock(block)
+			if !ok {
+				return false
+			}
+			if i == 0 {
+				firstText = text
+			}
+		}
+		return isOfficialSideQuestionPrompt(firstText)
+	}
+
+	if len(blocks) < 2 {
+		return false
+	}
+	assistantToolIDs := precedingAssistantToolUseIDs(turns)
+	if len(assistantToolIDs) == 0 {
+		return false
+	}
+
+	seenResultIDs := make(map[string]struct{})
+	inTextTail := false
+	var firstText string
+	for _, block := range blocks {
+		if !inTextTail && block.Get("type").Type == jString && block.Get("type").String() == "tool_result" {
+			id, ok := isValidCompactionToolResultBlock(block)
+			if !ok {
+				return false
+			}
+			if _, dup := seenResultIDs[id]; dup {
+				return false
+			}
+			if _, paired := assistantToolIDs[id]; !paired {
+				return false
+			}
+			seenResultIDs[id] = struct{}{}
+			continue
+		}
+		text, ok := isValidCompactionTextBlock(block)
+		if !ok {
+			return false
+		}
+		if !inTextTail {
+			firstText = text
+			inTextTail = true
+		}
+	}
+	return len(seenResultIDs) > 0 && inTextTail && isOfficialSideQuestionPrompt(firstText)
+}
 
 func hasSideQueryBeta(header http.Header) bool {
 	if header == nil {
@@ -757,11 +867,16 @@ func hasSideQueryBeta(header http.Header) bool {
 }
 
 // IsEphemeralSideQuery reports whether (header, body) is an ephemeral side query
-// (/btw or multi-turn toolless /recap) that must bypass main-turn locking and
-// preserve any active parent tool_wait run_hold:
-//  1. Anthropic-Beta includes claude-code-side-query-2026-09-29 with missing/empty tools
+// (/btw, official mid-turn <aside_instructions> side question, or multi-turn
+// toolless /recap) that must bypass main-turn locking and preserve any active
+// parent tool_wait run_hold:
+//  1. Official Claude Code / Claude Desktop single-response no-tool side question
+//     (even when tools[] is non-empty for prompt-cache prefix sharing and/or
+//     leading synthetic tool_result blocks are paired to the preceding assistant
+//     turn's tool_use IDs); OR
+//  2. Anthropic-Beta includes claude-code-side-query-2026-09-29 with missing/empty tools
 //     and a final non-system user message carrying no tool_result/tool_use blocks; OR
-//  2. Multi-turn request with missing/empty tools whose final message (after stripping
+//  3. Multi-turn request with missing/empty tools whose final message (after stripping
 //     trailing role:"system" rows) is a plain user message with no tool_result/tool_use,
 //     even when earlier turns contain paired historical tool_use/tool_result blocks.
 //
@@ -771,13 +886,15 @@ func IsEphemeralSideQuery(header http.Header, body []byte) bool {
 		return false
 	}
 	root := jParseBytes(body)
-	if !root.IsObject() || hasAmbiguousJSONFields(root, "messages", "tools") {
+	if !root.IsObject() || hasDuplicateObjectKeys(root) || hasAmbiguousJSONFields(root, "messages", "tools") {
 		return false
 	}
+	hasDeclaredTools := false
 	if tools := root.Get("tools"); tools.Exists() {
-		if !tools.IsArray() || len(tools.Array()) > 0 {
+		if !tools.IsArray() {
 			return false
 		}
+		hasDeclaredTools = len(tools.Array()) > 0
 	}
 	msgs := root.Get("messages")
 	if !msgs.IsArray() {
@@ -790,10 +907,14 @@ func IsEphemeralSideQuery(header http.Header, body []byte) bool {
 	firstRole := ""
 	hasAssistant := false
 	for _, turn := range allTurns {
-		if !turn.IsObject() || hasAmbiguousJSONFields(turn, "role", "content") {
+		if !turn.IsObject() || hasDuplicateObjectKeys(turn) || hasAmbiguousJSONFields(turn, "role", "content") {
 			return false
 		}
-		role := turn.Get("role").String()
+		roleNode := turn.Get("role")
+		if roleNode.Type != jString {
+			return false
+		}
+		role := roleNode.String()
 		content := turn.Get("content")
 		switch role {
 		case "user", "assistant", "system":
@@ -814,7 +935,7 @@ func IsEphemeralSideQuery(header http.Header, body []byte) bool {
 		}
 		if content.IsArray() {
 			for _, block := range content.Array() {
-				if !block.IsObject() || block.Get("type").Type != jString || hasAmbiguousJSONFields(block, "type") {
+				if !block.IsObject() || hasDuplicateObjectKeys(block) || block.Get("type").Type != jString || hasAmbiguousJSONFields(block, "type") {
 					return false
 				}
 			}
@@ -829,6 +950,18 @@ func IsEphemeralSideQuery(header http.Header, body []byte) bool {
 	}
 	last := turns[len(turns)-1]
 	if last.Get("role").String() != "user" {
+		return false
+	}
+	// Exclude official compaction requests on trimmed turns as well (isomorphic
+	// with agent-cli's compReq.OfficialCompaction check even when system rows or
+	// top-level output_config would otherwise fail IsOfficialCompactionRequest).
+	if isOfficialCompactionTurns(turns) {
+		return false
+	}
+	if isOfficialSideQuestionTurns(turns) {
+		return true
+	}
+	if hasDeclaredTools {
 		return false
 	}
 	if content := last.Get("content"); content.IsArray() {
@@ -936,18 +1069,7 @@ func IsPreservedCompactionContinuationRequest(body []byte) bool {
 	if !firstUserContainsPreservedCompactionMarker(turns[0]) {
 		return false
 	}
-	prev := turns[len(turns)-2]
-	if !prev.IsObject() || hasAmbiguousJSONFields(prev, "role", "content") || prev.Get("role").String() != "assistant" || !prev.Get("content").IsArray() {
-		return false
-	}
-	assistantToolIDs := make(map[string]struct{})
-	for _, pb := range prev.Get("content").Array() {
-		if pb.IsObject() && pb.Get("type").String() == "tool_use" {
-			if idNode := pb.Get("id"); idNode.Type == jString && strings.TrimSpace(idNode.String()) != "" {
-				assistantToolIDs[idNode.String()] = struct{}{}
-			}
-		}
-	}
+	assistantToolIDs := precedingAssistantToolUseIDs(turns)
 	if len(assistantToolIDs) == 0 {
 		return false
 	}
@@ -993,8 +1115,40 @@ func hasDuplicateObjectKeys(obj jNode) bool {
 	return dup
 }
 
+func hasDuplicateNestedObjectKeys(node jNode) bool {
+	if node.IsObject() {
+		seen := make(map[string]struct{})
+		dup := false
+		node.ForEach(func(k, v jNode) bool {
+			if _, exists := seen[k.Str]; exists {
+				dup = true
+				return false
+			}
+			seen[k.Str] = struct{}{}
+			if hasDuplicateNestedObjectKeys(v) {
+				dup = true
+				return false
+			}
+			return true
+		})
+		return dup
+	}
+	if node.IsArray() {
+		dup := false
+		node.ForEach(func(_, v jNode) bool {
+			if hasDuplicateNestedObjectKeys(v) {
+				dup = true
+				return false
+			}
+			return true
+		})
+		return dup
+	}
+	return false
+}
+
 func isValidCompactionTextBlock(block jNode) (string, bool) {
-	if !block.IsObject() || hasDuplicateObjectKeys(block) || hasAmbiguousJSONFields(block, "type", "text", "cache_control") {
+	if !block.IsObject() || hasDuplicateNestedObjectKeys(block) || hasAmbiguousJSONFields(block, "type", "text", "cache_control") {
 		return "", false
 	}
 	validFields := true
@@ -1002,7 +1156,7 @@ func isValidCompactionTextBlock(block jNode) (string, bool) {
 		switch k.Str {
 		case "type", "text":
 		case "cache_control":
-			if !v.IsObject() || hasDuplicateObjectKeys(v) {
+			if !v.IsObject() {
 				validFields = false
 				return false
 			}
@@ -1012,14 +1166,14 @@ func isValidCompactionTextBlock(block jNode) (string, bool) {
 		}
 		return true
 	})
-	if !validFields || block.Get("type").String() != "text" || block.Get("text").Type != jString {
+	if !validFields || block.Get("type").Type != jString || block.Get("type").String() != "text" || block.Get("text").Type != jString {
 		return "", false
 	}
 	return block.Get("text").String(), true
 }
 
 func isValidCompactionToolResultBlock(block jNode) (string, bool) {
-	if !block.IsObject() || hasDuplicateObjectKeys(block) || hasAmbiguousJSONFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") {
+	if !block.IsObject() || hasDuplicateNestedObjectKeys(block) || hasAmbiguousJSONFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") {
 		return "", false
 	}
 	validFields := true
@@ -1039,7 +1193,7 @@ func isValidCompactionToolResultBlock(block jNode) (string, bool) {
 				return false
 			}
 		case "cache_control":
-			if !v.IsObject() || hasDuplicateObjectKeys(v) {
+			if !v.IsObject() {
 				validFields = false
 				return false
 			}
@@ -1049,7 +1203,7 @@ func isValidCompactionToolResultBlock(block jNode) (string, bool) {
 		}
 		return true
 	})
-	if !validFields || !hasContent || block.Get("type").String() != "tool_result" {
+	if !validFields || !hasContent || block.Get("type").Type != jString || block.Get("type").String() != "tool_result" {
 		return "", false
 	}
 	idNode := block.Get("tool_use_id")
@@ -1282,6 +1436,13 @@ func IsOfficialCompactionRequest(body []byte) bool {
 	if !ok || len(turns) == 0 {
 		return false
 	}
+	return isOfficialCompactionTurns(turns)
+}
+
+func isOfficialCompactionTurns(turns []jNode) bool {
+	if len(turns) == 0 {
+		return false
+	}
 	last := turns[len(turns)-1]
 	if !last.IsObject() || hasAmbiguousJSONFields(last, "role", "content") || last.Get("role").String() != "user" {
 		return false
@@ -1315,21 +1476,10 @@ func IsOfficialCompactionRequest(body []byte) bool {
 	// Structured post-tool compaction: 1..N leading well-formed tool_result blocks paired
 	// with immediately preceding assistant tool_use blocks, 0..M intermediate valid text blocks,
 	// and a final text block matching the official compaction contract. Zero non-text after first text.
-	if len(blocks) < 2 || len(turns) < 2 {
+	if len(blocks) < 2 {
 		return false
 	}
-	prev := turns[len(turns)-2]
-	if !prev.IsObject() || prev.Get("role").String() != "assistant" || !prev.Get("content").IsArray() {
-		return false
-	}
-	assistantToolIDs := make(map[string]struct{})
-	for _, pb := range prev.Get("content").Array() {
-		if pb.IsObject() && pb.Get("type").String() == "tool_use" {
-			if idNode := pb.Get("id"); idNode.Type == jString && strings.TrimSpace(idNode.String()) != "" {
-				assistantToolIDs[idNode.String()] = struct{}{}
-			}
-		}
-	}
+	assistantToolIDs := precedingAssistantToolUseIDs(turns)
 	if len(assistantToolIDs) == 0 {
 		return false
 	}
