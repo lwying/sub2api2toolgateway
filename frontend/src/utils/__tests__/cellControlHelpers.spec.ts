@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildHealthDetailFallback,
+  extractApiErrorMessage,
+  extractSelfHealPolicyPayload,
+  formatDurationMs,
   sanitizeDisplayMessage,
   summarizeBatchReceipts,
   validateSelfHealPolicyPatch,
@@ -110,5 +113,67 @@ describe('cellControlHelpers', () => {
     expect(
       summarizeBatchReceipts({ total: 4, succeeded: 2, unsupported: 1, denied: 0, failed: 1, items: [] })
     ).toBe('total=4 ok=2 unsupported=1 denied=0 failed=1')
+  })
+
+  it('rejects special stop-run chars, spaces, and tokens over 256 bytes/chars', () => {
+    const valid = {
+      scope: { tenant: 't1', runtime: 'rt1', session: 's1' },
+      owner: 'o1',
+      incarnation: 'i1',
+      run: 'r1',
+      fence: 1,
+      generation: 'gen-1',
+      operation_id: 'op-1',
+    }
+    for (const bad of ['rt?1', 'rt[1]', 'rt]1', 'rt\\1', 'rt 1', 'a'.repeat(257)]) {
+      expect(validateStopRunForm({ ...valid, scope: { ...valid.scope, runtime: bad } })).not.toBeNull()
+    }
+  })
+
+  it('strictly parses backoff text and strips unknown keys from self-heal policy payload', () => {
+    const base = {
+      auto_reconcile_enabled: true,
+      auto_recover_enabled: true,
+      auto_ledger_reset_enabled: false,
+      auto_ledger_reset_allow_forced: false,
+      auto_reclaim_rate_limited_orphans_enabled: true,
+      rate_limited_orphan_subagent_grace_seconds: 180,
+      rate_limited_orphan_main_grace_seconds: 600,
+      idle_quiet_window_seconds: 600,
+      max_recover_attempts: 3,
+      window_seconds: 900,
+      egress_challenge_recovery: 'strict_generation' as const,
+      unknown_extra_field: 'must_be_dropped',
+    }
+    for (const bad of ['15, 0x10, 120', '15, 45.0, 120', '15, abc', '']) {
+      const res = extractSelfHealPolicyPayload(base, bad)
+      expect(res.payload).toBeNull()
+      expect(res.error).not.toBeNull()
+    }
+    const ok = extractSelfHealPolicyPayload(base, '15, 45, 120')
+    expect(ok.error).toBeNull()
+    expect(ok.payload).not.toBeNull()
+    expect(ok.payload?.backoff_seconds).toEqual([15, 45, 120])
+    expect(Object.keys(ok.payload ?? {})).not.toContain('unknown_extra_field')
+  })
+
+  it('extracts sanitized API error messages with fallback and formats durations', () => {
+    expect(extractApiErrorMessage({ message: 'Bearer tok user@example.com failed' }, 'fallback')).toBe('Bearer *** *** failed')
+    expect(extractApiErrorMessage({}, 'fallback')).toBe('fallback')
+    expect(extractApiErrorMessage(null, 'fallback')).toBe('fallback')
+    expect(formatDurationMs(86_400_000)).toBe('24h')
+    expect(formatDurationMs(1_800_000)).toBe('30m')
+    expect(formatDurationMs(5_400_000)).toBe('1h30m')
+    expect(formatDurationMs(45_000)).toBe('45s')
+  })
+
+  it('infers circuit_open from node_reason and attaches fallback_reason', () => {
+    const fb = buildHealthDetailFallback(
+      { cell_id: 'cell-01', node_reason: 'auto_heal_circuit_open', has_control: true },
+      'cell_not_found'
+    )
+    expect(fb.auto_heal_state).toBe('circuit_open')
+    expect(fb.fallback_reason).toBe('cell_not_found')
+    expect(fb.has_control).toBe(true)
   })
 })

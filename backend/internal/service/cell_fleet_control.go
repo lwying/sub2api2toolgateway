@@ -199,6 +199,16 @@ func (s *adminServiceImpl) BatchCellControl(ctx context.Context, req BatchCellCo
 	if len(req.AccountIDs) == 0 || len(req.AccountIDs) > maxBatchCellControlIDs {
 		return nil, infraerrors.BadRequest("INVALID_BATCH_REQUEST", "account_ids must contain between 1 and 50 entries")
 	}
+	seenIDs := make(map[int64]struct{}, len(req.AccountIDs))
+	uniqueIDs := make([]int64, 0, len(req.AccountIDs))
+	for _, id := range req.AccountIDs {
+		if _, dup := seenIDs[id]; dup {
+			continue
+		}
+		seenIDs[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	req.AccountIDs = uniqueIDs
 	switch req.Action {
 	case "reconcile-history", "recover", "reset-ledger", "self-heal-policy":
 	default:

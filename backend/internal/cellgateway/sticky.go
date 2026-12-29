@@ -1155,6 +1155,10 @@ var ManagedExtraKeys = []string{
 	"history_fork", "main_only",
 	"duplicate_subject_conflict", "duplicate_subject_conflict_at", "duplicate_subject_conflict_reason",
 	"sticky_only_active",
+	"all_roles_running", "needs_recover", "readiness_latch", "runs_unknown",
+	"unreconciled_count", "safe_reconcilable_count", "active_run_count", "max_approval_wait_ms",
+	"auto_heal_state", "auto_heal_attempts", "last_auto_heal_at", "last_auto_heal_error",
+	"node_control_capabilities",
 	NodeStickyEnterExtraKey, NodeStickyExitExtraKey,
 }
 

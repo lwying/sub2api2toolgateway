@@ -552,7 +552,7 @@
       @updated="handleBulkUpdated"
     />
     <TempUnschedStatusModal :show="showTempUnsched" :account="tempUnschedAcc" @close="showTempUnsched = false" @reset="handleTempUnschedReset" />
-    <CellFleetControlDrawer :show="showCellFleetDrawer" :account="cellFleetAcc" @close="showCellFleetDrawer = false" @updated="reload" />
+    <CellFleetControlDrawer :show="showCellFleetDrawer" :account="activeCellFleetAcc" @close="showCellFleetDrawer = false" @updated="reload" />
     <CellBatchControlModal :show="showCellBatchModal" :account-ids="selIds" @close="showCellBatchModal = false" @completed="reload" />
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.accounts.deleteAccount')" :message="t('admin.accounts.deleteConfirm', { name: deletingAcc?.name })" :confirm-text="t('common.delete')" :cancel-text="t('common.cancel')" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
     <ConfirmDialog :show="showCreateShadowDialog" :title="t('admin.accounts.createSparkShadow')" :message="t('admin.accounts.createSparkShadowConfirm', { name: creatingShadowAcc?.name })" @confirm="confirmCreateSparkShadow" @cancel="showCreateShadowDialog = false" />
@@ -703,6 +703,11 @@ const showTempUnsched = ref(false)
 const showCellFleetDrawer = ref(false)
 const showCellBatchModal = ref(false)
 const cellFleetAcc = ref<Account | null>(null)
+const activeCellFleetAcc = computed<Account | null>(() =>
+  cellFleetAcc.value
+    ? accounts.value.find((a) => a.id === cellFleetAcc.value!.id) ?? cellFleetAcc.value
+    : null
+)
 const openCellFleetDrawer = (acc: Account) => {
   cellFleetAcc.value = acc
   showCellFleetDrawer.value = true

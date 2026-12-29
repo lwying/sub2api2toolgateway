@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -307,4 +308,86 @@ func TestCellStickyOnlyTransitionKeepsAuditWithoutOpsError(t *testing.T) {
 	mock.ExpectExec("INSERT INTO ops_error_logs").WillReturnResult(sqlmock.NewResult(0, 1))
 	require.NoError(t, recordCellTransition(t.Context(), tx, signedOut))
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestToServiceSyncInputPreservesAll13ASHT03TelemetryFields(t *testing.T) {
+	allRoles := false
+	needsRecover := true
+	runsUnknown := true
+	unreconciled := 4
+	safeReconcilable := 2
+	activeRuns := 1
+	maxWaitMS := int64(960000)
+	attempts := 3
+	healAt := time.Date(2026, 12, 29, 7, 44, 40, 0, time.UTC)
+	nodeSched := true
+
+	batch := cellgateway.NodeSyncBatch{
+		SchemaVersion:  cellgateway.SyncSchemaVersion,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://ingress.example.test",
+		TargetGroupID:  7,
+		SnapshotOnly:   true,
+		Cells: []cellgateway.NodeSyncCellInput{{
+			CellID:                  "cell-01",
+			NodeSchedulable:         &nodeSched,
+			AllRolesRunning:         &allRoles,
+			NeedsRecover:            &needsRecover,
+			ReadinessLatch:          "termination_unconfirmed",
+			RunsUnknown:             &runsUnknown,
+			UnreconciledCount:       &unreconciled,
+			SafeReconcilableCount:   &safeReconcilable,
+			ActiveRunCount:          &activeRuns,
+			MaxApprovalWaitMS:       &maxWaitMS,
+			AutoHealState:           "circuit_open",
+			AutoHealAttempts:        &attempts,
+			LastAutoHealAt:          &healAt,
+			LastAutoHealError:       "recover_requires_reconciliation",
+			NodeControlCapabilities: []string{"health_detail", "recover"},
+		}},
+	}
+
+	svcBatch := toServiceSyncInput(&batch)
+	require.NotNil(t, svcBatch)
+	require.Len(t, svcBatch.Cells, 1)
+	c := svcBatch.Cells[0]
+	require.NotNil(t, c.AllRolesRunning)
+	require.False(t, *c.AllRolesRunning)
+	require.NotNil(t, c.NeedsRecover)
+	require.True(t, *c.NeedsRecover)
+	require.Equal(t, "termination_unconfirmed", c.ReadinessLatch)
+	require.NotNil(t, c.RunsUnknown)
+	require.True(t, *c.RunsUnknown)
+	require.NotNil(t, c.UnreconciledCount)
+	require.Equal(t, 4, *c.UnreconciledCount)
+	require.NotNil(t, c.SafeReconcilableCount)
+	require.Equal(t, 2, *c.SafeReconcilableCount)
+	require.NotNil(t, c.ActiveRunCount)
+	require.Equal(t, 1, *c.ActiveRunCount)
+	require.NotNil(t, c.MaxApprovalWaitMS)
+	require.Equal(t, int64(960000), *c.MaxApprovalWaitMS)
+	require.Equal(t, "circuit_open", c.AutoHealState)
+	require.NotNil(t, c.AutoHealAttempts)
+	require.Equal(t, 3, *c.AutoHealAttempts)
+	require.NotNil(t, c.LastAutoHealAt)
+	require.True(t, healAt.Equal(*c.LastAutoHealAt))
+	require.Equal(t, "recover_requires_reconciliation", c.LastAutoHealError)
+	require.Equal(t, []string{"health_detail", "recover"}, c.NodeControlCapabilities)
+
+	proj := c.Projection()
+	require.Equal(t, false, proj["node_schedulable"])
+	require.Equal(t, "auto_heal_circuit_open", proj["node_reason"])
+	require.Equal(t, false, proj["all_roles_running"])
+	require.Equal(t, true, proj["needs_recover"])
+	require.Equal(t, "termination_unconfirmed", proj["readiness_latch"])
+	require.Equal(t, true, proj["runs_unknown"])
+	require.Equal(t, 4, proj["unreconciled_count"])
+	require.Equal(t, 2, proj["safe_reconcilable_count"])
+	require.Equal(t, 1, proj["active_run_count"])
+	require.Equal(t, int64(960000), proj["max_approval_wait_ms"])
+	require.Equal(t, "circuit_open", proj["auto_heal_state"])
+	require.Equal(t, 3, proj["auto_heal_attempts"])
+	require.Equal(t, healAt.UTC().Format(time.RFC3339Nano), proj["last_auto_heal_at"])
+	require.Equal(t, "recover_requires_reconciliation", proj["last_auto_heal_error"])
+	require.Equal(t, []string{"health_detail", "recover"}, proj["node_control_capabilities"])
 }

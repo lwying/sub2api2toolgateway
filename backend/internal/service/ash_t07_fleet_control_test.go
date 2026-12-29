@@ -215,3 +215,47 @@ func TestASHT07BatchLimitsAndPerNodeConcurrency(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, 1, maxNodeA, "same node_id must be serialized to concurrency 1")
 }
+
+func TestASHT07BatchDeduplicatesAccountIDs(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls[r.URL.Path]++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer srv.Close()
+
+	repo := &ashT07AccountRepo{accounts: map[int64]*Account{}}
+	ledger := cellgateway.NewMemCellLedgerAdapter()
+	for _, id := range []int64{1, 2} {
+		cellID := "cell-0" + string(rune('0'+id))
+		acc := newASHT07TestAccount(id, "node-1", cellID, srv.URL)
+		repo.accounts[id] = acc
+		ledger.PutAccount(cellgateway.CellAccount{
+			ID:          id,
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			GroupIDs:    []int64{1},
+			Credentials: acc.Credentials,
+			Extra:       acc.Extra,
+		})
+	}
+	gw := cellgateway.NewGateway(nil, ledger, cellgateway.NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+	svc := &adminServiceImpl{accountRepo: repo, cellGateway: gw}
+
+	receipt, err := svc.BatchCellControl(context.Background(), BatchCellControlRequest{
+		AccountIDs: []int64{1, 1, 2, 1},
+		Action:     "recover",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, receipt.Total)
+	require.Equal(t, 2, receipt.Succeeded)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, calls["/api/v1/node-control/cells/cell-01/recover"])
+	require.Equal(t, 1, calls["/api/v1/node-control/cells/cell-02/recover"])
+}

@@ -237,3 +237,250 @@ func TestASHT07CallControlPropagates409CodeAndRedacts401(t *testing.T) {
 	require.NotContains(t, err.Error(), "bad_secret_token")
 	require.Contains(t, err.Error(), "Cell control request failed")
 }
+
+func TestASHT07HealthDetailNormalizesNestedSelfHeal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"cell_id": "cell-01",
+			"state": "running",
+			"all_roles_running": true,
+			"ready": true,
+			"self_heal": {
+				"state": "circuit_open",
+				"attempts": 3,
+				"last_auto_heal_at": "2026-12-29T07:44:40Z",
+				"last_auto_heal_error": "recover_requires_reconciliation\nsecret_leak"
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	ledger := NewMemCellLedgerAdapter()
+	ledger.PutAccount(CellAccount{
+		ID:       102,
+		Platform: "anthropic",
+		Type:     AccountTypeAPIKey,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			"control_base_url":   srv.URL,
+			"node_control_token": "ctrl-tok-123456",
+		},
+		Extra: map[string]any{
+			"tool_gateway_mode": true,
+			"cell_id":           "cell-01",
+		},
+	})
+
+	gw := NewGateway(nil, ledger, NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+	detail, handled, err := gw.GetCellHealthDetail(context.Background(), 102)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, "live", detail["source"])
+	require.Equal(t, "circuit_open", detail["auto_heal_state"])
+	require.Equal(t, float64(3), detail["auto_heal_attempts"])
+	require.Equal(t, "2026-12-29T07:44:40Z", detail["last_auto_heal_at"])
+	errStr, _ := detail["last_auto_heal_error"].(string)
+	require.NotContains(t, errStr, "\n")
+	require.Contains(t, errStr, "recover_requires_reconciliation")
+}
+
+func TestASHT03ManagedExtraKeysCoverAllTelemetryFields(t *testing.T) {
+	want := []string{
+		"all_roles_running",
+		"needs_recover",
+		"readiness_latch",
+		"runs_unknown",
+		"unreconciled_count",
+		"safe_reconcilable_count",
+		"active_run_count",
+		"max_approval_wait_ms",
+		"auto_heal_state",
+		"auto_heal_attempts",
+		"last_auto_heal_at",
+		"last_auto_heal_error",
+		"node_control_capabilities",
+	}
+	present := make(map[string]bool, len(ManagedExtraKeys))
+	for _, k := range ManagedExtraKeys {
+		present[k] = true
+	}
+	for _, k := range want {
+		require.True(t, present[k], "ManagedExtraKeys missing %q", k)
+	}
+}
+
+func TestASHT07HealthDetailNormalizesNilSelfHealAndStampsObservedAtAndFallbackReason(t *testing.T) {
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"cell_id":"cell-01","state":"running","all_roles_running":true,"ready":true,"self_heal":null}`))
+	}))
+	defer liveSrv.Close()
+
+	notFoundSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not_found"}`))
+	}))
+	defer notFoundSrv.Close()
+
+	ledger := NewMemCellLedgerAdapter()
+	ledger.PutAccount(CellAccount{
+		ID:       201,
+		Platform: "anthropic",
+		Type:     AccountTypeAPIKey,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			"control_base_url":   liveSrv.URL,
+			"node_control_token": "ctrl-tok-123456",
+		},
+		Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01"},
+	})
+	ledger.PutAccount(CellAccount{
+		ID:       202,
+		Platform: "anthropic",
+		Type:     AccountTypeAPIKey,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			"control_base_url":   notFoundSrv.URL,
+			"node_control_token": "ctrl-tok-123456",
+		},
+		Extra: map[string]any{
+			"tool_gateway_mode": true,
+			"cell_id":           "cell-02",
+			"node_reason":       "auto_heal_circuit_open",
+		},
+	})
+	ledger.PutAccount(CellAccount{
+		ID:       203,
+		Platform: "anthropic",
+		Type:     AccountTypeAPIKey,
+		Status:   StatusActive,
+		Extra:    map[string]any{"tool_gateway_mode": true, "cell_id": "cell-03"},
+	})
+
+	gw := NewGateway(nil, ledger, NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+
+	d1, handled, err := gw.GetCellHealthDetail(context.Background(), 201)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, "live", d1["source"])
+	require.Equal(t, true, d1["has_control"])
+	require.Equal(t, "idle", d1["auto_heal_state"])
+	require.Equal(t, 0, d1["auto_heal_attempts"])
+	obsAt, _ := d1["observed_at"].(string)
+	require.NotEmpty(t, obsAt)
+
+	d2, handled, err := gw.GetCellHealthDetail(context.Background(), 202)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, "snapshot_fallback", d2["source"])
+	require.Equal(t, "cell_not_found", d2["fallback_reason"])
+	require.Equal(t, true, d2["has_control"])
+	require.Equal(t, "circuit_open", d2["auto_heal_state"])
+
+	d3, handled, err := gw.GetCellHealthDetail(context.Background(), 203)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, "snapshot_fallback", d3["source"])
+	require.Equal(t, "control_not_configured", d3["fallback_reason"])
+	require.Equal(t, false, d3["has_control"])
+}
+
+func TestASHT07ValidateStopRunRejectsFractionalFenceAndSpecialChars(t *testing.T) {
+	base := func() map[string]any {
+		return map[string]any{
+			"scope":        map[string]any{"tenant": "t1", "runtime": "rt1", "session": "s1"},
+			"owner":        "o1",
+			"incarnation":  "i1",
+			"run":          "r1",
+			"fence":        float64(1),
+			"generation":   "gen-1",
+			"operation_id": "op-1",
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"fractional_fence", func(m map[string]any) { m["fence"] = 1.5 }},
+		{"space_in_runtime", func(m map[string]any) { m["scope"].(map[string]any)["runtime"] = "rt 1" }},
+		{"question_mark_in_runtime", func(m map[string]any) { m["scope"].(map[string]any)["runtime"] = "rt?" }},
+		{"brackets_in_session", func(m map[string]any) { m["scope"].(map[string]any)["session"] = "s[1]" }},
+		{"backslash_in_owner", func(m map[string]any) { m["owner"] = `a\b` }},
+		{"token_over_256", func(m map[string]any) { m["run"] = strings.Repeat("r", 257) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := base()
+			tc.mutate(body)
+			require.Error(t, ValidateCellStopRunPayload(body))
+		})
+	}
+}
+
+func TestASHT07FleetWriteActionsProjectConfirmedStateWithoutPrematureSchedulable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Nodeadm-Audit-ID", "audit-proj-1")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/recover"):
+			_, _ = w.Write([]byte(`{"cell_id":"cell-01","state":"running","config_generation":12,"self_heal":{"state":"idle","attempts":0}}`))
+		case strings.HasSuffix(r.URL.Path, "/reconcile-history"):
+			_, _ = w.Write([]byte(`{"reconciled_count":2,"skipped_count":0,"remaining_unknown":false}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ledger := NewMemCellLedgerAdapter()
+	ledger.PutAccount(CellAccount{
+		ID:       301,
+		Platform: "anthropic",
+		Type:     AccountTypeAPIKey,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			"control_base_url":   srv.URL,
+			"node_control_token": "ctrl-tok-123456",
+		},
+		Extra: map[string]any{
+			"tool_gateway_mode":       true,
+			"cell_id":                 "cell-01",
+			"node_schedulable":        false,
+			"node_reason":             "auto_heal_circuit_open",
+			"sync_reason":             "auto_heal_circuit_open",
+			"auto_heal_state":         "circuit_open",
+			"auto_heal_attempts":      3,
+			"last_auto_heal_error":    "recover_failed",
+			"last_auto_heal_at":       "2026-12-29T07:44:40Z",
+			"runs_unknown":            true,
+			"unreconciled_count":      2,
+			"safe_reconcilable_count": 2,
+		},
+	})
+	gw := NewGateway(nil, ledger, NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+
+	_, handled, err := gw.RecoverCell(context.Background(), 301, CellRecoverRequest{ResetBreaker: true}, "idem-1")
+	require.NoError(t, err)
+	require.True(t, handled)
+	acc, err := ledger.GetAccount(context.Background(), 301)
+	require.NoError(t, err)
+	require.Equal(t, "idle", acc.Extra["auto_heal_state"])
+	require.EqualValues(t, 0, acc.Extra["auto_heal_attempts"])
+	require.Equal(t, "", acc.Extra["last_auto_heal_error"])
+	_, hasAt := acc.Extra["last_auto_heal_at"]
+	require.False(t, hasAt, "last_auto_heal_at should be cleared on idle projection")
+	require.EqualValues(t, 12, acc.Extra["config_generation"])
+	require.Equal(t, "recover_pending_sync", acc.Extra["node_reason"])
+	require.Equal(t, false, acc.Extra["node_schedulable"], "must never flip node_schedulable=true before nodeadm sync")
+
+	_, handled, err = gw.ReconcileCellHistory(context.Background(), 301, "idem-2")
+	require.NoError(t, err)
+	require.True(t, handled)
+	acc, err = ledger.GetAccount(context.Background(), 301)
+	require.NoError(t, err)
+	require.Equal(t, false, acc.Extra["runs_unknown"])
+	require.EqualValues(t, 0, acc.Extra["unreconciled_count"])
+	require.EqualValues(t, 0, acc.Extra["safe_reconcilable_count"])
+}

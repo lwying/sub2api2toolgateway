@@ -17,17 +17,17 @@
         </select>
 
         <label v-if="action === 'recover'" class="flex items-center gap-2">
-          <input v-model="resetBreaker" type="checkbox" />
+          <input v-model="resetBreaker" data-testid="batch-reset-breaker" type="checkbox" />
           {{ t('admin.accounts.toolGatewayCell.fleetControl.recoverResetBreaker') }}
         </label>
 
         <template v-if="action === 'reset-ledger'">
           <label class="flex items-center gap-2 text-red-700 dark:text-red-300">
-            <input v-model="confirmReset" type="checkbox" />
+            <input v-model="confirmReset" data-testid="batch-confirm-reset" type="checkbox" />
             {{ t('admin.accounts.toolGatewayCell.fleetControl.resetLedgerConfirm') }}
           </label>
           <label class="flex items-center gap-2">
-            <input v-model="forceReset" type="checkbox" />
+            <input v-model="forceReset" data-testid="batch-force-reset" type="checkbox" />
             {{ t('admin.accounts.toolGatewayCell.fleetControl.resetLedgerForce') }}
           </label>
         </template>
@@ -35,8 +35,8 @@
         <div v-if="action === 'self-heal-policy'" class="space-y-2 rounded border border-gray-200 p-2 dark:border-dark-600">
           <label class="flex items-center gap-2"><input v-model="policy.auto_reconcile_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReconcile') }}</label>
           <label class="flex items-center gap-2"><input v-model="policy.auto_recover_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoRecover') }}</label>
-          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
-          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_allow_forced" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_enabled" data-testid="batch-policy-auto-ledger-reset" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
+          <label class="flex items-center gap-2"><input v-model="policy.auto_ledger_reset_allow_forced" data-testid="batch-policy-allow-forced" type="checkbox" :disabled="!policy.auto_ledger_reset_enabled" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
           <label class="flex items-center gap-2"><input v-model="policy.auto_reclaim_rate_limited_orphans_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReclaimOrphans') }}</label>
           <div class="grid grid-cols-2 gap-2">
             <label class="space-y-1">
@@ -59,7 +59,7 @@
 
         <p v-if="errorMsg" class="rounded bg-red-50 p-2 text-red-700 dark:bg-red-900/30 dark:text-red-300">{{ errorMsg }}</p>
 
-        <div v-if="receipt" class="max-h-48 overflow-y-auto rounded border border-gray-200 p-2 dark:border-dark-600">
+        <div v-if="receipt" data-testid="batch-receipt" class="max-h-48 overflow-y-auto rounded border border-gray-200 p-2 dark:border-dark-600">
           <div class="mb-1 font-medium">{{ summarizeBatchReceipts(receipt) }}</div>
           <div v-for="item in receipt.items" :key="item.account_id" class="flex justify-between py-0.5">
             <span>#{{ item.account_id }} ({{ item.cell_id || item.node_id || '-' }})</span>
@@ -71,6 +71,7 @@
           <button class="btn btn-secondary btn-sm" @click="$emit('close')">{{ t('common.cancel') }}</button>
           <button
             class="btn btn-primary btn-sm"
+            data-testid="batch-submit"
             :disabled="busy || accountIds.length === 0 || accountIds.length > 50 || (action === 'reset-ledger' && !confirmReset)"
             @click="submit"
           >
@@ -83,10 +84,15 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { batchCellControl, type BatchCellAction, type BatchCellControlReceipt, type SelfHealPolicy } from '@/api/admin/cellControl'
-import { sanitizeDisplayMessage, summarizeBatchReceipts, validateSelfHealPolicyPatch } from '@/utils/cellControlHelpers'
+import {
+  extractApiErrorMessage,
+  sanitizeDisplayMessage,
+  summarizeBatchReceipts,
+  validateSelfHealPolicyPatch,
+} from '@/utils/cellControlHelpers'
 
 const props = defineProps<{ show: boolean; accountIds: number[] }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'completed'): void }>()
@@ -110,6 +116,21 @@ const policy = reactive<SelfHealPolicy>({
   egress_challenge_recovery: 'strict_generation',
 })
 
+function resetTransientState() {
+  confirmReset.value = false
+  forceReset.value = false
+  resetBreaker.value = false
+  receipt.value = null
+  errorMsg.value = ''
+}
+
+watch(
+  () => [props.show, props.accountIds.join(',')] as const,
+  () => {
+    resetTransientState()
+  }
+)
+
 async function submit() {
   if (props.accountIds.length === 0 || props.accountIds.length > 50) return
   if (action.value === 'self-heal-policy') {
@@ -131,7 +152,7 @@ async function submit() {
     })
     emit('completed')
   } catch (err) {
-    errorMsg.value = sanitizeDisplayMessage((err as Error)?.message)
+    errorMsg.value = extractApiErrorMessage(err, t('admin.accounts.toolGatewayCell.fleetControl.actionFailed'))
   } finally {
     busy.value = false
   }

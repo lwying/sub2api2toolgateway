@@ -915,6 +915,8 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	}
 	if c.LastAutoHealAt != nil {
 		patch["last_auto_heal_at"] = c.LastAutoHealAt.UTC().Format(time.RFC3339Nano)
+	} else if healState == "idle" {
+		patch["last_auto_heal_at"] = nil
 	}
 	if c.RunsUnknown != nil || c.AutoHealState != "" || c.AllRolesRunning != nil || strings.TrimSpace(c.LastAutoHealError) != "" {
 		patch["last_auto_heal_error"] = SanitizeTelemetryString(c.LastAutoHealError)
