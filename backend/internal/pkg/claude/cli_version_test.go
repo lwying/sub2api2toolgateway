@@ -9,9 +9,10 @@ func TestIsSupportedCLIVersion(t *testing.T) {
 		want    bool
 	}{
 		{"内置基线本身", CLICurrentVersion, true},
-		{"高于基线的补丁位", "2.1.355", true},
+		{"高于基线的补丁位", "2.1.359", true},
 		{"高于基线的次版本", "2.2.0", true},
 		{"高于基线的主版本", "3.0.0", true},
+		{"低于新基线的旧基线", "2.1.354", false},
 		{"低于基线", "2.1.219", false},
 		{"远低于基线", "1.0.0", false},
 		{"空值", "", false},
@@ -41,8 +42,9 @@ func TestResolveCLIVersion(t *testing.T) {
 	}{
 		{"未配置时用内置基线", "", CLICurrentVersion},
 		{"只有空白等同未配置", "   ", CLICurrentVersion},
-		{"合法覆盖生效", "2.1.355", "2.1.355"},
-		{"两侧空白被裁掉", "  2.1.355  ", "2.1.355"},
+		{"合法覆盖生效", "2.1.359", "2.1.359"},
+		{"两侧空白被裁掉", "  2.1.359  ", "2.1.359"},
+		{"低于新基线的旧版本被拒", "2.1.357", CLICurrentVersion},
 		{"非法值回落基线", "not-a-version", CLICurrentVersion},
 		{"向下覆盖被拒", "2.0.0", CLICurrentVersion},
 		{"预发布后缀被拒（会毒化账号指纹）", "2.2.0-local", CLICurrentVersion},
