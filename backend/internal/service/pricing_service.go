@@ -1124,12 +1124,29 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	return data
 }
 
-// buildPricingData 解析目录正文并依次叠加 fallback、override 两层，返回合并结果与
-// 叠加层文件指纹。指纹在合并读取之前采样：并发改文件只会让存下的指纹落后于实际
-// 合并的数据、不会领先，下一轮定时比对因此会再次重建。
+// buildPricingData 执行四层定价合并并叠加可选 fallback 与最高优先级 override 文件：
+//  1. 显式本地覆写文件（pricing.override_file）
+//  2. 编译期内嵌受审首方 Claude 5.x 核心模型权威基准（不依赖磁盘 FallbackFile）
+//  3. 远端同步目录正文（body）非破坏字段级合并
+//  4. 内嵌完整基础目录（与可选磁盘 FallbackFile 中的独占条目）
+//
+// 指纹在合并读取之前采样：并发改文件只会让存下的指纹落后于实际合并的数据、不会领先，
+// 下一轮定时比对因此会再次重建。
 func (s *PricingService) buildPricingData(body []byte) (map[string]*LiteLLMModelPricing, string, error) {
 	fingerprint := s.customPricingFilesFingerprint()
-	data, err := s.parsePricingData(body)
+	remoteRaw, err := decodeRawPricingCatalog(body)
+	if err != nil {
+		return nil, "", err
+	}
+	embeddedRaw := loadEmbeddedBaselineRaw()
+	mergedRaw, drifts := mergePricingCatalogRaw(embeddedRaw, remoteRaw)
+	logPricingDrifts(drifts)
+
+	mergedBody, err := json.Marshal(mergedRaw)
+	if err != nil {
+		return nil, "", err
+	}
+	data, err := s.parsePricingData(mergedBody)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1231,12 +1248,19 @@ func warnDroppedLongContextLadders(old, next map[string]*LiteLLMModelPricing) {
 	logger.LegacyPrintf("service.pricing", "[Pricing] Long-context ladder dropped for %d model(s) after reload: %s (verify catalog/override data if unintended)", total, strings.Join(dropped, ", "))
 }
 
-// useFallbackPricing 使用回退价格文件
+// useFallbackPricing 使用回退价格文件；未配置或文件缺失时回退至编译期内嵌目录。
 func (s *PricingService) useFallbackPricing() error {
-	fallbackFile := s.cfg.Pricing.FallbackFile
+	var fallbackFile string
+	if s != nil && s.cfg != nil {
+		fallbackFile = s.cfg.Pricing.FallbackFile
+	}
 
+	if fallbackFile == "" {
+		return s.loadEmbeddedFallbackPricing()
+	}
 	if _, err := os.Stat(fallbackFile); os.IsNotExist(err) {
-		return fmt.Errorf("fallback file not found: %s", fallbackFile)
+		logger.LegacyPrintf("service.pricing", "[Pricing] Warning: fallback file not found (%s), using compile-time embedded catalog", fallbackFile)
+		return s.loadEmbeddedFallbackPricing()
 	}
 
 	logger.LegacyPrintf("service.pricing", "[Pricing] Using fallback file: %s", fallbackFile)
@@ -1253,6 +1277,29 @@ func (s *PricingService) useFallbackPricing() error {
 	}
 
 	return s.loadPricingData(fallbackFile)
+}
+
+func (s *PricingService) loadEmbeddedFallbackPricing() error {
+	embeddedRaw := loadEmbeddedBaselineRaw()
+	body, err := json.Marshal(embeddedRaw)
+	if err != nil {
+		return fmt.Errorf("marshal embedded fallback pricing: %w", err)
+	}
+	pricingData, customFilesHash, err := s.buildPricingData(body)
+	if err != nil {
+		return fmt.Errorf("parse embedded fallback pricing: %w", err)
+	}
+	hash := sha256.Sum256(body)
+	hashStr := hex.EncodeToString(hash[:])
+	s.mu.Lock()
+	warnDroppedLongContextLadders(s.pricingData, pricingData)
+	s.pricingData = pricingData
+	s.localHash = hashStr
+	s.customFilesHash = customFilesHash
+	s.lastUpdated = time.Now()
+	s.mu.Unlock()
+	logger.LegacyPrintf("service.pricing", "[Pricing] Loaded %d models from compile-time embedded catalog", len(pricingData))
+	return nil
 }
 
 // fetchRemoteHash 从远程获取哈希值
