@@ -318,8 +318,15 @@ func newCachedBillingEnv(t *testing.T, balance float64, accountIDs ...int64) *ca
 		"litellm_provider":"gemini","mode":"chat","input_cost_per_token":%g,"output_cost_per_token":0.00001,
 		"cache_storage_cost_per_token_per_hour":%g}}`,
 		cachedBillingInputPrice, cachedBillingStoragePrice, cachedBillingInputPrice, cachedBillingAliasStoragePrice)), 0o644))
+	overridePath := filepath.Join(dir, "override.json")
+	require.NoError(t, os.WriteFile(overridePath, []byte(`{"gemini-2.5-pro":{
+		"input_cost_per_token_above_200k_tokens":null,
+		"output_cost_per_token_above_200k_tokens":null,
+		"cache_creation_input_token_cost_above_200k_tokens":null,
+		"cache_read_input_token_cost_above_200k_tokens":null}}`), 0o644))
 	cfg := &config.Config{}
 	cfg.Pricing.DataDir = dir
+	cfg.Pricing.OverrideFile = overridePath
 	cfg.Pricing.UpdateIntervalHours = 100000
 	cfg.Default.RateMultiplier = 1
 	pricing := service.NewPricingService(cfg, nil)
