@@ -234,6 +234,9 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 			upReqID = upReqID[:128]
 		}
 		billingMode := string(BillingModeToken)
+		if cost.BillingMode != "" {
+			billingMode = cost.BillingMode
+		}
 		grpID := groupID
 		arm := accountRateMultiplier
 		logEntry := &UsageLog{
@@ -248,12 +251,12 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 			RequestedModel:            r.Model,
 			SessionID:                 &r.SessionID,
 			BillingMode:               &billingMode,
-			InputTokens:               int(r.InputTokens),
-			OutputTokens:              int(r.OutputTokens),
-			CacheCreationTokens:       int(r.CacheCreationInputTokens),
-			CacheReadTokens:           int(r.CacheReadInputTokens),
-			CacheCreation5mTokens:     int(r.CacheCreation5mTokens),
-			CacheCreation1hTokens:     int(r.CacheCreation1hTokens),
+			InputTokens:               tokens.InputTokens,
+			OutputTokens:              tokens.OutputTokens,
+			CacheCreationTokens:       tokens.CacheCreationTokens,
+			CacheReadTokens:           tokens.CacheReadTokens,
+			CacheCreation5mTokens:     tokens.CacheCreation5mTokens,
+			CacheCreation1hTokens:     tokens.CacheCreation1hTokens,
 			InputCost:                 cost.InputCost,
 			OutputCost:                cost.OutputCost,
 			CacheCreationCost:         cost.CacheCreationCost,

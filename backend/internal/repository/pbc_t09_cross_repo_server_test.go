@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -33,7 +36,7 @@ func TestPBCT09E2EServer(t *testing.T) {
 	cleanup := &toolGatewayFixtureCleanup{}
 	registerToolGatewayCleanup(t, cleanup)
 
-	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: "e2e-" + uuid.NewString(), RateMultiplier: 1.0})
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: "e2e-" + uuid.NewString(), Platform: service.PlatformAnthropic, RateMultiplier: 1.0})
 	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
 	user := mustCreateUser(t, integrationEntClient, &service.User{Balance: 100.0})
 	cleanup.userIDs = append(cleanup.userIDs, user.ID)
@@ -69,6 +72,8 @@ func TestPBCT09E2EServer(t *testing.T) {
 	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	var legacyMode atomic.Bool
+	var ingressCalls95 atomic.Int64
+	var e2eAccountID int64
 	done := make(chan struct{})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/admin/tool-gateway/cells/sync", func(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +119,73 @@ func TestPBCT09E2EServer(t *testing.T) {
 		legacyMode.Store(r.URL.Query().Get("on") == "1")
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("/__e2e/set-quota-95", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		now := time.Now().UTC()
+		resetAt := now.Add(time.Hour)
+		if _, sErr := integrationDB.ExecContext(r.Context(), `INSERT INTO settings(key, value, updated_at)
+			VALUES ($1, $2, now())
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+			cellgateway.SettingKeyAccountSchedulingThresholds, `{"anthropic":95}`); sErr != nil {
+			http.Error(w, sErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		extraPatch, _ := json.Marshal(map[string]any{
+			"quota_snapshot": map[string]any{
+				"windows": []any{
+					map[string]any{
+						"kind":        "five_hour",
+						"utilization": 95.0,
+						"freshness":   "fresh",
+						"observed_at": now.Format(time.RFC3339Nano),
+						"resets_at":   resetAt.Format(time.RFC3339Nano),
+					},
+				},
+			},
+		})
+		credPatch, _ := json.Marshal(map[string]any{"account_scheduling_threshold": 95})
+		if _, uErr := integrationDB.ExecContext(r.Context(),
+			`UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb, credentials = COALESCE(credentials, '{}'::jsonb) || $2::jsonb WHERE id = $3`,
+			string(extraPatch), string(credPatch), e2eAccountID); uErr != nil {
+			http.Error(w, uErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		gid := group.ID
+		handled, _, segErr := cellGw.HandleSegment(r.Context(), cellgateway.SegmentRequest{
+			GroupID:            &gid,
+			UserID:             user.ID,
+			Path:               "/v1/messages",
+			Model:              "claude-sonnet-5",
+			Stream:             false,
+			Header:             r.Header.Clone(),
+			Body:               buf.Bytes(),
+			Response:           w,
+			MaxAccountSwitches: 3,
+			Hooks: cellgateway.SegmentHooks{
+				DoIngress: func(context.Context, *cellgateway.CellAccount, *http.Request) (*http.Response, error) {
+					ingressCalls95.Add(1)
+					return nil, errors.New("95% hard cap penetrated")
+				},
+			},
+		})
+		if !handled && segErr == nil {
+			http.Error(w, "not handled by cell gateway", http.StatusInternalServerError)
+		} else if segErr != nil {
+			http.Error(w, segErr.Error(), http.StatusBadGateway)
+		}
+	})
 	mux.HandleFunc("/__e2e/state", func(w http.ResponseWriter, r *http.Request) {
 		var bal float64
 		if qErr := integrationDB.QueryRowContext(r.Context(), `SELECT balance FROM users WHERE id = $1`, user.ID).Scan(&bal); qErr != nil {
@@ -125,7 +197,12 @@ func TestPBCT09E2EServer(t *testing.T) {
 			http.Error(w, qErr.Error(), 500)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"balance": bal, "settled_logs": count, "opus_fast_2x_cost": fastCost.TotalCost})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"balance":          bal,
+			"settled_logs":     count,
+			"opus_fast_2x_cost": fastCost.TotalCost,
+			"ingress_calls_95": ingressCalls95.Load(),
+		})
 	})
 	mux.HandleFunc("/__e2e/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -156,18 +233,38 @@ func TestPBCT09E2EServer(t *testing.T) {
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&regReply))
 	require.Zero(t, regReply.Code)
 	accountID := regReply.Data.Items[0].AccountID
+	e2eAccountID = accountID
 	cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+	_, err = ledger.AdmitCell(ctx, accountID)
+	require.NoError(t, err)
+	loadedAcc, err := ledger.GetAccount(ctx, accountID)
+	require.NoError(t, err)
+	targetDigest := loadedAcc.TargetDigest()
 
 	now := time.Now().UTC()
-	seedSession := func(sid string) {
+	seedSession := func(sid string, withToolWait bool) {
 		sum := sha256.Sum256([]byte(sid))
 		_, e := integrationDB.ExecContext(ctx, `INSERT INTO tool_gateway_session_owners (session_digest, user_id) VALUES ($1, $2)`, sum[:], user.ID)
 		require.NoError(t, e)
 		t.Cleanup(func() { _, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_owners WHERE session_digest = $1`, sum[:]) })
-		_, e = integrationDB.ExecContext(ctx, `INSERT INTO tool_gateway_session_bindings (group_id, session_id, user_id, account_id, expires_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)`,
-			group.ID, sid, user.ID, accountID, now.Add(time.Hour), now.Add(-2*time.Minute))
+		_, e = integrationDB.ExecContext(ctx, `INSERT INTO tool_gateway_session_bindings (group_id, session_id, user_id, account_id, target_digest, expires_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`,
+			group.ID, sid, user.ID, accountID, targetDigest[:], now.Add(time.Hour), now.Add(-2*time.Minute))
 		require.NoError(t, e)
-		t.Cleanup(func() { _, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_bindings WHERE group_id = $1 AND session_id = $2`, group.ID, sid) })
+		t.Cleanup(func() {
+			_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_run_holds WHERE group_id = $1 AND session_id = $2`, group.ID, sid)
+			_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_bindings WHERE group_id = $1 AND session_id = $2`, group.ID, sid)
+			_ = integrationRedis.Del(context.Background(), fmt.Sprintf("tg_pin:%d:%s", group.ID, sid)).Err()
+		})
+		if withToolWait {
+			require.NoError(t, ledger.SelectAndLease(ctx, cellgateway.LeaseRequest{
+				Post:  cellgateway.CellPost{Key: cellgateway.SessionKey{Group: group.ID, User: user.ID, ID: sid}, Account: accountID, Target: targetDigest, Model: "claude-sonnet-5"},
+				Bound: true,
+			}, func(c context.Context, seg *cellgateway.ProvisionalSegment) (cellgateway.LeaseDisposition, error) {
+				accSeg, aErr := seg.MarkDispatched().Accept(c)
+				require.NoError(t, aErr)
+				return accSeg.CompleteToolWait(c)
+			}))
+		}
 		_, e = usageLogs.Create(ctx, &service.UsageLog{
 			UserID: user.ID, APIKeyID: key.ID, AccountID: accountID, GroupID: &group.ID,
 			RequestID: "e2e-zero-" + uuid.NewString()[:8], Model: "claude-sonnet-5",
@@ -178,8 +275,8 @@ func TestPBCT09E2EServer(t *testing.T) {
 	}
 	sess1 := "e2e-sess-sonnet-" + uuid.NewString()[:8]
 	sess2 := "e2e-sess-opus-" + uuid.NewString()[:8]
-	seedSession(sess1)
-	seedSession(sess2)
+	seedSession(sess1, true)
+	seedSession(sess2, false)
 
 	meta, _ := json.Marshal(map[string]any{
 		"url": srv.URL, "node_id": nodeID, "group_id": group.ID, "user_id": user.ID,

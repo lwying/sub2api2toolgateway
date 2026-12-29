@@ -352,4 +352,140 @@ func TestPBCT01_CanonicalOverrideBeatsMaterializedFirstPartyAliasKeys(t *testing
 		require.InDelta(t, 1.5e-7, svc.GetModelPricing("global.anthropic.claude-sonnet-5").CacheReadInputTokenCost, 1e-12)
 		require.InDelta(t, 1.5e-7, svc.GetModelPricing("claude-sonnet-5").CacheReadInputTokenCost, 1e-12)
 	})
+
+	t.Run("mixed_case_canonical_override_updates_both_canonical_and_aliases_without_false_warn", func(t *testing.T) {
+		logSink, restore := captureStructuredLog(t)
+		defer restore()
+
+		dir := t.TempDir()
+		overridePath := filepath.Join(dir, "overrides.json")
+		require.NoError(t, os.WriteFile(overridePath, []byte(`{
+			"Claude-Sonnet-5": {"cache_read_input_token_cost": 1.5e-7}
+		}`), 0644))
+
+		cfg := &config.Config{}
+		cfg.Pricing.OverrideFile = overridePath
+		svc := NewPricingService(cfg, nil)
+
+		remoteJSON := `{
+			"claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"anthropic/claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"claude-sonnet-5-20260101": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			}
+		}`
+		data, _, err := svc.buildPricingData([]byte(remoteJSON))
+		require.NoError(t, err)
+		svc.pricingData = data
+
+		for _, key := range []string{"Claude-Sonnet-5", "claude-sonnet-5", "anthropic/claude-sonnet-5", "claude-sonnet-5-20260101"} {
+			p := svc.GetModelPricing(key)
+			require.NotNil(t, p, key)
+			require.InDelta(t, 1.5e-7, p.CacheReadInputTokenCost, 1e-12, "GetModelPricing(%s)", key)
+		}
+		require.False(t, logSink.ContainsMessageAtLevel("override had no effect", "warn"), "unexpected false-positive ineffective override warning")
+	})
+
+	t.Run("unmaterialized_first_party_variant_single_field_patch", func(t *testing.T) {
+		logSink, restore := captureStructuredLog(t)
+		defer restore()
+
+		dir := t.TempDir()
+		overridePath := filepath.Join(dir, "overrides.json")
+		require.NoError(t, os.WriteFile(overridePath, []byte(`{
+			"claude-opus-5.6": {"cache_read_input_token_cost": 1.5e-7},
+			"claude-sonnet-5-20260901": {"cache_read_input_token_cost": 1.6e-7}
+		}`), 0644))
+
+		cfg := &config.Config{}
+		cfg.Pricing.OverrideFile = overridePath
+		svc := NewPricingService(cfg, nil)
+
+		remoteJSON := `{
+			"claude-opus-5-6": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 4e-6,
+				"output_cost_per_token": 2e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 1e-7
+			}
+		}`
+		data, _, err := svc.buildPricingData([]byte(remoteJSON))
+		require.NoError(t, err)
+		svc.pricingData = data
+
+		opusVar := svc.GetModelPricing("claude-opus-5.6")
+		require.NotNil(t, opusVar)
+		require.InDelta(t, 1.5e-7, opusVar.CacheReadInputTokenCost, 1e-12)
+		require.InDelta(t, 4e-6, opusVar.InputCostPerToken, 1e-12)
+		require.InDelta(t, 8e-6, opusVar.InputCostPerTokenPriority, 1e-12)
+		require.InDelta(t, 2e-7, svc.GetModelPricing("claude-opus-5-6").CacheReadInputTokenCost, 1e-12)
+
+		sonnetVar := svc.GetModelPricing("claude-sonnet-5-20260901")
+		require.NotNil(t, sonnetVar)
+		require.InDelta(t, 1.6e-7, sonnetVar.CacheReadInputTokenCost, 1e-12)
+		require.InDelta(t, 2e-6, sonnetVar.InputCostPerToken, 1e-12)
+		require.InDelta(t, 1e-7, svc.GetModelPricing("claude-sonnet-5").CacheReadInputTokenCost, 1e-12)
+
+		require.False(t, logSink.ContainsMessageAtLevel("override had no effect", "warn"), "unexpected ineffective override warning")
+	})
+
+	t.Run("canonical_override_composes_with_unmaterialized_variant_patch", func(t *testing.T) {
+		dir := t.TempDir()
+		overridePath := filepath.Join(dir, "overrides.json")
+		require.NoError(t, os.WriteFile(overridePath, []byte(`{
+			"Claude-Opus-5-6": {"input_cost_per_token": 3e-6},
+			"claude-opus-5.6": {"cache_read_input_token_cost": 1.5e-7}
+		}`), 0644))
+
+		cfg := &config.Config{}
+		cfg.Pricing.OverrideFile = overridePath
+		svc := NewPricingService(cfg, nil)
+
+		remoteJSON := `{
+			"claude-opus-5-6": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 4e-6,
+				"output_cost_per_token": 2e-5,
+				"cache_read_input_token_cost": 2e-7
+			}
+		}`
+		data, _, err := svc.buildPricingData([]byte(remoteJSON))
+		require.NoError(t, err)
+		svc.pricingData = data
+
+		opusCanon := svc.GetModelPricing("claude-opus-5-6")
+		require.NotNil(t, opusCanon)
+		require.InDelta(t, 3e-6, opusCanon.InputCostPerToken, 1e-12)
+		require.InDelta(t, 2e-7, opusCanon.CacheReadInputTokenCost, 1e-12)
+
+		opusVar := svc.GetModelPricing("claude-opus-5.6")
+		require.NotNil(t, opusVar)
+		require.InDelta(t, 3e-6, opusVar.InputCostPerToken, 1e-12)
+		require.InDelta(t, 1.5e-7, opusVar.CacheReadInputTokenCost, 1e-12)
+	})
 }

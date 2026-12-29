@@ -997,14 +997,19 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 	if len(overrides) == 0 {
 		return rawData, nil
 	}
+	overrideKeys := make([]string, 0, len(overrides))
+	for name := range overrides {
+		overrideKeys = append(overrideKeys, name)
+	}
+	sort.Strings(overrideKeys)
+
 	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
 	exactOverridden := make(map[string]bool, len(overrides))
 	canonicalOverrides := make(map[string]json.RawMessage)
-	for name, patch := range overrides {
-		norm := strings.ToLower(strings.TrimSpace(name))
-		if _, locked := firstPartyLockedClaudeModels[norm]; locked {
-			canonicalOverrides[norm] = patch
-		}
+
+	// Stage 1: exact literal keys already present in rawData.
+	for _, name := range overrideKeys {
+		patch := overrides[name]
 		base, ok := rawData[name]
 		if !ok {
 			continue
@@ -1017,21 +1022,99 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 		rawData[name] = merged
 		exactOverridden[name] = true
 		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
+		norm := strings.ToLower(strings.TrimSpace(name))
+		if _, locked := firstPartyLockedClaudeModels[norm]; locked {
+			if _, exists := canonicalOverrides[norm]; !exists || name == norm {
+				canonicalOverrides[norm] = patch
+			}
+		}
 	}
+
+	// Stage 2a: non-literal canonical first-party override keys (e.g. "Claude-Sonnet-5").
+	for _, name := range overrideKeys {
+		if _, exists := rawData[name]; exists {
+			continue
+		}
+		patch := overrides[name]
+		norm := strings.ToLower(strings.TrimSpace(name))
+		if _, locked := firstPartyLockedClaudeModels[norm]; !locked {
+			continue
+		}
+		if _, valid := decodeJSONObject(patch); !valid {
+			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
+			continue
+		}
+		if _, exists := canonicalOverrides[norm]; !exists {
+			canonicalOverrides[norm] = patch
+		}
+		if base, hasNorm := rawData[norm]; hasNorm && !exactOverridden[norm] {
+			merged, valid := mergePricingOverrideEntry(base, patch)
+			if !valid {
+				continue
+			}
+			rawData[norm] = merged
+			exactOverridden[norm] = true
+			priceOverrides[norm] = tokenPriceOverridesFromPatch(patch)
+		}
+	}
+
+	// Stage 2b: non-literal first-party variant keys (e.g. "claude-opus-5.6", "claude-sonnet-5-20260901").
+	// Stage 1 and Stage 2a have already applied canonical overrides to rawData[canon], so
+	// materialized variants automatically inherit canonical overrides on unpatched fields.
+	for _, name := range overrideKeys {
+		if exactOverridden[name] {
+			continue
+		}
+		patch := overrides[name]
+		norm := strings.ToLower(strings.TrimSpace(name))
+		if _, isCanon := firstPartyLockedClaudeModels[norm]; isCanon {
+			continue
+		}
+		canon, locked := canonicalProtectedFirstPartyClaudeModel(norm)
+		if !locked || norm != claude.StripLongContextSuffix(norm) {
+			continue
+		}
+		if base, hasNorm := rawData[norm]; hasNorm && !exactOverridden[norm] {
+			merged, valid := mergePricingOverrideEntry(base, patch)
+			if !valid {
+				logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
+				continue
+			}
+			rawData[norm] = merged
+			exactOverridden[norm] = true
+			priceOverrides[norm] = tokenPriceOverridesFromPatch(patch)
+		} else if base, hasCanon := rawData[canon]; hasCanon {
+			merged, valid := mergePricingOverrideEntry(base, patch)
+			if !valid {
+				logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
+				continue
+			}
+			rawData[norm] = merged
+			exactOverridden[norm] = true
+			priceOverrides[norm] = tokenPriceOverridesFromPatch(patch)
+		}
+	}
+
+	// Stage 3: cascade canonical overrides to all remaining materialized first-party entries.
 	if len(canonicalOverrides) > 0 {
-		for rawKey, base := range rawData {
+		rawKeys := make([]string, 0, len(rawData))
+		for rawKey := range rawData {
+			rawKeys = append(rawKeys, rawKey)
+		}
+		sort.Strings(rawKeys)
+		for _, rawKey := range rawKeys {
 			if exactOverridden[rawKey] {
 				continue
 			}
 			canon, locked := canonicalProtectedFirstPartyClaudeModel(rawKey)
-			if !locked || canon == rawKey {
+			if !locked {
 				continue
 			}
 			patch, ok := canonicalOverrides[canon]
 			if !ok {
 				continue
 			}
-			merged, valid := mergePricingOverrideEntry(base, patch)
+			merged, valid := mergePricingOverrideEntry(rawData[rawKey], patch)
 			if !valid {
 				continue
 			}
@@ -1124,9 +1207,21 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	}
 	leftover := make(map[string]json.RawMessage)
 	for name, patch := range overrides {
-		if _, ok := data[name]; !ok {
-			leftover[name] = patch
+		if _, ok := data[name]; ok {
+			continue
 		}
+		norm := strings.ToLower(strings.TrimSpace(name))
+		if _, locked := canonicalProtectedFirstPartyClaudeModel(norm); locked {
+			if _, ok := data[norm]; ok {
+				continue
+			}
+			if eff := claude.StripLongContextSuffix(norm); eff != "" {
+				if _, ok := data[eff]; ok {
+					continue
+				}
+			}
+		}
+		leftover[name] = patch
 	}
 	if len(leftover) == 0 {
 		return data

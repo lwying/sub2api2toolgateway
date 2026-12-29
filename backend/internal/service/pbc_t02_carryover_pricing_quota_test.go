@@ -238,4 +238,42 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 		// Channel card: 1000*3e-6 + 1000*4e-5 = 0.043.
 		require.InDelta(t, 0.043, usageRepo.logs[0].ActualCost, 1e-9)
 	})
+
+	t.Run("group_per_request_billing_mode_propagates_to_usage_log", func(t *testing.T) {
+		perReq := 0.075
+		group := &Group{
+			ID:       30,
+			Platform: PlatformAnthropic,
+			ModelPricing: []ChannelModelPricing{
+				{
+					Models:          []string{"claude-sonnet-5"},
+					BillingMode:     BillingModePerRequest,
+					PerRequestPrice: &perReq,
+				},
+			},
+		}
+		billingRepo := &pbcT02CaptureBillingStub{}
+		usageRepo := &pbcT02CaptureLogStub{}
+		svc := &adminServiceImpl{
+			billingService:    billing,
+			usageBillingRepo:  billingRepo,
+			usageLogRepo:      usageRepo,
+			groupRepo:         pbcT02GroupRepoStub{group: group},
+			pricingResolver:   NewModelPricingResolver(nil, billing),
+			carryoverAttrRepo: pbcT02AttrStub{attr: &ToolGatewayCarryoverAttribution{UserID: 10, APIKeyID: 20, GroupID: 30, BillingType: BillingTypeBalance, GroupRateMultiplier: 1.0, AccountRateMultiplier: 1.0}},
+		}
+		receipt := CarryoverSettlementReceipt{
+			CarryoverID:  "agw-carry:cell-01:perreq:1",
+			SessionID:    "sess-pr",
+			Model:        "claude-sonnet-5",
+			InputTokens:  1000,
+			OutputTokens: 1000,
+			ObservedAt:   time.Now().UTC().Format(time.RFC3339),
+		}
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+		require.Len(t, usageRepo.logs, 1)
+		require.InDelta(t, 0.075, usageRepo.logs[0].ActualCost, 1e-9)
+		require.NotNil(t, usageRepo.logs[0].BillingMode)
+		require.Equal(t, string(BillingModePerRequest), *usageRepo.logs[0].BillingMode)
+	})
 }
