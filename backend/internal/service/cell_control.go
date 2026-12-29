@@ -29,6 +29,12 @@ func (a *Account) hasCellControl() bool {
 	return a.IsToolGateway() && a.GetCredential("control_base_url") != "" && a.GetCredential("node_control_token") != ""
 }
 
+// HasCellControl reports whether this ToolGateway account has both control_base_url
+// and node_control_token configured without exposing either credential value.
+func (a *Account) HasCellControl() bool {
+	return a.hasCellControl()
+}
+
 func (s *adminServiceImpl) RefreshCellUsage(ctx context.Context, id int64, force bool) (map[string]any, bool, error) {
 	if s == nil || s.cellGateway == nil {
 		return nil, false, infraerrors.New(http.StatusServiceUnavailable, "CELL_CONTROL_UNAVAILABLE", "Cell control is unavailable")

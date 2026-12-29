@@ -260,4 +260,87 @@ describe('CellFleetControlDrawer', () => {
     expect(wrapper.get('[data-testid="btn-recover"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="btn-recover-reset"]').text()).toContain('clearBreakerOnly')
   })
+
+  it('preserves has_control/config_generation/capabilities on catch fallback and blocks writes', async () => {
+    getHealth.mockRejectedValue(new Error('network_timeout'))
+
+    const wrapper = mount(CellFleetControlDrawer, {
+      props: { show: false, account: makeAccount(1, { has_control: false, node_control_capabilities: ['health-detail'], extra: { tool_gateway_mode: true, cell_id: 'cell-01', config_generation: 7 } }) },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Gen 7')
+    expect(wrapper.get('[data-testid="btn-reconcile"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="btn-recover-reset"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('rotates stopForm operation_id after a successful stop-run', async () => {
+    getHealth.mockResolvedValue(
+      liveDetail({
+        active_run_count: 1,
+        active_run_targets: [
+          {
+            scope: { tenant: 't-us', runtime: 'rt-1', session: 'sess-1' },
+            owner: 'own-1',
+            incarnation: 'inc-1',
+            run: 'run-abc',
+            fence: 5,
+            generation: 'gen-xyz',
+            emitted_calls: 1,
+            approval_wait_ms: 120_000,
+          },
+        ],
+      })
+    )
+    stopRun.mockResolvedValue({ stopped: true, operation_id: 'stop-ok' })
+
+    const wrapper = mount(CellFleetControlDrawer, {
+      props: { show: false, account: makeAccount(1) },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="fill-stop-run-0"]').trigger('click')
+    await wrapper.get('[data-testid="btn-stop-run"]').trigger('click')
+    await flushPromises()
+    const firstOpId = stopRun.mock.calls[0][1].operation_id
+
+    await wrapper.get('[data-testid="btn-stop-run"]').trigger('click')
+    await flushPromises()
+    const secondOpId = stopRun.mock.calls[1][1].operation_id
+    expect(secondOpId).not.toBe(firstOpId)
+    expect(secondOpId).toMatch(/^stop-/)
+  })
+
+  it('clears auto_ledger_reset_allow_forced when L3 auto ledger reset is toggled off', async () => {
+    getHealth.mockResolvedValue(
+      liveDetail({
+        effective_self_heal_policy: {
+          source: 'override',
+          policy: {
+            ...liveDetail().effective_self_heal_policy!.policy,
+            auto_ledger_reset_enabled: true,
+            auto_ledger_reset_allow_forced: true,
+          },
+        },
+      })
+    )
+    setPolicy.mockResolvedValue({ source: 'override', policy: liveDetail().effective_self_heal_policy!.policy })
+
+    const wrapper = mount(CellFleetControlDrawer, {
+      props: { show: false, account: makeAccount(1) },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="policy-allow-forced"]').element as HTMLInputElement).checked).toBe(true)
+    await wrapper.get('[data-testid="policy-auto-ledger-reset"]').setValue(false)
+    await flushPromises()
+    expect((wrapper.get('[data-testid="policy-allow-forced"]').element as HTMLInputElement).checked).toBe(false)
+
+    await wrapper.get('[data-testid="btn-save-policy"]').trigger('click')
+    await flushPromises()
+    expect(setPolicy.mock.calls[0][1].auto_ledger_reset_allow_forced).toBe(false)
+  })
 })

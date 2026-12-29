@@ -11,7 +11,7 @@ func CellSafeCode(value string) string {
 }
 
 func (c ToolGatewaySyncCellInput) toCellGateway() cellgateway.NodeSyncCellInput {
-	return cellgateway.NodeSyncCellInput{
+	out := cellgateway.NodeSyncCellInput{
 		ConfigGeneration:         c.ConfigGeneration,
 		AccountBindingGeneration: c.AccountBindingGeneration,
 		Revision:                 c.Revision,
@@ -43,21 +43,10 @@ func (c ToolGatewaySyncCellInput) toCellGateway() cellgateway.NodeSyncCellInput 
 		MainOnly:                 c.MainOnly,
 		StickyOnlyEnterPercent:   c.StickyOnlyEnterPercent,
 		StickyOnlyExitPercent:    c.StickyOnlyExitPercent,
-		AllRolesRunning:          c.AllRolesRunning,
-		NeedsRecover:             c.NeedsRecover,
-		ReadinessLatch:           c.ReadinessLatch,
-		RunsUnknown:              c.RunsUnknown,
-		UnreconciledCount:        c.UnreconciledCount,
-		SafeReconcilableCount:    c.SafeReconcilableCount,
-		ActiveRunCount:           c.ActiveRunCount,
-		MaxApprovalWaitMS:        c.MaxApprovalWaitMS,
-		AutoHealState:            c.AutoHealState,
-		AutoHealAttempts:         c.AutoHealAttempts,
-		LastAutoHealAt:           c.LastAutoHealAt,
-		LastAutoHealError:        c.LastAutoHealError,
-		NodeControlCapabilities:  append([]string(nil), c.NodeControlCapabilities...),
 		CarryoverReceipts:        append([]cellgateway.CarryoverSettlementReceipt(nil), c.CarryoverReceipts...),
 	}
+	out.SetHealthTelemetry(c.CellHealthTelemetry)
+	return out
 }
 
 func (c ToolGatewaySyncCellInput) Projection() map[string]any {

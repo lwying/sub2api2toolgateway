@@ -72,6 +72,9 @@ func SanitizeControlPayload(raw map[string]any) map[string]any {
 	return out
 }
 
+// maxStopRunFence mirrors agent-cli internal/store.MaxFence (2^53 - 1).
+const maxStopRunFence int64 = 9007199254740991
+
 func validStrictStopToken(raw string) bool {
 	if raw == "" || len(raw) > 256 || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "*?[]\\") {
 		return false
@@ -114,7 +117,7 @@ func ValidateCellStopRunPayload(body map[string]any) error {
 	var fence int64
 	switch f := body["fence"].(type) {
 	case float64:
-		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f <= 0 {
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f <= 0 || f > float64(maxStopRunFence) {
 			return infraerrors.BadRequest("INVALID_STOP_REQUEST", "stop-run fence must be a positive integer")
 		}
 		fence = int64(f)
@@ -123,8 +126,8 @@ func ValidateCellStopRunPayload(body map[string]any) error {
 	case int:
 		fence = int64(f)
 	}
-	if fence <= 0 {
-		return infraerrors.BadRequest("INVALID_STOP_REQUEST", "stop-run fence must be > 0")
+	if fence <= 0 || fence > maxStopRunFence {
+		return infraerrors.BadRequest("INVALID_STOP_REQUEST", "stop-run fence must be between 1 and 9007199254740991")
 	}
 	return nil
 }
@@ -296,7 +299,7 @@ func normalizeHealthDetailSelfHeal(payload map[string]any) {
 		}
 		if _, exists := payload["last_auto_heal_error"]; !exists {
 			if errStr, ok := sh["last_auto_heal_error"].(string); ok {
-				payload["last_auto_heal_error"] = SanitizeTelemetryString(errStr)
+				payload["last_auto_heal_error"] = errStr
 			}
 		}
 	}

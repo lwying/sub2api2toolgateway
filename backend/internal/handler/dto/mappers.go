@@ -1108,6 +1108,7 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 		nodeSched = false
 	}
 	return &CellAccountProjection{
+		HasControl:              a.HasCellControl(),
 		NodeSchedulable:         nodeSched,
 		NodeReason:              nodeReason,
 		CellAuthMode:            service.CellSafeCode(a.GetExtraString("auth_mode")),

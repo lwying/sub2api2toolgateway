@@ -213,6 +213,7 @@ type AdminGroup struct {
 }
 
 type CellAccountProjection struct {
+	HasControl              bool           `json:"has_control"`
 	NodeSchedulable         bool           `json:"node_schedulable"`
 	CellAdmitted            bool           `json:"cell_admitted"`
 	NodeReason              string         `json:"node_reason,omitempty"`

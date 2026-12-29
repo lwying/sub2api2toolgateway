@@ -58,11 +58,56 @@ export function defaultSelfHealPolicy(): Required<SelfHealPolicy> {
   }
 }
 
+export function defaultBatchSelfHealPolicy(): SelfHealPolicy {
+  const defaults = defaultSelfHealPolicy()
+  return {
+    auto_reconcile_enabled: defaults.auto_reconcile_enabled,
+    auto_recover_enabled: defaults.auto_recover_enabled,
+    auto_ledger_reset_enabled: defaults.auto_ledger_reset_enabled,
+    auto_ledger_reset_allow_forced: defaults.auto_ledger_reset_allow_forced,
+    auto_reclaim_rate_limited_orphans_enabled: defaults.auto_reclaim_rate_limited_orphans_enabled,
+    rate_limited_orphan_subagent_grace_seconds: defaults.rate_limited_orphan_subagent_grace_seconds,
+    rate_limited_orphan_main_grace_seconds: defaults.rate_limited_orphan_main_grace_seconds,
+    egress_challenge_recovery: defaults.egress_challenge_recovery,
+  }
+}
+
+export function normalizeSelfHealPolicyDraft(pol?: SelfHealPolicy | null): Required<SelfHealPolicy> {
+  const defaults = defaultSelfHealPolicy()
+  if (!pol) return defaults
+  const autoLedgerResetEnabled = pol.auto_ledger_reset_enabled ?? defaults.auto_ledger_reset_enabled
+  const backoff =
+    Array.isArray(pol.backoff_seconds) && pol.backoff_seconds.length > 0
+      ? [...pol.backoff_seconds]
+      : [...defaults.backoff_seconds]
+  return {
+    auto_reconcile_enabled: pol.auto_reconcile_enabled ?? defaults.auto_reconcile_enabled,
+    auto_recover_enabled: pol.auto_recover_enabled ?? defaults.auto_recover_enabled,
+    auto_ledger_reset_enabled: autoLedgerResetEnabled,
+    auto_ledger_reset_allow_forced: autoLedgerResetEnabled
+      ? (pol.auto_ledger_reset_allow_forced ?? defaults.auto_ledger_reset_allow_forced)
+      : false,
+    auto_reclaim_rate_limited_orphans_enabled:
+      pol.auto_reclaim_rate_limited_orphans_enabled ?? defaults.auto_reclaim_rate_limited_orphans_enabled,
+    rate_limited_orphan_subagent_grace_seconds:
+      pol.rate_limited_orphan_subagent_grace_seconds ?? defaults.rate_limited_orphan_subagent_grace_seconds,
+    rate_limited_orphan_main_grace_seconds:
+      pol.rate_limited_orphan_main_grace_seconds ?? defaults.rate_limited_orphan_main_grace_seconds,
+    idle_quiet_window_seconds: pol.idle_quiet_window_seconds ?? defaults.idle_quiet_window_seconds,
+    max_recover_attempts: pol.max_recover_attempts ?? defaults.max_recover_attempts,
+    window_seconds: pol.window_seconds ?? defaults.window_seconds,
+    backoff_seconds: backoff,
+    egress_challenge_recovery: pol.egress_challenge_recovery ?? defaults.egress_challenge_recovery,
+  }
+}
+
 export function buildHealthDetailFallback(
   account: {
     cell_id?: string
     observed_at?: string
     has_control?: boolean
+    config_generation?: number
+    node_control_capabilities?: string[]
     node_reason?: string
     all_roles_running?: boolean
     needs_recover?: boolean
@@ -85,6 +130,8 @@ export function buildHealthDetailFallback(
   return {
     source: 'snapshot_fallback',
     has_control: account.has_control,
+    config_generation: account.config_generation,
+    node_control_capabilities: account.node_control_capabilities,
     fallback_reason: fallbackReason ? sanitizeDisplayMessage(fallbackReason) : undefined,
     cell_id: account.cell_id,
     observed_at: account.observed_at,
@@ -104,8 +151,14 @@ export function buildHealthDetailFallback(
   }
 }
 
+const utf8Encoder = new TextEncoder()
+
+function utf8ByteLength(val: string): number {
+  return utf8Encoder.encode(val).length
+}
+
 function isStrictToken(val: unknown): val is string {
-  if (typeof val !== 'string' || val.length === 0 || val.length > 256) return false
+  if (typeof val !== 'string' || val.length === 0 || utf8ByteLength(val) > 256) return false
   if (val.trim() !== val || /[\s*?[\]\\]/.test(val)) return false
   for (let i = 0; i < val.length; i++) {
     const code = val.charCodeAt(i)
@@ -115,18 +168,24 @@ function isStrictToken(val: unknown): val is string {
 }
 
 export function validateStopRunForm(form: StopRunPayload): string | null {
-  if (!isStrictToken(form.scope.tenant)) return 'tenant is required and cannot contain spaces or *?[]\\'
-  if (!isStrictToken(form.scope.runtime)) return 'runtime is required and cannot contain spaces or *?[]\\'
-  if (!isStrictToken(form.scope.session)) return 'session is required and cannot contain spaces or *?[]\\'
-  if (form.scope.agent && !isStrictToken(form.scope.agent)) return 'agent cannot contain spaces or *?[]\\'
-  if (form.scope.branch && !isStrictToken(form.scope.branch)) return 'branch cannot contain spaces or *?[]\\'
-  if (!isStrictToken(form.owner)) return 'owner is required and cannot contain spaces or *?[]\\'
-  if (!isStrictToken(form.incarnation)) return 'incarnation is required and cannot contain spaces or *?[]\\'
-  if (!isStrictToken(form.run)) return 'run is required and cannot contain spaces or *?[]\\'
-  if (!Number.isInteger(form.fence) || form.fence <= 0) return 'fence must be a positive integer'
-  if (!isStrictToken(form.generation)) return 'generation is required and cannot contain spaces or *?[]\\'
-  if (!isStrictToken(form.operation_id)) return 'operation_id is required and cannot contain spaces or *?[]\\'
-  return null
+  const requireToken = (field: string, val: unknown): string | null =>
+    isStrictToken(val) ? null : `${field} is required and cannot contain spaces or *?[]\\`
+  const optionalToken = (field: string, val: unknown): string | null =>
+    val && !isStrictToken(val) ? `${field} cannot contain spaces or *?[]\\` : null
+
+  return (
+    requireToken('tenant', form.scope.tenant) ||
+    requireToken('runtime', form.scope.runtime) ||
+    requireToken('session', form.scope.session) ||
+    optionalToken('agent', form.scope.agent) ||
+    optionalToken('branch', form.scope.branch) ||
+    requireToken('owner', form.owner) ||
+    requireToken('incarnation', form.incarnation) ||
+    requireToken('run', form.run) ||
+    (!Number.isSafeInteger(form.fence) || form.fence <= 0 ? 'fence must be a positive integer' : null) ||
+    requireToken('generation', form.generation) ||
+    requireToken('operation_id', form.operation_id)
+  )
 }
 
 export function validateSelfHealPolicyPatch(patch: SelfHealPolicy): string | null {
@@ -223,7 +282,9 @@ export function extractSelfHealPolicyPayload(
     auto_reconcile_enabled: draft.auto_reconcile_enabled,
     auto_recover_enabled: draft.auto_recover_enabled,
     auto_ledger_reset_enabled: draft.auto_ledger_reset_enabled,
-    auto_ledger_reset_allow_forced: draft.auto_ledger_reset_allow_forced,
+    auto_ledger_reset_allow_forced: draft.auto_ledger_reset_enabled
+      ? Boolean(draft.auto_ledger_reset_allow_forced)
+      : false,
     auto_reclaim_rate_limited_orphans_enabled: draft.auto_reclaim_rate_limited_orphans_enabled,
     rate_limited_orphan_subagent_grace_seconds: draft.rate_limited_orphan_subagent_grace_seconds,
     rate_limited_orphan_main_grace_seconds: draft.rate_limited_orphan_main_grace_seconds,

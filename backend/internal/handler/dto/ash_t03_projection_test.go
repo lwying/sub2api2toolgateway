@@ -54,4 +54,24 @@ func TestASHT03LiteListAndDetailCarrySanitizedSelfHealTelemetry(t *testing.T) {
 	if _, rawDup := list.Extra["auto_heal_state"]; rawDup {
 		t.Fatal("raw auto_heal_state was not filtered by redactCellAccountExtra")
 	}
+	if list.HasControl {
+		t.Fatal("HasControl = true without control credentials, want false")
+	}
+
+	accWithControl := *acc
+	accWithControl.Credentials = map[string]any{
+		"control_base_url":   "https://node.example.test",
+		"node_control_token": "ctrl-secret-123456",
+	}
+	fullWithCtrl := AccountFromService(&accWithControl)
+	listWithCtrl := AccountListItemFromAccount(fullWithCtrl)
+	if !fullWithCtrl.HasControl || !listWithCtrl.HasControl {
+		t.Fatalf("HasControl = full:%v list:%v, want true/true", fullWithCtrl.HasControl, listWithCtrl.HasControl)
+	}
+	if _, leaked := listWithCtrl.Extra["control_base_url"]; leaked {
+		t.Fatal("control_base_url leaked into extra")
+	}
+	if _, leaked := listWithCtrl.Extra["node_control_token"]; leaked {
+		t.Fatal("node_control_token leaked into extra")
+	}
 }

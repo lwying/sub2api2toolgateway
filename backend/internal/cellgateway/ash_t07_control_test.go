@@ -404,6 +404,8 @@ func TestASHT07ValidateStopRunRejectsFractionalFenceAndSpecialChars(t *testing.T
 		mutate func(map[string]any)
 	}{
 		{"fractional_fence", func(m map[string]any) { m["fence"] = 1.5 }},
+		{"float_fence_exceeds_max_int64", func(m map[string]any) { m["fence"] = float64(1e20) }},
+		{"int64_fence_exceeds_max_safe", func(m map[string]any) { m["fence"] = int64(9007199254740992) }},
 		{"space_in_runtime", func(m map[string]any) { m["scope"].(map[string]any)["runtime"] = "rt 1" }},
 		{"question_mark_in_runtime", func(m map[string]any) { m["scope"].(map[string]any)["runtime"] = "rt?" }},
 		{"brackets_in_session", func(m map[string]any) { m["scope"].(map[string]any)["session"] = "s[1]" }},
@@ -417,6 +419,9 @@ func TestASHT07ValidateStopRunRejectsFractionalFenceAndSpecialChars(t *testing.T
 			require.Error(t, ValidateCellStopRunPayload(body))
 		})
 	}
+	okMax := base()
+	okMax["fence"] = float64(9007199254740991)
+	require.NoError(t, ValidateCellStopRunPayload(okMax))
 }
 
 func TestASHT07FleetWriteActionsProjectConfirmedStateWithoutPrematureSchedulable(t *testing.T) {

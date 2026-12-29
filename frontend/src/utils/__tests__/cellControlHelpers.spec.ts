@@ -169,11 +169,56 @@ describe('cellControlHelpers', () => {
 
   it('infers circuit_open from node_reason and attaches fallback_reason', () => {
     const fb = buildHealthDetailFallback(
-      { cell_id: 'cell-01', node_reason: 'auto_heal_circuit_open', has_control: true },
+      {
+        cell_id: 'cell-01',
+        node_reason: 'auto_heal_circuit_open',
+        has_control: true,
+        config_generation: 7,
+        node_control_capabilities: ['health-detail', 'recover'],
+      },
       'cell_not_found'
     )
     expect(fb.auto_heal_state).toBe('circuit_open')
     expect(fb.fallback_reason).toBe('cell_not_found')
     expect(fb.has_control).toBe(true)
+    expect(fb.config_generation).toBe(7)
+    expect(fb.node_control_capabilities).toEqual(['health-detail', 'recover'])
+  })
+
+  it('rejects multi-byte UTF-8 stop-run tokens over 256 bytes and unsafe fences', () => {
+    const valid = {
+      scope: { tenant: 't1', runtime: 'rt1', session: 's1' },
+      owner: 'o1',
+      incarnation: 'i1',
+      run: 'r1',
+      fence: 1,
+      generation: 'gen-1',
+      operation_id: 'op-1',
+    }
+    expect('测'.repeat(90).length).toBeLessThanOrEqual(256)
+    expect(validateStopRunForm({ ...valid, scope: { ...valid.scope, runtime: '测'.repeat(90) } })).not.toBeNull()
+    expect(validateStopRunForm({ ...valid, fence: Number.MAX_SAFE_INTEGER + 1 })).not.toBeNull()
+    expect(validateStopRunForm({ ...valid, fence: Number.MAX_SAFE_INTEGER })).toBeNull()
+  })
+
+  it('forces auto_ledger_reset_allow_forced to false when auto_ledger_reset_enabled is false', () => {
+    const res = extractSelfHealPolicyPayload(
+      {
+        auto_reconcile_enabled: true,
+        auto_recover_enabled: true,
+        auto_ledger_reset_enabled: false,
+        auto_ledger_reset_allow_forced: true,
+        auto_reclaim_rate_limited_orphans_enabled: true,
+        rate_limited_orphan_subagent_grace_seconds: 180,
+        rate_limited_orphan_main_grace_seconds: 600,
+        idle_quiet_window_seconds: 600,
+        max_recover_attempts: 3,
+        window_seconds: 900,
+        egress_challenge_recovery: 'strict_generation',
+      },
+      '15, 45, 120'
+    )
+    expect(res.error).toBeNull()
+    expect(res.payload?.auto_ledger_reset_allow_forced).toBe(false)
   })
 })

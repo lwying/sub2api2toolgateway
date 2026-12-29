@@ -159,150 +159,33 @@
           </button>
         </div>
 
-        <details class="rounded border border-gray-200 p-3 text-xs dark:border-dark-600">
-          <summary class="cursor-pointer font-medium">
-            {{ t('admin.accounts.toolGatewayCell.fleetControl.stopRun') }}
-          </summary>
-          <div class="mt-2 space-y-2">
-            <div v-if="detail.active_run_targets && detail.active_run_targets.length > 0" class="space-y-1.5">
-              <div
-                v-for="(target, idx) in detail.active_run_targets"
-                :key="`${target.run}-${target.fence}-${idx}`"
-                class="flex flex-wrap items-center justify-between gap-2 rounded bg-gray-50 p-2 text-[11px] dark:bg-dark-700/50"
-              >
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <div class="truncate font-mono">{{ target.scope.session }} · {{ target.run }}</div>
-                  <div class="text-gray-500 dark:text-gray-400">
-                    fence={{ target.fence }} · wait={{ formatDurationMs(target.approval_wait_ms) }}
-                    <span v-if="target.scope.agent"> · agent={{ target.scope.agent }}</span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  :data-testid="`fill-stop-run-${idx}`"
-                  :disabled="busy || writesBlocked"
-                  @click="fillStopTarget(target)"
-                >
-                  {{ t('admin.accounts.toolGatewayCell.fleetControl.stopRunFill') }}
-                </button>
-              </div>
-            </div>
-            <p v-else class="text-[11px] text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.toolGatewayCell.fleetControl.stopRunNoTargets') }}
-            </p>
-            <div class="grid grid-cols-2 gap-2">
-              <input v-model="stopForm.scope.tenant" class="input input-sm" placeholder="tenant" />
-              <input v-model="stopForm.scope.runtime" class="input input-sm" placeholder="runtime" />
-              <input v-model="stopForm.scope.session" class="input input-sm" placeholder="session" />
-              <input v-model="stopForm.scope.agent" class="input input-sm" placeholder="agent (optional)" />
-              <input v-model="stopForm.scope.branch" class="input input-sm" placeholder="branch (optional)" />
-              <input v-model="stopForm.owner" class="input input-sm" placeholder="owner" />
-              <input v-model="stopForm.incarnation" class="input input-sm" placeholder="incarnation" />
-              <input v-model="stopForm.run" class="input input-sm" placeholder="run" />
-              <input v-model.number="stopForm.fence" type="number" min="1" class="input input-sm" placeholder="fence" />
-              <input v-model="stopForm.generation" class="input input-sm" placeholder="generation" />
-              <input v-model="stopForm.operation_id" class="input input-sm" placeholder="operation_id" />
-            </div>
-            <button
-              class="btn btn-danger btn-sm"
-              data-testid="btn-stop-run"
-              :disabled="busy || writesBlocked"
-              @click="runStop"
-            >
-              {{ t('admin.accounts.toolGatewayCell.fleetControl.stopRunSubmit') }}
-            </button>
-          </div>
-        </details>
+        <CellStopRunSection
+          :targets="detail.active_run_targets"
+          :busy="busy"
+          :writes-blocked="writesBlocked"
+          :reset-key="formResetKey"
+          :success-seq="stopSuccessSeq"
+          @submit="runStop"
+          @validation-error="errorMsg = $event"
+        />
 
-        <div class="space-y-2 rounded border border-gray-200 p-3 text-xs dark:border-dark-600">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2 font-medium">
-              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyTitle') }}</span>
-              <span
-                v-if="hasLivePolicy"
-                class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                :class="policySource === 'override' ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' : 'bg-gray-100 text-gray-600 dark:bg-dark-600 dark:text-gray-300'"
-              >
-                {{ policySource === 'override' ? t('admin.accounts.toolGatewayCell.fleetControl.policySourceOverride') : t('admin.accounts.toolGatewayCell.fleetControl.policySourceDefault') }}
-              </span>
-            </div>
-            <button
-              v-if="hasLivePolicy && policySource === 'override'"
-              type="button"
-              class="btn btn-secondary btn-sm"
-              data-testid="btn-reset-policy-default"
-              :disabled="busy"
-              @click="resetPolicyToDefault"
-            >
-              {{ t('admin.accounts.toolGatewayCell.fleetControl.policyResetDefault') }}
-            </button>
-          </div>
-
-          <p
-            v-if="!hasLivePolicy"
-            data-testid="policy-unavailable"
-            class="rounded bg-gray-50 p-2 text-xs text-gray-600 dark:bg-dark-700/50 dark:text-gray-300"
-          >
-            {{ t('admin.accounts.toolGatewayCell.fleetControl.policyUnavailableOffline') }}
-          </p>
-
-          <div v-else data-testid="policy-editor" class="space-y-2">
-            <label class="flex items-center gap-2"><input v-model="policyDraft.auto_reconcile_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReconcile') }}</label>
-            <label class="flex items-center gap-2"><input v-model="policyDraft.auto_recover_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoRecover') }}</label>
-            <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_enabled" data-testid="policy-auto-ledger-reset" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerReset') }}</label>
-            <label class="flex items-center gap-2"><input v-model="policyDraft.auto_ledger_reset_allow_forced" data-testid="policy-allow-forced" type="checkbox" :disabled="!policyDraft.auto_ledger_reset_enabled" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoLedgerResetAllowForced') }}</label>
-            <label class="flex items-center gap-2"><input v-model="policyDraft.auto_reclaim_rate_limited_orphans_enabled" type="checkbox" /> {{ t('admin.accounts.toolGatewayCell.fleetControl.policyAutoReclaimOrphans') }}</label>
-            <div class="grid grid-cols-2 gap-2">
-              <label class="space-y-1">
-                <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanSubagentGrace') }}</span>
-                <input v-model.number="policyDraft.rate_limited_orphan_subagent_grace_seconds" type="number" min="60" max="3600" :disabled="!policyDraft.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
-              </label>
-              <label class="space-y-1">
-                <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanMainGrace') }}</span>
-                <input v-model.number="policyDraft.rate_limited_orphan_main_grace_seconds" type="number" min="60" max="7200" :disabled="!policyDraft.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
-              </label>
-              <label class="space-y-1">
-                <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyQuietWindow') }}</span>
-                <input v-model.number="policyDraft.idle_quiet_window_seconds" type="number" min="60" max="86400" class="input input-sm w-full" />
-              </label>
-              <label class="space-y-1">
-                <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyMaxAttempts') }}</span>
-                <input v-model.number="policyDraft.max_recover_attempts" type="number" min="1" max="10" class="input input-sm w-full" />
-              </label>
-              <label class="space-y-1">
-                <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyWindowSeconds') }}</span>
-                <input v-model.number="policyDraft.window_seconds" type="number" min="60" max="86400" class="input input-sm w-full" />
-              </label>
-              <label class="space-y-1">
-                <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyBackoffSeconds') }}</span>
-                <input v-model="backoffText" type="text" class="input input-sm w-full" placeholder="15,45,120" />
-              </label>
-            </div>
-            <label class="block space-y-1">
-              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyEgressRecovery') }}</span>
-              <select v-model="policyDraft.egress_challenge_recovery" class="input input-sm w-full">
-                <option value="strict_generation">strict_generation</option>
-                <option value="bounded_probe">bounded_probe</option>
-              </select>
-            </label>
-            <button
-              class="btn btn-secondary btn-sm"
-              data-testid="btn-save-policy"
-              :disabled="busy"
-              @click="savePolicy"
-            >
-              {{ t('admin.accounts.toolGatewayCell.fleetControl.savePolicy') }}
-            </button>
-          </div>
-        </div>
+        <CellSelfHealPolicySection
+          :has-live-policy="hasLivePolicy"
+          :policy="detail.effective_self_heal_policy?.policy"
+          :policy-source="policySource"
+          :policy-version="policyVersion"
+          :busy="busy"
+          @save="savePolicy"
+          @reset-default="resetPolicyToDefault"
+          @validation-error="errorMsg = $event"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
 import {
@@ -312,20 +195,18 @@ import {
   resetCellLedger,
   setCellSelfHealPolicy,
   stopCellRun,
-  type ActiveRunTarget,
   type CellHealthDetail,
   type SelfHealPolicy,
   type StopRunPayload,
 } from '@/api/admin/cellControl'
 import {
   buildHealthDetailFallback,
-  defaultSelfHealPolicy,
   extractApiErrorMessage,
-  extractSelfHealPolicyPayload,
   formatDurationMs,
   sanitizeDisplayMessage,
-  validateStopRunForm,
 } from '@/utils/cellControlHelpers'
+import CellStopRunSection from './CellStopRunSection.vue'
+import CellSelfHealPolicySection from './CellSelfHealPolicySection.vue'
 
 const props = defineProps<{ show: boolean; account: Account | null }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'updated'): void }>()
@@ -340,22 +221,12 @@ const statusMsg = ref('')
 const confirmResetLedger = ref(false)
 const forceResetLedger = ref(false)
 const policySource = ref<'default' | 'override'>('default')
+const policyVersion = ref(0)
+const formResetKey = ref('')
+const stopSuccessSeq = ref(0)
 
 let loadSeq = 0
 let followUpTimer: ReturnType<typeof setTimeout> | null = null
-
-const stopForm = reactive<StopRunPayload>({
-  scope: { tenant: '', runtime: '', session: '', agent: '', branch: '' },
-  owner: '',
-  incarnation: '',
-  run: '',
-  fence: 1,
-  generation: '',
-  operation_id: '',
-})
-
-const backoffText = ref('15,45,120')
-const policyDraft = reactive<SelfHealPolicy>(defaultSelfHealPolicy())
 
 const hasLivePolicy = computed(
   () => detail.value?.source === 'live' && Boolean(detail.value.effective_self_heal_policy?.policy)
@@ -434,62 +305,15 @@ function scheduleFollowUpUpdated() {
   }, 1500)
 }
 
-function applyPolicy(pol: SelfHealPolicy, source: 'default' | 'override') {
-  const defaults = defaultSelfHealPolicy()
-  policySource.value = source
-  policyDraft.auto_reconcile_enabled = pol.auto_reconcile_enabled ?? defaults.auto_reconcile_enabled
-  policyDraft.auto_recover_enabled = pol.auto_recover_enabled ?? defaults.auto_recover_enabled
-  policyDraft.auto_ledger_reset_enabled = pol.auto_ledger_reset_enabled ?? defaults.auto_ledger_reset_enabled
-  policyDraft.auto_ledger_reset_allow_forced = pol.auto_ledger_reset_allow_forced ?? defaults.auto_ledger_reset_allow_forced
-  policyDraft.auto_reclaim_rate_limited_orphans_enabled =
-    pol.auto_reclaim_rate_limited_orphans_enabled ?? defaults.auto_reclaim_rate_limited_orphans_enabled
-  policyDraft.rate_limited_orphan_subagent_grace_seconds =
-    pol.rate_limited_orphan_subagent_grace_seconds ?? defaults.rate_limited_orphan_subagent_grace_seconds
-  policyDraft.rate_limited_orphan_main_grace_seconds =
-    pol.rate_limited_orphan_main_grace_seconds ?? defaults.rate_limited_orphan_main_grace_seconds
-  policyDraft.idle_quiet_window_seconds = pol.idle_quiet_window_seconds ?? defaults.idle_quiet_window_seconds
-  policyDraft.max_recover_attempts = pol.max_recover_attempts ?? defaults.max_recover_attempts
-  policyDraft.window_seconds = pol.window_seconds ?? defaults.window_seconds
-  policyDraft.egress_challenge_recovery = pol.egress_challenge_recovery ?? defaults.egress_challenge_recovery
-  const backoff = Array.isArray(pol.backoff_seconds) && pol.backoff_seconds.length > 0
-    ? pol.backoff_seconds
-    : defaults.backoff_seconds
-  policyDraft.backoff_seconds = [...backoff]
-  backoffText.value = backoff.join(',')
-}
-
 function resetFormState() {
   detail.value = null
   errorMsg.value = ''
   statusMsg.value = ''
   confirmResetLedger.value = false
   forceResetLedger.value = false
-  applyPolicy(defaultSelfHealPolicy(), 'default')
-  stopForm.scope.tenant = ''
-  stopForm.scope.runtime = ''
-  stopForm.scope.session = ''
-  stopForm.scope.agent = ''
-  stopForm.scope.branch = ''
-  stopForm.owner = ''
-  stopForm.incarnation = ''
-  stopForm.run = ''
-  stopForm.fence = 1
-  stopForm.generation = ''
-  stopForm.operation_id = ''
-}
-
-function fillStopTarget(target: ActiveRunTarget) {
-  stopForm.scope.tenant = target.scope.tenant
-  stopForm.scope.runtime = target.scope.runtime
-  stopForm.scope.session = target.scope.session
-  stopForm.scope.agent = target.scope.agent || ''
-  stopForm.scope.branch = target.scope.branch || ''
-  stopForm.owner = target.owner
-  stopForm.incarnation = target.incarnation
-  stopForm.run = target.run
-  stopForm.fence = target.fence
-  stopForm.generation = target.generation || ''
-  stopForm.operation_id = `stop-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  policySource.value = 'default'
+  policyVersion.value++
+  formResetKey.value = `${props.account?.id ?? 'none'}-${Date.now()}-${Math.random()}`
 }
 
 async function load(opts: { preserveStatus?: boolean } = {}) {
@@ -512,16 +336,20 @@ async function load(opts: { preserveStatus?: boolean } = {}) {
     if (seq !== loadSeq) return
     detail.value = res
     if (res.source === 'live' && res.effective_self_heal_policy?.policy) {
-      applyPolicy(res.effective_self_heal_policy.policy, res.effective_self_heal_policy.source)
+      policySource.value = res.effective_self_heal_policy.source
     } else {
-      applyPolicy(defaultSelfHealPolicy(), 'default')
+      policySource.value = 'default'
     }
+    policyVersion.value++
   } catch (err) {
     if (seq !== loadSeq) return
     detail.value = buildHealthDetailFallback(
       {
         cell_id: String(acc.extra?.cell_id ?? ''),
         observed_at: String(acc.extra?.observed_at ?? ''),
+        has_control: acc.has_control,
+        config_generation: typeof acc.extra?.config_generation === 'number' ? acc.extra.config_generation : undefined,
+        node_control_capabilities: acc.node_control_capabilities,
         node_reason: acc.node_reason,
         all_roles_running: acc.all_roles_running,
         needs_recover: acc.needs_recover,
@@ -538,7 +366,8 @@ async function load(opts: { preserveStatus?: boolean } = {}) {
       },
       extractApiErrorMessage(err, 'node_unreachable')
     )
-    applyPolicy(defaultSelfHealPolicy(), 'default')
+    policySource.value = 'default'
+    policyVersion.value++
   } finally {
     if (seq === loadSeq) {
       loading.value = false
@@ -583,93 +412,95 @@ onBeforeUnmount(() => {
 
 const fallbackFailMsg = () => t('admin.accounts.toolGatewayCell.fleetControl.actionFailed')
 
-async function runReconcile() {
-  if (!props.account || writesBlocked.value) return
-  busy.value = true; errorMsg.value = ''; statusMsg.value = ''
+async function runControlAction(
+  work: (accountId: number) => Promise<string>,
+  opts: { notifyParent?: boolean; requireLivePolicy?: boolean } = {}
+) {
+  const acc = props.account
+  if (!acc) return
+  if (opts.requireLivePolicy ? !hasLivePolicy.value : writesBlocked.value) return
+  busy.value = true
+  errorMsg.value = ''
+  statusMsg.value = ''
   try {
-    const res = await reconcileCellHistory(props.account.id)
-    const rec = typeof res?.reconciled_count === 'number' ? res.reconciled_count : 0
-    const skip = typeof res?.skipped_count === 'number' ? res.skipped_count : 0
-    statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.reconcileSuccess', { reconciled: rec, skipped: skip })
-    emit('updated')
-    scheduleFollowUpUpdated()
+    statusMsg.value = await work(acc.id)
+    if (opts.notifyParent) {
+      emit('updated')
+      scheduleFollowUpUpdated()
+    }
     await load({ preserveStatus: true })
   } catch (err) {
     errorMsg.value = extractApiErrorMessage(err, fallbackFailMsg())
-  } finally { busy.value = false }
+  } finally {
+    busy.value = false
+  }
 }
 
-async function runRecover(resetBreaker: boolean) {
-  if (!props.account || writesBlocked.value) return
-  busy.value = true; errorMsg.value = ''; statusMsg.value = ''
-  try {
-    const res = await recoverCell(props.account.id, { reset_breaker: resetBreaker }, `rec-${Date.now()}`)
-    const gen = res?.config_generation ?? detail.value?.config_generation ?? '-'
-    statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.recoverSuccess', { generation: gen })
-    emit('updated')
-    scheduleFollowUpUpdated()
-    await load({ preserveStatus: true })
-  } catch (err) {
-    errorMsg.value = extractApiErrorMessage(err, fallbackFailMsg())
-  } finally { busy.value = false }
+function runReconcile() {
+  return runControlAction(
+    async (accountId) => {
+      const res = await reconcileCellHistory(accountId)
+      const rec = typeof res?.reconciled_count === 'number' ? res.reconciled_count : 0
+      const skip = typeof res?.skipped_count === 'number' ? res.skipped_count : 0
+      return t('admin.accounts.toolGatewayCell.fleetControl.reconcileSuccess', { reconciled: rec, skipped: skip })
+    },
+    { notifyParent: true }
+  )
 }
 
-async function runResetLedger() {
-  if (!props.account || writesBlocked.value || !confirmResetLedger.value) return
-  busy.value = true; errorMsg.value = ''; statusMsg.value = ''
-  try {
-    const res = await resetCellLedger(props.account.id, { force: forceResetLedger.value }, `rst-${Date.now()}`)
-    const gen = res?.config_generation ?? detail.value?.config_generation ?? '-'
-    statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.resetLedgerSuccess', { generation: gen })
-    confirmResetLedger.value = false
-    emit('updated')
-    scheduleFollowUpUpdated()
-    await load({ preserveStatus: true })
-  } catch (err) {
-    errorMsg.value = extractApiErrorMessage(err, fallbackFailMsg())
-  } finally { busy.value = false }
+function runRecover(resetBreaker: boolean) {
+  return runControlAction(
+    async (accountId) => {
+      const res = await recoverCell(accountId, { reset_breaker: resetBreaker }, `rec-${Date.now()}`)
+      const gen = res?.config_generation ?? detail.value?.config_generation ?? '-'
+      return t('admin.accounts.toolGatewayCell.fleetControl.recoverSuccess', { generation: gen })
+    },
+    { notifyParent: true }
+  )
 }
 
-async function runStop() {
-  if (!props.account || writesBlocked.value) return
-  const vErr = validateStopRunForm(stopForm)
-  if (vErr) { errorMsg.value = vErr; return }
-  busy.value = true; errorMsg.value = ''; statusMsg.value = ''
-  try {
-    const res = await stopCellRun(props.account.id, stopForm)
-    const opId = res?.operation_id || stopForm.operation_id
-    statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.stopRunSuccess', { operationId: opId })
-    emit('updated')
-    scheduleFollowUpUpdated()
-    await load({ preserveStatus: true })
-  } catch (err) {
-    errorMsg.value = extractApiErrorMessage(err, fallbackFailMsg())
-  } finally { busy.value = false }
+function runResetLedger() {
+  if (!confirmResetLedger.value) return
+  return runControlAction(
+    async (accountId) => {
+      const res = await resetCellLedger(accountId, { force: forceResetLedger.value }, `rst-${Date.now()}`)
+      const gen = res?.config_generation ?? detail.value?.config_generation ?? '-'
+      confirmResetLedger.value = false
+      return t('admin.accounts.toolGatewayCell.fleetControl.resetLedgerSuccess', { generation: gen })
+    },
+    { notifyParent: true }
+  )
 }
 
-async function savePolicy() {
-  if (!props.account || !hasLivePolicy.value) return
-  const { payload, error } = extractSelfHealPolicyPayload(policyDraft, backoffText.value)
-  if (error || !payload) { errorMsg.value = error || fallbackFailMsg(); return }
-  busy.value = true; errorMsg.value = ''; statusMsg.value = ''
-  try {
-    await setCellSelfHealPolicy(props.account.id, payload)
-    statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.policySaved')
-    await load({ preserveStatus: true })
-  } catch (err) {
-    errorMsg.value = extractApiErrorMessage(err, fallbackFailMsg())
-  } finally { busy.value = false }
+function runStop(payload: StopRunPayload) {
+  return runControlAction(
+    async (accountId) => {
+      const res = await stopCellRun(accountId, payload)
+      const opId = res?.operation_id || payload.operation_id
+      stopSuccessSeq.value++
+      return t('admin.accounts.toolGatewayCell.fleetControl.stopRunSuccess', { operationId: opId })
+    },
+    { notifyParent: true }
+  )
 }
 
-async function resetPolicyToDefault() {
-  if (!props.account || !hasLivePolicy.value) return
-  busy.value = true; errorMsg.value = ''; statusMsg.value = ''
-  try {
-    await setCellSelfHealPolicy(props.account.id, { clear_override: true })
-    statusMsg.value = t('admin.accounts.toolGatewayCell.fleetControl.policyResetSuccess')
-    await load({ preserveStatus: true })
-  } catch (err) {
-    errorMsg.value = extractApiErrorMessage(err, fallbackFailMsg())
-  } finally { busy.value = false }
+function savePolicy(payload: SelfHealPolicy) {
+  return runControlAction(
+    async (accountId) => {
+      await setCellSelfHealPolicy(accountId, payload)
+      return t('admin.accounts.toolGatewayCell.fleetControl.policySaved')
+    },
+    { requireLivePolicy: true }
+  )
+}
+
+function resetPolicyToDefault() {
+  return runControlAction(
+    async (accountId) => {
+      await setCellSelfHealPolicy(accountId, { clear_override: true })
+      return t('admin.accounts.toolGatewayCell.fleetControl.policyResetSuccess')
+    },
+    { requireLivePolicy: true }
+  )
 }
 </script>

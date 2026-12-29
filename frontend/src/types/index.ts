@@ -1358,6 +1358,7 @@ export interface Account {
   groups?: Group[] // Preloaded group objects
 
   // Rate limit & scheduling fields
+  has_control?: boolean
   schedulable: boolean
   node_schedulable?: boolean
   node_reason?: string

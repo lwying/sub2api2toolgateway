@@ -801,6 +801,58 @@ func SanitizeCapabilities(raw []string) []string {
 // Projection projects NodeSyncCellInput into accounts.extra patch fields.
 // Node-level sticky thresholds are written strictly to node_sticky_only_* (setting
 // nil when omitted to clear old node baselines) so admin overrides are never clobbered.
+// CellHealthTelemetry bundles the 13 ASH-T03 self-heal and readiness fields
+// synced from nodeadm to sub2api across service and repository boundaries.
+type CellHealthTelemetry struct {
+	AllRolesRunning         *bool      `json:"all_roles_running,omitempty"`
+	NeedsRecover            *bool      `json:"needs_recover,omitempty"`
+	ReadinessLatch          string     `json:"readiness_latch,omitempty"`
+	RunsUnknown             *bool      `json:"runs_unknown,omitempty"`
+	UnreconciledCount       *int       `json:"unreconciled_count,omitempty"`
+	SafeReconcilableCount   *int       `json:"safe_reconcilable_count,omitempty"`
+	ActiveRunCount          *int       `json:"active_run_count,omitempty"`
+	MaxApprovalWaitMS       *int64     `json:"max_approval_wait_ms,omitempty"`
+	AutoHealState           string     `json:"auto_heal_state,omitempty"`
+	AutoHealAttempts        *int       `json:"auto_heal_attempts,omitempty"`
+	LastAutoHealAt          *time.Time `json:"last_auto_heal_at,omitempty"`
+	LastAutoHealError       string     `json:"last_auto_heal_error,omitempty"`
+	NodeControlCapabilities []string   `json:"node_control_capabilities,omitempty"`
+}
+
+func (c NodeSyncCellInput) HealthTelemetry() CellHealthTelemetry {
+	return CellHealthTelemetry{
+		AllRolesRunning:         c.AllRolesRunning,
+		NeedsRecover:            c.NeedsRecover,
+		ReadinessLatch:          c.ReadinessLatch,
+		RunsUnknown:             c.RunsUnknown,
+		UnreconciledCount:       c.UnreconciledCount,
+		SafeReconcilableCount:   c.SafeReconcilableCount,
+		ActiveRunCount:          c.ActiveRunCount,
+		MaxApprovalWaitMS:       c.MaxApprovalWaitMS,
+		AutoHealState:           c.AutoHealState,
+		AutoHealAttempts:        c.AutoHealAttempts,
+		LastAutoHealAt:          c.LastAutoHealAt,
+		LastAutoHealError:       c.LastAutoHealError,
+		NodeControlCapabilities: append([]string(nil), c.NodeControlCapabilities...),
+	}
+}
+
+func (c *NodeSyncCellInput) SetHealthTelemetry(t CellHealthTelemetry) {
+	c.AllRolesRunning = t.AllRolesRunning
+	c.NeedsRecover = t.NeedsRecover
+	c.ReadinessLatch = t.ReadinessLatch
+	c.RunsUnknown = t.RunsUnknown
+	c.UnreconciledCount = t.UnreconciledCount
+	c.SafeReconcilableCount = t.SafeReconcilableCount
+	c.ActiveRunCount = t.ActiveRunCount
+	c.MaxApprovalWaitMS = t.MaxApprovalWaitMS
+	c.AutoHealState = t.AutoHealState
+	c.AutoHealAttempts = t.AutoHealAttempts
+	c.LastAutoHealAt = t.LastAutoHealAt
+	c.LastAutoHealError = t.LastAutoHealError
+	c.NodeControlCapabilities = append([]string(nil), t.NodeControlCapabilities...)
+}
+
 func (c NodeSyncCellInput) Projection() map[string]any {
 	patch := make(map[string]any)
 	for key, value := range map[string]int64{

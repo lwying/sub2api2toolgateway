@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"net/http"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -16,51 +15,39 @@ type ToolGatewaySyncService interface {
 }
 
 type ToolGatewaySyncCellInput struct {
-	ConfigGeneration         int64                        `json:"config_generation,omitempty"`
-	AccountBindingGeneration int64                        `json:"account_binding_generation,omitempty"`
-	Revision                 int64                        `json:"revision,omitempty"`
-	ObservedAt               string                       `json:"observed_at,omitempty"`
-	AuthMode                 *string                      `json:"auth_mode,omitempty"`
-	SubscriptionType         *string                      `json:"subscription_type,omitempty"`
-	LoginExpiresAt           *string                      `json:"login_expires_at,omitempty"`
-	LoginExpiresSupported    *bool                        `json:"login_expires_supported,omitempty"`
-	SubjectHash              *string                      `json:"subject_hash,omitempty"`
-	IdentityState            *string                      `json:"identity_state,omitempty"`
-	NodeSchedulable          *bool                        `json:"node_schedulable,omitempty"`
-	NodeReason               *string                      `json:"node_reason,omitempty"`
-	UpstreamHealth           map[string]any               `json:"upstream_health,omitempty"`
-	QuotaSnapshot            map[string]any               `json:"quota_snapshot,omitempty"`
-	ResetCredits             map[string]any               `json:"reset_credits,omitempty"`
-	ResetCreditsSummary      map[string]any               `json:"reset_credits_summary,omitempty"`
-	OperationID              string                       `json:"operation_id,omitempty"`
-	CellID                   string                       `json:"cell_id"`
-	Name                     string                       `json:"name,omitempty"`
-	APIKey                   string                       `json:"api_key,omitempty"`
-	Concurrency              int                          `json:"concurrency,omitempty"`
-	MaxScopes                int                          `json:"max_scopes,omitempty"`
-	MaxMainSessions          int                          `json:"max_main_sessions,omitempty"`
-	Schedulable              *bool                        `json:"schedulable,omitempty"`
-	Reason                   string                       `json:"reason,omitempty"`
-	FreshEmptyVolume         bool                         `json:"fresh_empty_volume,omitempty"`
-	NonResidentialTest       *bool                        `json:"non_residential_test,omitempty"`
-	HistoryFork              *bool                        `json:"history_fork,omitempty"`
-	MainOnly                 *bool                        `json:"main_only,omitempty"`
-	StickyOnlyEnterPercent   *float64                     `json:"sticky_only_enter_percent,omitempty"`
-	StickyOnlyExitPercent    *float64                     `json:"sticky_only_exit_percent,omitempty"`
-	AllRolesRunning          *bool                        `json:"all_roles_running,omitempty"`
-	NeedsRecover             *bool                        `json:"needs_recover,omitempty"`
-	ReadinessLatch           string                       `json:"readiness_latch,omitempty"`
-	RunsUnknown              *bool                        `json:"runs_unknown,omitempty"`
-	UnreconciledCount        *int                         `json:"unreconciled_count,omitempty"`
-	SafeReconcilableCount    *int                         `json:"safe_reconcilable_count,omitempty"`
-	ActiveRunCount           *int                         `json:"active_run_count,omitempty"`
-	MaxApprovalWaitMS        *int64                       `json:"max_approval_wait_ms,omitempty"`
-	AutoHealState            string                       `json:"auto_heal_state,omitempty"`
-	AutoHealAttempts         *int                         `json:"auto_heal_attempts,omitempty"`
-	LastAutoHealAt           *time.Time                   `json:"last_auto_heal_at,omitempty"`
-	LastAutoHealError        string                       `json:"last_auto_heal_error,omitempty"`
-	NodeControlCapabilities  []string                     `json:"node_control_capabilities,omitempty"`
-	CarryoverReceipts        []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
+	ConfigGeneration         int64          `json:"config_generation,omitempty"`
+	AccountBindingGeneration int64          `json:"account_binding_generation,omitempty"`
+	Revision                 int64          `json:"revision,omitempty"`
+	ObservedAt               string         `json:"observed_at,omitempty"`
+	AuthMode                 *string        `json:"auth_mode,omitempty"`
+	SubscriptionType         *string        `json:"subscription_type,omitempty"`
+	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
+	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
+	SubjectHash              *string        `json:"subject_hash,omitempty"`
+	IdentityState            *string        `json:"identity_state,omitempty"`
+	NodeSchedulable          *bool          `json:"node_schedulable,omitempty"`
+	NodeReason               *string        `json:"node_reason,omitempty"`
+	UpstreamHealth           map[string]any `json:"upstream_health,omitempty"`
+	QuotaSnapshot            map[string]any `json:"quota_snapshot,omitempty"`
+	ResetCredits             map[string]any `json:"reset_credits,omitempty"`
+	ResetCreditsSummary      map[string]any `json:"reset_credits_summary,omitempty"`
+	OperationID              string         `json:"operation_id,omitempty"`
+	CellID                   string         `json:"cell_id"`
+	Name                     string         `json:"name,omitempty"`
+	APIKey                   string         `json:"api_key,omitempty"`
+	Concurrency              int            `json:"concurrency,omitempty"`
+	MaxScopes                int            `json:"max_scopes,omitempty"`
+	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
+	Schedulable              *bool          `json:"schedulable,omitempty"`
+	Reason                   string         `json:"reason,omitempty"`
+	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
+	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
+	HistoryFork              *bool          `json:"history_fork,omitempty"`
+	MainOnly                 *bool          `json:"main_only,omitempty"`
+	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
+	cellgateway.CellHealthTelemetry
+	CarryoverReceipts []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
 }
 
 type ToolGatewaySyncInput struct {

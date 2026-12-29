@@ -88,6 +88,7 @@ import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { batchCellControl, type BatchCellAction, type BatchCellControlReceipt, type SelfHealPolicy } from '@/api/admin/cellControl'
 import {
+  defaultBatchSelfHealPolicy,
   extractApiErrorMessage,
   sanitizeDisplayMessage,
   summarizeBatchReceipts,
@@ -105,24 +106,26 @@ const confirmReset = ref(false)
 const busy = ref(false)
 const errorMsg = ref('')
 const receipt = ref<BatchCellControlReceipt | null>(null)
-const policy = reactive<SelfHealPolicy>({
-  auto_reconcile_enabled: true,
-  auto_recover_enabled: true,
-  auto_ledger_reset_enabled: false,
-  auto_ledger_reset_allow_forced: false,
-  auto_reclaim_rate_limited_orphans_enabled: true,
-  rate_limited_orphan_subagent_grace_seconds: 180,
-  rate_limited_orphan_main_grace_seconds: 600,
-  egress_challenge_recovery: 'strict_generation',
-})
+const policy = reactive<SelfHealPolicy>(defaultBatchSelfHealPolicy())
 
 function resetTransientState() {
+  action.value = 'reconcile-history'
   confirmReset.value = false
   forceReset.value = false
   resetBreaker.value = false
   receipt.value = null
   errorMsg.value = ''
+  Object.assign(policy, defaultBatchSelfHealPolicy())
 }
+
+watch(
+  () => policy.auto_ledger_reset_enabled,
+  (enabled) => {
+    if (!enabled) {
+      policy.auto_ledger_reset_allow_forced = false
+    }
+  }
+)
 
 watch(
   () => [props.show, props.accountIds.join(',')] as const,
@@ -133,8 +136,17 @@ watch(
 
 async function submit() {
   if (props.accountIds.length === 0 || props.accountIds.length > 50) return
-  if (action.value === 'self-heal-policy') {
-    const vErr = validateSelfHealPolicyPatch(policy)
+  const policyPayload =
+    action.value === 'self-heal-policy'
+      ? {
+          ...policy,
+          auto_ledger_reset_allow_forced: policy.auto_ledger_reset_enabled
+            ? Boolean(policy.auto_ledger_reset_allow_forced)
+            : false,
+        }
+      : undefined
+  if (policyPayload) {
+    const vErr = validateSelfHealPolicyPatch(policyPayload)
     if (vErr) {
       errorMsg.value = vErr
       return
@@ -147,7 +159,7 @@ async function submit() {
       action: action.value,
       reset_breaker: resetBreaker.value,
       force: forceReset.value,
-      policy: action.value === 'self-heal-policy' ? { ...policy } : undefined,
+      policy: policyPayload,
       idempotency_key: `batch-${Date.now()}`,
     })
     emit('completed')
