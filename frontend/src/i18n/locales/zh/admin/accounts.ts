@@ -198,6 +198,7 @@ export default {
           legacyTimeoutWarning: '检测到存量工具/挂起空闲超时超过 30 分钟（{details}），建议将 ordinary_tool_timeout_ms 与 pending_idle_ms 下调至 20-30 分钟。',
           batchButton: '批量总控',
           batchTitle: '批量 Cell 总控（已选 {count} 个，单次上限 50）',
+          batchPolicyLeaveBlankHint: '空闲静默窗口、熔断重试预算与退避序列留空时保持各实例原有配置不变。',
           batchSubmit: '执行批量操作'
         }
       },

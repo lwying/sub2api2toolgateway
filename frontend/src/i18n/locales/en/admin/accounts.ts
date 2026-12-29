@@ -200,6 +200,7 @@ export default {
           legacyTimeoutWarning: 'Legacy tool/pending idle timeout exceeds 30m ({details}). Consider lowering ordinary_tool_timeout_ms and pending_idle_ms to 20m-30m.',
           batchButton: 'Batch Control',
           batchTitle: 'Batch Cell Control ({count} selected, max 50)',
+          batchPolicyLeaveBlankHint: 'Leave quiet window, retry budget, or backoff blank to keep each cell’s existing value.',
           batchSubmit: 'Run batch action'
         }
       },

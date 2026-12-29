@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildHealthDetailFallback,
+  defaultBatchSelfHealPolicy,
   extractApiErrorMessage,
+  extractBatchSelfHealPolicyPayload,
   extractSelfHealPolicyPayload,
   formatDurationMs,
   sanitizeDisplayMessage,
@@ -220,5 +222,38 @@ describe('cellControlHelpers', () => {
     )
     expect(res.error).toBeNull()
     expect(res.payload?.auto_ledger_reset_allow_forced).toBe(false)
+  })
+
+  it('extracts batch self-heal policy omitting blank optional fields and validating filled bounds', () => {
+    const base = defaultBatchSelfHealPolicy()
+    const blank = extractBatchSelfHealPolicyPayload(base, {
+      idle_quiet_window_seconds: '',
+      max_recover_attempts: '',
+      window_seconds: '',
+      backoff_seconds: '',
+    })
+    expect(blank.error).toBeNull()
+    expect(blank.payload).not.toBeNull()
+    expect(blank.payload).not.toHaveProperty('idle_quiet_window_seconds')
+    expect(blank.payload).not.toHaveProperty('max_recover_attempts')
+    expect(blank.payload).not.toHaveProperty('window_seconds')
+    expect(blank.payload).not.toHaveProperty('backoff_seconds')
+
+    const filled = extractBatchSelfHealPolicyPayload(base, {
+      idle_quiet_window_seconds: '300',
+      max_recover_attempts: '5',
+      window_seconds: '1800',
+      backoff_seconds: '10, 30, 90',
+    })
+    expect(filled.error).toBeNull()
+    expect(filled.payload?.idle_quiet_window_seconds).toBe(300)
+    expect(filled.payload?.max_recover_attempts).toBe(5)
+    expect(filled.payload?.window_seconds).toBe(1800)
+    expect(filled.payload?.backoff_seconds).toEqual([10, 30, 90])
+
+    expect(extractBatchSelfHealPolicyPayload(base, { idle_quiet_window_seconds: '30' }).error).not.toBeNull()
+    expect(extractBatchSelfHealPolicyPayload(base, { max_recover_attempts: '11' }).error).not.toBeNull()
+    expect(extractBatchSelfHealPolicyPayload(base, { window_seconds: '15.5' }).error).not.toBeNull()
+    expect(extractBatchSelfHealPolicyPayload(base, { backoff_seconds: '60, 30' }).error).not.toBeNull()
   })
 })

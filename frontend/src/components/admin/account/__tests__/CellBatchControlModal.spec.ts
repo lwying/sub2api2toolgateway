@@ -61,4 +61,50 @@ describe('CellBatchControlModal', () => {
     await flushPromises()
     expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('reconcile-history')
   })
+
+  it('exposes quiet window, retry budget, and backoff in bulk self-heal-policy with blank-omits semantics and validation', async () => {
+    const wrapper = mount(CellBatchControlModal, {
+      props: { show: true, accountIds: [1, 2] },
+    })
+    await wrapper.get('select').setValue('self-heal-policy')
+    await flushPromises()
+
+    // Blank optional fields are omitted from payload so per-Cell values are preserved.
+    await wrapper.get('[data-testid="batch-submit"]').trigger('click')
+    await flushPromises()
+    expect(batchControl).toHaveBeenCalledTimes(1)
+    const firstPolicy = batchControl.mock.calls[0][0].policy
+    expect(firstPolicy).not.toHaveProperty('idle_quiet_window_seconds')
+    expect(firstPolicy).not.toHaveProperty('max_recover_attempts')
+    expect(firstPolicy).not.toHaveProperty('window_seconds')
+    expect(firstPolicy).not.toHaveProperty('backoff_seconds')
+
+    // Invalid value is rejected locally before API call.
+    await wrapper.get('[data-testid="batch-policy-quiet-window"]').setValue('10')
+    await wrapper.get('[data-testid="batch-submit"]').trigger('click')
+    await flushPromises()
+    expect(batchControl).toHaveBeenCalledTimes(1)
+
+    // Valid values for all 4 fields are parsed and included in policy payload.
+    await wrapper.get('[data-testid="batch-policy-quiet-window"]').setValue('300')
+    await wrapper.get('[data-testid="batch-policy-max-attempts"]').setValue('5')
+    await wrapper.get('[data-testid="batch-policy-window-seconds"]').setValue('1800')
+    await wrapper.get('[data-testid="batch-policy-backoff-seconds"]').setValue('10, 30, 90')
+    await wrapper.get('[data-testid="batch-submit"]').trigger('click')
+    await flushPromises()
+    expect(batchControl).toHaveBeenCalledTimes(2)
+    const secondPolicy = batchControl.mock.calls[1][0].policy
+    expect(secondPolicy.idle_quiet_window_seconds).toBe(300)
+    expect(secondPolicy.max_recover_attempts).toBe(5)
+    expect(secondPolicy.window_seconds).toBe(1800)
+    expect(secondPolicy.backoff_seconds).toEqual([10, 30, 90])
+
+    // Reopening resets optional inputs back to blank.
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await wrapper.get('select').setValue('self-heal-policy')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="batch-policy-quiet-window"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[data-testid="batch-policy-backoff-seconds"]').element as HTMLInputElement).value).toBe('')
+  })
 })

@@ -1903,6 +1903,7 @@ func (m *MemCellLedgerAdapter) UpdateCellProjection(_ context.Context, expected 
 			delete(workingPatch, "route_auth_failed_at")
 		}
 		dropOlderSnapshots(acc.Extra, workingPatch, false)
+		GuardAdminProjectionPatch(acc.Extra, expected.Extra, workingPatch)
 		if len(workingPatch) == 0 {
 			return nil
 		}

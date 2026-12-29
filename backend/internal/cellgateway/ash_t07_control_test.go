@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,9 +35,6 @@ func TestASHT07SplitTimeoutsAndSixActions(t *testing.T) {
 
 		if strings.HasSuffix(r.URL.Path, "/recover") || strings.HasSuffix(r.URL.Path, "/reset-ledger") {
 			// Exceeds lightTimeout (80ms) but fits inside heavyTimeout (2s).
-			time.Sleep(180 * time.Millisecond)
-		}
-		if strings.HasSuffix(r.URL.Path, "/health-detail") && r.URL.Query().Get("slow") == "1" {
 			time.Sleep(180 * time.Millisecond)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -84,10 +82,14 @@ func TestASHT07SplitTimeoutsAndSixActions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 200, rlResp.StatusCode)
 
-	// Lightweight action times out cleanly at lightTimeout (80ms < 180ms).
+	// Lightweight action times out cleanly at lightTimeout (80ms) and unblocks immediately on cancel.
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(180 * time.Millisecond)
-		w.WriteHeader(200)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(5 * time.Second):
+			w.WriteHeader(http.StatusOK)
+		}
 	}))
 	defer slowSrv.Close()
 	_, err = tr.CallControl(context.Background(), ControlCallRequest{
@@ -488,4 +490,141 @@ func TestASHT07FleetWriteActionsProjectConfirmedStateWithoutPrematureSchedulable
 	require.Equal(t, false, acc.Extra["runs_unknown"])
 	require.EqualValues(t, 0, acc.Extra["unreconciled_count"])
 	require.EqualValues(t, 0, acc.Extra["safe_reconcilable_count"])
+}
+
+type stubControlTransportFunc func(ctx context.Context, req ControlCallRequest) (*ControlCallResponse, error)
+
+func (f stubControlTransportFunc) CallControl(ctx context.Context, req ControlCallRequest) (*ControlCallResponse, error) {
+	return f(ctx, req)
+}
+
+func TestASHT07HealthDetailFallbackPreservesNodeUnreachableAndCleanErrors(t *testing.T) {
+	srv502 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":"upstream_down"}`))
+	}))
+	defer srv502.Close()
+
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	ledger := NewMemCellLedgerAdapter()
+	put := func(id int64, url string) {
+		ledger.PutAccount(CellAccount{
+			ID:       id,
+			Platform: "anthropic",
+			Type:     AccountTypeAPIKey,
+			Status:   StatusActive,
+			Credentials: map[string]any{
+				"control_base_url":   url,
+				"node_control_token": "ctrl-tok-123456",
+			},
+			Extra: map[string]any{"tool_gateway_mode": true, "cell_id": "cell-01"},
+		})
+	}
+	put(401, srv502.URL)
+	put(402, srv503.URL)
+	put(403, closedURL)
+
+	gw := NewGateway(nil, ledger, NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+	for _, tc := range []struct {
+		name string
+		id   int64
+	}{
+		{"http_502_cell_control_failed", 401},
+		{"http_503_unavailable", 402},
+		{"transport_dial_error", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detail, handled, err := gw.GetCellHealthDetail(context.Background(), tc.id)
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, "snapshot_fallback", detail["source"])
+			require.Equal(t, "node_unreachable", detail["fallback_reason"])
+		})
+	}
+
+	// Non-404/502/503 ApplicationError must extract clean Message without Go struct metadata dump.
+	gwCustom := NewGateway(nil, ledger, stubControlTransportFunc(func(ctx context.Context, req ControlCallRequest) (*ControlCallResponse, error) {
+		return nil, infraerrors.New(http.StatusTooManyRequests, "RATE_LIMITED", "Too many control requests")
+	}))
+	detail, handled, err := gwCustom.GetCellHealthDetail(context.Background(), 401)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, "snapshot_fallback", detail["source"])
+	reason, _ := detail["fallback_reason"].(string)
+	require.Equal(t, "Too many control requests", reason)
+	require.NotContains(t, reason, "metadata=map[]")
+	require.NotContains(t, reason, "error: code=")
+}
+
+func TestASHT07RecoverAndResetLedgerDoNotClobberPostRPCSyncReady(t *testing.T) {
+	for _, action := range []string{"recover", "reset-ledger"} {
+		t.Run(action, func(t *testing.T) {
+			ledger := NewMemCellLedgerAdapter()
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Simulate nodeadm's async post-recovery sync committing BEFORE HTTP 200 returns.
+				cur, err := ledger.GetAccount(context.Background(), 501)
+				require.NoError(t, err)
+				cur.Extra["node_schedulable"] = true
+				cur.Extra["node_reason"] = "ready"
+				cur.Extra["sync_reason"] = "ready"
+				cur.Extra["auto_heal_state"] = "idle"
+				cur.Extra["auto_heal_attempts"] = 0
+				cur.Extra["config_generation"] = int64(12)
+				cur.Extra["revision"] = int64(8)
+				ledger.PutAccount(*cur)
+
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Nodeadm-Audit-ID", "audit-race-1")
+				_, _ = w.Write([]byte(`{"cell_id":"cell-01","state":"running","config_generation":12,"self_heal":{"state":"idle","attempts":0}}`))
+			}))
+			defer srv.Close()
+
+			ledger.PutAccount(CellAccount{
+				ID:       501,
+				Platform: "anthropic",
+				Type:     AccountTypeAPIKey,
+				Status:   StatusActive,
+				Credentials: map[string]any{
+					"control_base_url":   srv.URL,
+					"node_control_token": "ctrl-tok-123456",
+				},
+				Extra: map[string]any{
+					"tool_gateway_mode":  true,
+					"cell_id":            "cell-01",
+					"node_schedulable":   false,
+					"node_reason":        "auto_heal_circuit_open",
+					"sync_reason":        "auto_heal_circuit_open",
+					"auto_heal_state":    "circuit_open",
+					"auto_heal_attempts": 3,
+					"config_generation":  int64(11),
+					"revision":           int64(7),
+				},
+			})
+
+			gw := NewGateway(nil, ledger, NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+			var err error
+			if action == "recover" {
+				_, _, err = gw.RecoverCell(context.Background(), 501, CellRecoverRequest{ResetBreaker: true}, "idem-race-1")
+			} else {
+				_, _, err = gw.ResetCellLedger(context.Background(), 501, CellResetLedgerRequest{Force: false}, "idem-race-2")
+			}
+			require.NoError(t, err)
+
+			after, err := ledger.GetAccount(context.Background(), 501)
+			require.NoError(t, err)
+			require.Equal(t, true, after.Extra["node_schedulable"], "must preserve post-RPC synced node_schedulable=true")
+			require.Equal(t, "ready", after.Extra["node_reason"], "must NOT clobber synced ready with recover_pending_sync")
+			require.Equal(t, "ready", after.Extra["sync_reason"], "must NOT clobber synced ready sync_reason")
+		})
+	}
 }

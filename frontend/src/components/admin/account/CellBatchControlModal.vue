@@ -47,7 +47,26 @@
               <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyOrphanMainGrace') }}</span>
               <input v-model.number="policy.rate_limited_orphan_main_grace_seconds" type="number" min="60" max="7200" :disabled="!policy.auto_reclaim_rate_limited_orphans_enabled" class="input input-sm w-full" />
             </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyQuietWindow') }}</span>
+              <input v-model="optionalPolicy.idle_quiet_window_seconds" data-testid="batch-policy-quiet-window" type="number" min="60" max="86400" placeholder="600" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyMaxAttempts') }}</span>
+              <input v-model="optionalPolicy.max_recover_attempts" data-testid="batch-policy-max-attempts" type="number" min="1" max="10" placeholder="3" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyWindowSeconds') }}</span>
+              <input v-model="optionalPolicy.window_seconds" data-testid="batch-policy-window-seconds" type="number" min="60" max="86400" placeholder="900" class="input input-sm w-full" />
+            </label>
+            <label class="space-y-1">
+              <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyBackoffSeconds') }}</span>
+              <input v-model="optionalPolicy.backoff_seconds" data-testid="batch-policy-backoff-seconds" type="text" placeholder="15,45,120" class="input input-sm w-full" />
+            </label>
           </div>
+          <p class="text-[11px] text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.toolGatewayCell.fleetControl.batchPolicyLeaveBlankHint') }}
+          </p>
           <label class="block space-y-1">
             <span>{{ t('admin.accounts.toolGatewayCell.fleetControl.policyEgressRecovery') }}</span>
             <select v-model="policy.egress_challenge_recovery" class="input input-sm w-full">
@@ -88,12 +107,11 @@ import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { batchCellControl, type BatchCellAction, type BatchCellControlReceipt, type SelfHealPolicy } from '@/api/admin/cellControl'
 import {
-  coerceAllowForcedPolicy,
   defaultBatchSelfHealPolicy,
   extractApiErrorMessage,
+  extractBatchSelfHealPolicyPayload,
   sanitizeDisplayMessage,
   summarizeBatchReceipts,
-  validateSelfHealPolicyPatch,
 } from '@/utils/cellControlHelpers'
 
 const props = defineProps<{ show: boolean; accountIds: number[] }>()
@@ -108,6 +126,12 @@ const busy = ref(false)
 const errorMsg = ref('')
 const receipt = ref<BatchCellControlReceipt | null>(null)
 const policy = reactive<SelfHealPolicy>(defaultBatchSelfHealPolicy())
+const optionalPolicy = reactive({
+  idle_quiet_window_seconds: '',
+  max_recover_attempts: '',
+  window_seconds: '',
+  backoff_seconds: '',
+})
 
 function resetTransientState() {
   action.value = 'reconcile-history'
@@ -117,6 +141,10 @@ function resetTransientState() {
   receipt.value = null
   errorMsg.value = ''
   Object.assign(policy, defaultBatchSelfHealPolicy())
+  optionalPolicy.idle_quiet_window_seconds = ''
+  optionalPolicy.max_recover_attempts = ''
+  optionalPolicy.window_seconds = ''
+  optionalPolicy.backoff_seconds = ''
 }
 
 watch(
@@ -137,16 +165,14 @@ watch(
 
 async function submit() {
   if (props.accountIds.length === 0 || props.accountIds.length > 50) return
-  const policyPayload =
-    action.value === 'self-heal-policy'
-      ? coerceAllowForcedPolicy(policy)
-      : undefined
-  if (policyPayload) {
-    const vErr = validateSelfHealPolicyPatch(policyPayload)
-    if (vErr) {
-      errorMsg.value = vErr
+  let policyPayload: SelfHealPolicy | undefined
+  if (action.value === 'self-heal-policy') {
+    const { payload, error } = extractBatchSelfHealPolicyPayload(policy, optionalPolicy)
+    if (error || !payload) {
+      errorMsg.value = error || t('admin.accounts.toolGatewayCell.fleetControl.actionFailed')
       return
     }
+    policyPayload = payload
   }
   busy.value = true; errorMsg.value = ''; receipt.value = null
   try {

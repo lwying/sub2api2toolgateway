@@ -103,3 +103,105 @@ func TestCellSnapshotFilterDropsOnlyOlderObservations(t *testing.T) {
 	dropOlderCellSnapshots(current, patch, false)
 	require.Equal(t, map[string]any{"upstream_health": nil, "reset_credits": map[string]any{"state": "confirmed_zero"}}, patch)
 }
+
+func TestCellAdminProjectionGuardsRecoverPendingSyncUnderRowLock(t *testing.T) {
+	recoverPatch := func() map[string]any {
+		return map[string]any{
+			"config_generation":    int64(12),
+			"auto_heal_state":      "idle",
+			"auto_heal_attempts":   0,
+			"last_auto_heal_error": "",
+			"last_auto_heal_at":    nil,
+			"node_reason":          "recover_pending_sync",
+			"sync_reason":          "recover_pending_sync",
+		}
+	}
+	expected := &service.Account{
+		ID: 1,
+		Credentials: map[string]any{
+			"base_url":           "https://ingress.example",
+			"api_key":            "fixture-key",
+			"control_base_url":   "http://nodeadm:9090",
+			"node_control_token": "fixture-token",
+		},
+		Extra: map[string]any{
+			"cell_id":                    "cell-01",
+			"account_binding_generation": float64(2),
+			"config_generation":          float64(11),
+			"revision":                   float64(7),
+			"node_schedulable":           false,
+			"node_reason":                "auto_heal_circuit_open",
+			"sync_reason":                "auto_heal_circuit_open",
+			"auto_heal_state":            "circuit_open",
+		},
+	}
+
+	t.Run("writes recover_pending_sync when locked row is still auto_heal_circuit_open", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		lockedExtra, err := json.Marshal(map[string]any{
+			"cell_id":                    "cell-01",
+			"account_binding_generation": 2,
+			"config_generation":          11,
+			"revision":                   7,
+			"node_schedulable":           false,
+			"node_reason":                "auto_heal_circuit_open",
+			"sync_reason":                "auto_heal_circuit_open",
+			"auto_heal_state":            "circuit_open",
+			"auto_heal_attempts":         3,
+		})
+		require.NoError(t, err)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
+			WillReturnRows(sqlmock.NewRows([]string{"extra", "target", "origin", "token"}).
+				AddRow(lockedExtra, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
+		mock.ExpectExec("UPDATE accounts SET extra").WithArgs(expected.ID, cellProjectionJSON{
+			match: func(extra map[string]any) bool {
+				return extra["node_reason"] == "recover_pending_sync" &&
+					extra["sync_reason"] == "recover_pending_sync" &&
+					extra["auto_heal_state"] == "idle" &&
+					extra["config_generation"] == float64(12) &&
+					extra["node_schedulable"] == false
+			},
+		}).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		repo := &accountRepository{sql: db}
+		require.NoError(t, repo.UpdateCellProjection(t.Context(), expected, recoverPatch(), "admin", "op-rec-1"))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("skips stale recover patch when post-RPC sync already committed ready", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		lockedExtra, err := json.Marshal(map[string]any{
+			"cell_id":                    "cell-01",
+			"account_binding_generation": 2,
+			"config_generation":          12,
+			"revision":                   8,
+			"node_schedulable":           true,
+			"node_reason":                "ready",
+			"sync_reason":                "ready",
+			"auto_heal_state":            "idle",
+			"auto_heal_attempts":         0,
+		})
+		require.NoError(t, err)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
+			WillReturnRows(sqlmock.NewRows([]string{"extra", "target", "origin", "token"}).
+				AddRow(lockedExtra, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
+		// All fields in recoverPatch are superseded by the committed ready sync -> no UPDATE, transaction rolls back cleanly.
+		mock.ExpectRollback()
+
+		repo := &accountRepository{sql: db}
+		require.NoError(t, repo.UpdateCellProjection(t.Context(), expected, recoverPatch(), "admin", "op-rec-2"))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}

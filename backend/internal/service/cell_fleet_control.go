@@ -267,7 +267,7 @@ func (s *adminServiceImpl) BatchCellControl(ctx context.Context, req BatchCellCo
 				items[i] = BatchCellControlItemReceipt{
 					AccountID: id,
 					Status:    status,
-					Error:     cellgateway.SanitizeTelemetryString(preErr.Error()),
+					Error:     cellgateway.FormatControlError(preErr),
 				}
 				return
 			}
@@ -327,7 +327,7 @@ func (s *adminServiceImpl) BatchCellControl(ctx context.Context, req BatchCellCo
 				default:
 					item.Status = "failed"
 				}
-				item.Error = cellgateway.SanitizeTelemetryString(opErr.Error())
+				item.Error = cellgateway.FormatControlError(opErr)
 			} else {
 				item.Status = "ok"
 			}

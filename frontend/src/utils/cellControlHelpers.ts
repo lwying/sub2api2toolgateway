@@ -269,23 +269,100 @@ export function validateSelfHealPolicyPatch(patch: SelfHealPolicy): string | nul
   return null
 }
 
-export function extractSelfHealPolicyPayload(
-  draft: SelfHealPolicy,
-  backoffText: string
-): { payload: SelfHealPolicy | null; error: string | null } {
+function parseBackoffSecondsText(backoffText: string): { values: number[] | null; error: string | null } {
   const parts = backoffText
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s.length > 0)
   if (parts.length < 1 || parts.length > 10) {
-    return { payload: null, error: 'backoff_seconds must contain between 1 and 10 entries' }
+    return { values: null, error: 'backoff_seconds must contain between 1 and 10 entries' }
   }
   const backoffSeconds: number[] = []
   for (const part of parts) {
     if (!/^\d+$/.test(part)) {
-      return { payload: null, error: `invalid backoff_seconds entry: ${part}` }
+      return { values: null, error: `invalid backoff_seconds entry: ${part}` }
     }
     backoffSeconds.push(Number(part))
+  }
+  return { values: backoffSeconds, error: null }
+}
+
+function parseOptionalIntField(
+  field: string,
+  raw: string | number | null | undefined
+): { present: boolean; value?: number; error: string | null } {
+  if (raw === undefined || raw === null) {
+    return { present: false, error: null }
+  }
+  const text = String(raw).trim()
+  if (text === '') {
+    return { present: false, error: null }
+  }
+  if (!/^-?\d+$/.test(text)) {
+    return { present: true, error: `${field} must be an integer` }
+  }
+  return { present: true, value: Number(text), error: null }
+}
+
+export interface BatchSelfHealPolicyOptionalInputs {
+  idle_quiet_window_seconds?: string | number | null
+  max_recover_attempts?: string | number | null
+  window_seconds?: string | number | null
+  backoff_seconds?: string | null
+}
+
+export function extractBatchSelfHealPolicyPayload(
+  draft: SelfHealPolicy,
+  optionalInputs: BatchSelfHealPolicyOptionalInputs = {}
+): { payload: SelfHealPolicy | null; error: string | null } {
+  const payload: SelfHealPolicy = coerceAllowForcedPolicy({
+    auto_reconcile_enabled: draft.auto_reconcile_enabled,
+    auto_recover_enabled: draft.auto_recover_enabled,
+    auto_ledger_reset_enabled: draft.auto_ledger_reset_enabled,
+    auto_ledger_reset_allow_forced: draft.auto_ledger_reset_allow_forced,
+    auto_reclaim_rate_limited_orphans_enabled: draft.auto_reclaim_rate_limited_orphans_enabled,
+    rate_limited_orphan_subagent_grace_seconds: draft.rate_limited_orphan_subagent_grace_seconds,
+    rate_limited_orphan_main_grace_seconds: draft.rate_limited_orphan_main_grace_seconds,
+    egress_challenge_recovery: draft.egress_challenge_recovery,
+  })
+
+  for (const field of [
+    'idle_quiet_window_seconds',
+    'max_recover_attempts',
+    'window_seconds',
+  ] as const) {
+    const parsed = parseOptionalIntField(field, optionalInputs[field])
+    if (parsed.error) {
+      return { payload: null, error: parsed.error }
+    }
+    if (parsed.present && parsed.value !== undefined) {
+      payload[field] = parsed.value
+    }
+  }
+
+  const backoffRaw = (optionalInputs.backoff_seconds ?? '').trim()
+  if (backoffRaw !== '') {
+    const parsedBackoff = parseBackoffSecondsText(backoffRaw)
+    if (parsedBackoff.error || !parsedBackoff.values) {
+      return { payload: null, error: parsedBackoff.error }
+    }
+    payload.backoff_seconds = parsedBackoff.values
+  }
+
+  const error = validateSelfHealPolicyPatch(payload)
+  if (error) {
+    return { payload: null, error }
+  }
+  return { payload, error: null }
+}
+
+export function extractSelfHealPolicyPayload(
+  draft: SelfHealPolicy,
+  backoffText: string
+): { payload: SelfHealPolicy | null; error: string | null } {
+  const parsedBackoff = parseBackoffSecondsText(backoffText)
+  if (parsedBackoff.error || !parsedBackoff.values) {
+    return { payload: null, error: parsedBackoff.error }
   }
   const payload: SelfHealPolicy = coerceAllowForcedPolicy({
     auto_reconcile_enabled: draft.auto_reconcile_enabled,
@@ -298,7 +375,7 @@ export function extractSelfHealPolicyPayload(
     idle_quiet_window_seconds: draft.idle_quiet_window_seconds,
     max_recover_attempts: draft.max_recover_attempts,
     window_seconds: draft.window_seconds,
-    backoff_seconds: backoffSeconds,
+    backoff_seconds: parsedBackoff.values,
     egress_challenge_recovery: draft.egress_challenge_recovery,
   })
   const error = validateSelfHealPolicyPatch(payload)

@@ -140,6 +140,7 @@ func (r *accountRepository) UpdateCellProjection(ctx context.Context, expected *
 			delete(patch, "route_auth_failed_at")
 		}
 		dropOlderCellSnapshots(extra, patch, false)
+		cellgateway.GuardAdminProjectionPatch(extra, expected.Extra, patch)
 		if len(patch) == 0 {
 			return nil
 		}

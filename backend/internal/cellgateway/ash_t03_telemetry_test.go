@@ -120,3 +120,49 @@ func TestASHT03ProjectionClearsStaleLatchAndErrorOnRecovery(t *testing.T) {
 		t.Fatalf("expected explicit empty last_auto_heal_error to clear stale value, got has=%v val=%v", hasErr, errVal)
 	}
 }
+
+func TestASHT03UnmeasuredSyncDoesNotClearReadinessLatch(t *testing.T) {
+	allRoles := true
+	unmeasured := NodeSyncCellInput{
+		CellID: "cell-01",
+		CellHealthTelemetry: CellHealthTelemetry{
+			AllRolesRunning: &allRoles,
+			RunsUnknown:     nil,
+			AutoHealState:   "healing",
+			ReadinessLatch:  "",
+		},
+	}
+	patch := unmeasured.Projection()
+	if val, present := patch["readiness_latch"]; present {
+		t.Fatalf("unmeasured sync (RunsUnknown==nil, empty ReadinessLatch) must omit readiness_latch from projection patch, got %q", val)
+	}
+
+	// Explicit non-empty readiness_latch on an unmeasured sync is still projected.
+	explicitLatch := NodeSyncCellInput{
+		CellID: "cell-01",
+		CellHealthTelemetry: CellHealthTelemetry{
+			RunsUnknown:    nil,
+			AutoHealState:  "healing",
+			ReadinessLatch: "termination_unconfirmed",
+		},
+	}
+	ep := explicitLatch.Projection()
+	if ep["readiness_latch"] != "termination_unconfirmed" {
+		t.Fatalf("explicit non-empty readiness_latch = %v, want termination_unconfirmed", ep["readiness_latch"])
+	}
+
+	// Measured sync (RunsUnknown != nil) with empty ReadinessLatch clears stale latch.
+	runsUnknown := false
+	measured := NodeSyncCellInput{
+		CellID: "cell-01",
+		CellHealthTelemetry: CellHealthTelemetry{
+			RunsUnknown:    &runsUnknown,
+			AutoHealState:  "idle",
+			ReadinessLatch: "",
+		},
+	}
+	mp := measured.Projection()
+	if val, present := mp["readiness_latch"]; !present || val != "" {
+		t.Fatalf("measured sync with empty readiness_latch should clear it, got present=%v val=%v", present, val)
+	}
+}

@@ -1007,6 +1007,22 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 	exactOverridden := make(map[string]bool, len(overrides))
 	canonicalOverrides := make(map[string]json.RawMessage)
 
+	applyOverridePatch := func(targetKey, warnName string, base, patch json.RawMessage, markExact bool) bool {
+		merged, valid := mergePricingOverrideEntry(base, patch)
+		if !valid {
+			if warnName != "" {
+				logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", warnName)
+			}
+			return false
+		}
+		rawData[targetKey] = merged
+		if markExact {
+			exactOverridden[targetKey] = true
+		}
+		priceOverrides[targetKey] = tokenPriceOverridesFromPatch(patch)
+		return true
+	}
+
 	// Stage 1: exact literal keys already present in rawData.
 	for _, name := range overrideKeys {
 		patch := overrides[name]
@@ -1014,14 +1030,9 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 		if !ok {
 			continue
 		}
-		merged, valid := mergePricingOverrideEntry(base, patch)
-		if !valid {
-			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
+		if !applyOverridePatch(name, name, base, patch, true) {
 			continue
 		}
-		rawData[name] = merged
-		exactOverridden[name] = true
-		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
 		norm := strings.ToLower(strings.TrimSpace(name))
 		if _, locked := firstPartyLockedClaudeModels[norm]; locked {
 			if _, exists := canonicalOverrides[norm]; !exists || name == norm {
@@ -1048,13 +1059,7 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 			canonicalOverrides[norm] = patch
 		}
 		if base, hasNorm := rawData[norm]; hasNorm && !exactOverridden[norm] {
-			merged, valid := mergePricingOverrideEntry(base, patch)
-			if !valid {
-				continue
-			}
-			rawData[norm] = merged
-			exactOverridden[norm] = true
-			priceOverrides[norm] = tokenPriceOverridesFromPatch(patch)
+			applyOverridePatch(norm, "", base, patch, true)
 		}
 	}
 
@@ -1074,24 +1079,12 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 		if !locked || norm != claude.StripLongContextSuffix(norm) {
 			continue
 		}
-		if base, hasNorm := rawData[norm]; hasNorm && !exactOverridden[norm] {
-			merged, valid := mergePricingOverrideEntry(base, patch)
-			if !valid {
-				logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
-				continue
-			}
-			rawData[norm] = merged
-			exactOverridden[norm] = true
-			priceOverrides[norm] = tokenPriceOverridesFromPatch(patch)
-		} else if base, hasCanon := rawData[canon]; hasCanon {
-			merged, valid := mergePricingOverrideEntry(base, patch)
-			if !valid {
-				logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
-				continue
-			}
-			rawData[norm] = merged
-			exactOverridden[norm] = true
-			priceOverrides[norm] = tokenPriceOverridesFromPatch(patch)
+		base, ok := rawData[norm]
+		if !ok || exactOverridden[norm] {
+			base, ok = rawData[canon]
+		}
+		if ok {
+			applyOverridePatch(norm, name, base, patch, true)
 		}
 	}
 
@@ -1114,12 +1107,7 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 			if !ok {
 				continue
 			}
-			merged, valid := mergePricingOverrideEntry(rawData[rawKey], patch)
-			if !valid {
-				continue
-			}
-			rawData[rawKey] = merged
-			priceOverrides[rawKey] = tokenPriceOverridesFromPatch(patch)
+			applyOverridePatch(rawKey, "", rawData[rawKey], patch, false)
 		}
 	}
 	return rawData, priceOverrides

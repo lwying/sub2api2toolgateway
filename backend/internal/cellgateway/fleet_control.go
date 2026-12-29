@@ -2,6 +2,7 @@ package cellgateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -238,6 +239,75 @@ func (g *Gateway) projectFleetActionPatch(ctx context.Context, acc *CellAccount,
 	}
 }
 
+// FormatControlError extracts a clean, sanitized message from err without
+// leaking infraerrors.ApplicationError Go struct formatting (code=... metadata=map[]).
+func FormatControlError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var appErr *infraerrors.ApplicationError
+	if errors.As(err, &appErr) && appErr != nil {
+		if msg := SanitizeTelemetryString(appErr.Message); msg != "" {
+			return msg
+		}
+		if reason := SanitizeTelemetryString(appErr.Reason); reason != "" {
+			return reason
+		}
+	}
+	return SanitizeTelemetryString(err.Error())
+}
+
+// GuardAdminProjectionPatch filters stale admin-action projection fields against
+// the locked current account extra row so a post-RPC nodeadm sync that already
+// committed under FOR UPDATE is never clobbered or regressed.
+func GuardAdminProjectionPatch(current, expected, patch map[string]any) {
+	if len(patch) == 0 {
+		return
+	}
+	curSchedulable, _ := current["node_schedulable"].(bool)
+	expSchedulable, _ := expected["node_schedulable"].(bool)
+	curReason, _ := current["node_reason"].(string)
+	expReason, _ := expected["node_reason"].(string)
+	curHealState, _ := current["auto_heal_state"].(string)
+	expHealState, _ := expected["auto_heal_state"].(string)
+	curGen := ExtraInt64(current, "config_generation")
+	expGen := ExtraInt64(expected, "config_generation")
+	curRev := ExtraInt64(current, "revision")
+	expRev := ExtraInt64(expected, "revision")
+
+	patchGen, hasPatchGen := jsonInt64(patch["config_generation"])
+	if hasPatchGen && curGen >= patchGen {
+		delete(patch, "config_generation")
+	}
+
+	// Never write recover_pending_sync unless the locked row is still
+	// unschedulable with node_reason == "auto_heal_circuit_open".
+	isRecoverPending := patch["node_reason"] == "recover_pending_sync" || patch["sync_reason"] == "recover_pending_sync"
+	if isRecoverPending && (curSchedulable || curReason != "auto_heal_circuit_open") {
+		delete(patch, "node_reason")
+		delete(patch, "sync_reason")
+	}
+
+	// Detect whether a fresher post-action nodeadm sync already committed under
+	// the row lock so stale RPC responses never regress fresher sync telemetry.
+	fresherPostSync := (curSchedulable && !expSchedulable) ||
+		(hasPatchGen && patchGen > expGen && curGen >= patchGen) ||
+		(curRev > expRev && (curSchedulable || (curReason != "" && curReason != expReason) || (curHealState != "" && curHealState != expHealState)))
+
+	if fresherPostSync {
+		delete(patch, "node_reason")
+		delete(patch, "sync_reason")
+		delete(patch, "auto_heal_state")
+		delete(patch, "auto_heal_attempts")
+		delete(patch, "last_auto_heal_error")
+		delete(patch, "last_auto_heal_at")
+		delete(patch, "needs_recover")
+		delete(patch, "runs_unknown")
+		delete(patch, "unreconciled_count")
+		delete(patch, "safe_reconcilable_count")
+	}
+}
+
 // GetCellHealthDetail queries live Node Admin health-detail and gracefully
 // falls back to the latest persisted S3-07 snapshot when unreachable.
 func (g *Gateway) GetCellHealthDetail(ctx context.Context, accountID int64) (map[string]any, bool, error) {
@@ -251,10 +321,17 @@ func (g *Gateway) GetCellHealthDetail(ctx context.Context, accountID int64) (map
 	payload, _, err := g.callFleetAction(ctx, acc, ControlActionHealthDetail, nil, "", "")
 	if err != nil {
 		reason := "node_unreachable"
-		if infraerrors.Code(err) == http.StatusNotFound {
+		code := infraerrors.Code(err)
+		switch {
+		case code == http.StatusNotFound:
 			reason = "cell_not_found"
-		} else if safe := SanitizeTelemetryString(err.Error()); safe != "" {
-			reason = safe
+		case code == http.StatusBadGateway || code == http.StatusServiceUnavailable ||
+			code == http.StatusGatewayTimeout || infraerrors.Reason(err) == "CELL_CONTROL_FAILED":
+			reason = "node_unreachable"
+		default:
+			if safe := FormatControlError(err); safe != "" {
+				reason = safe
+			}
 		}
 		return buildSnapshotHealthFallback(acc, reason), true, nil
 	}
@@ -303,7 +380,7 @@ func normalizeHealthDetailSelfHeal(payload map[string]any) {
 	}
 }
 
-func buildRecoverOrResetProjectionPatch(acc *CellAccount, res map[string]any) map[string]any {
+func buildRecoverOrResetProjectionPatch(res map[string]any) map[string]any {
 	if res == nil {
 		return nil
 	}
@@ -317,10 +394,10 @@ func buildRecoverOrResetProjectionPatch(acc *CellAccount, res map[string]any) ma
 			patch["auto_heal_attempts"] = 0
 			patch["last_auto_heal_error"] = ""
 			patch["last_auto_heal_at"] = nil
-			if acc.ExtraString("node_reason") == "auto_heal_circuit_open" {
-				patch["node_reason"] = "recover_pending_sync"
-				patch["sync_reason"] = "recover_pending_sync"
-			}
+			// GuardAdminProjectionPatch evaluates the locked DB row under FOR UPDATE
+			// and only retains recover_pending_sync when still auto_heal_circuit_open.
+			patch["node_reason"] = "recover_pending_sync"
+			patch["sync_reason"] = "recover_pending_sync"
 		}
 	}
 	if len(patch) == 0 {
@@ -360,7 +437,7 @@ func (g *Gateway) RecoverCell(ctx context.Context, accountID int64, req CellReco
 	}
 	res, opID, err := g.callFleetAction(ctx, acc, ControlActionRecover, body, idemKey, "")
 	if err == nil && res != nil {
-		g.projectFleetActionPatch(ctx, acc, buildRecoverOrResetProjectionPatch(acc, res), opID)
+		g.projectFleetActionPatch(ctx, acc, buildRecoverOrResetProjectionPatch(res), opID)
 	}
 	return res, true, err
 }
@@ -377,7 +454,7 @@ func (g *Gateway) ResetCellLedger(ctx context.Context, accountID int64, req Cell
 	}
 	res, opID, err := g.callFleetAction(ctx, acc, ControlActionResetLedger, body, idemKey, "")
 	if err == nil && res != nil {
-		g.projectFleetActionPatch(ctx, acc, buildRecoverOrResetProjectionPatch(acc, res), opID)
+		g.projectFleetActionPatch(ctx, acc, buildRecoverOrResetProjectionPatch(res), opID)
 	}
 	return res, true, err
 }

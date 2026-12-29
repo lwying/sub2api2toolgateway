@@ -908,7 +908,7 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	if c.NeedsRecover != nil {
 		patch["needs_recover"] = *c.NeedsRecover
 	}
-	if c.RunsUnknown != nil || c.AutoHealState != "" || c.AllRolesRunning != nil || strings.TrimSpace(c.ReadinessLatch) != "" {
+	if c.RunsUnknown != nil || strings.TrimSpace(c.ReadinessLatch) != "" {
 		patch["readiness_latch"] = SafeCode(SanitizeTelemetryString(c.ReadinessLatch))
 	}
 	if c.RunsUnknown != nil {

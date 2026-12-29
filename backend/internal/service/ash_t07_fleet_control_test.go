@@ -259,3 +259,56 @@ func TestASHT07BatchDeduplicatesAccountIDs(t *testing.T) {
 	require.Equal(t, 1, calls["/api/v1/node-control/cells/cell-01/recover"])
 	require.Equal(t, 1, calls["/api/v1/node-control/cells/cell-02/recover"])
 }
+
+func TestASHT07BatchControlSanitizesApplicationErrorWithoutStructDump(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":"upstream_down"}`))
+	}))
+	defer srv.Close()
+
+	acc1 := newASHT07TestAccount(1, "node-1", "cell-01", srv.URL)
+	acc2 := newASHT07TestAccount(2, "node-1", "cell-02", srv.URL)
+	acc2.GroupIDs = []int64{99} // outside scoped admin's allowed group 1
+	repo := &ashT07AccountRepo{accounts: map[int64]*Account{1: acc1, 2: acc2}}
+	ledger := cellgateway.NewMemCellLedgerAdapter()
+	for _, a := range []*Account{acc1, acc2} {
+		ledger.PutAccount(cellgateway.CellAccount{
+			ID:          a.ID,
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			GroupIDs:    a.GroupIDs,
+			Credentials: a.Credentials,
+			Extra:       a.Extra,
+		})
+	}
+	gw := cellgateway.NewGateway(nil, ledger, cellgateway.NewHTTPTransportWithTimeouts(time.Second, 2*time.Second))
+	svc := &adminServiceImpl{accountRepo: repo, cellGateway: gw}
+
+	// Admin has accounts.recover for group 1 only -> account 2 (group 99) hits preErr (ApplicationError 404), account 1 hits opErr (502 CELL_CONTROL_FAILED).
+	ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{
+		Policy: adminaccess.Policy{
+			Rules: []adminaccess.Rule{{
+				Permissions:  []string{"accounts.read", "accounts.recover"},
+				GroupIDs:     []int64{1},
+				AccountTypes: []string{AccountTypeAPIKey},
+				Platforms:    []string{PlatformAnthropic},
+			}},
+		},
+	})
+
+	receipt, err := svc.BatchCellControl(ctx, BatchCellControlRequest{
+		AccountIDs: []int64{1, 2},
+		Action:     "recover",
+	})
+	require.NoError(t, err)
+	require.Len(t, receipt.Items, 2)
+	for _, item := range receipt.Items {
+		require.NotEmpty(t, item.Error)
+		require.NotContains(t, item.Error, "metadata=map[]", "item %d leaked ApplicationError struct dump: %q", item.AccountID, item.Error)
+		require.NotContains(t, item.Error, "error: code=", "item %d leaked ApplicationError prefix: %q", item.AccountID, item.Error)
+	}
+	require.Equal(t, "Cell control request failed: upstream_down", receipt.Items[0].Error)
+}
