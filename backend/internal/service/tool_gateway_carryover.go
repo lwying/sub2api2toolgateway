@@ -224,6 +224,7 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 		}
 		if _, logErr := s.usageLogRepo.Create(ctx, logEntry); logErr != nil {
 			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: usage log write aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, logErr)
+			return false
 		}
 	}
 
