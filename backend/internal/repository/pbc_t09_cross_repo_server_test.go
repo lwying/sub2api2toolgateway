@@ -1,0 +1,201 @@
+//go:build integration && pbc_t09_e2e
+
+package repository
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPBCT09E2EServer(t *testing.T) {
+	readyFile := os.Getenv("E2E_READY_FILE")
+	if readyFile == "" {
+		t.Skip("E2E_READY_FILE not set")
+	}
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
+
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: "e2e-" + uuid.NewString(), RateMultiplier: 1.0})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
+	user := mustCreateUser(t, integrationEntClient, &service.User{Balance: 100.0})
+	cleanup.userIDs = append(cleanup.userIDs, user.ID)
+	key := mustCreateApiKey(t, integrationEntClient, &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: uuid.NewString(), Name: "e2e-key"})
+	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
+
+	cfg := &config.Config{Totp: config.TotpConfig{EncryptionKeyConfigured: true, EncryptionKey: strings.Repeat("78", 32)}}
+	adminAccounts := NewAdminAccountRepository(integrationEntClient, integrationDB, nil)
+	adminGroups := NewAdminGroupRepository(integrationEntClient, integrationDB)
+	usageLogs := NewUsageLogRepository(integrationEntClient, integrationDB)
+	usageBilling := NewUsageBillingRepository(integrationEntClient, integrationDB)
+	pricing := service.NewPricingService(cfg, nil)
+	require.NoError(t, pricing.Initialize())
+	billing := service.NewBillingService(cfg, pricing)
+	resolver := service.NewModelPricingResolver(nil, billing)
+
+	// Verify claude-opus-5-6 Fast 2x (priority) cost directly on embedded PricingService + BillingService.
+	fastCost, err := billing.CalculateCostUnified(service.CostInput{
+		Ctx: ctx, Model: "claude-opus-5-6", ServiceTier: "priority",
+		Tokens:   service.UsageTokens{InputTokens: 500, OutputTokens: 2000, CacheReadTokens: 10000, CacheCreation5mTokens: 1000},
+		Resolver: resolver,
+	})
+	require.NoError(t, err)
+	require.InDelta(t, 0.098, fastCost.TotalCost, 1e-9, "claude-opus-5-6 Fast 2x rate mismatch")
+
+	ledger := NewCellLedgerAdapter(integrationEntClient, integrationDB, integrationRedis, nil)
+	cellGw := service.ProvideCellGateway(cfg, ledger, nil)
+	svc := service.ProvideAdminService(
+		cfg, nil, adminGroups, adminAccounts, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, billing, resolver, nil, nil,
+		cellGw, usageBilling, usageLogs,
+	)
+	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	var legacyMode atomic.Bool
+	done := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/tool-gateway/cells/sync", func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(r.Body)
+		body = buf.Bytes()
+		if legacyMode.Load() {
+			var in struct {
+				NodeID string `json:"node_id"`
+				Cells  []struct {
+					CellID      string `json:"cell_id"`
+					Schedulable *bool  `json:"schedulable"`
+				} `json:"cells"`
+			}
+			_ = json.Unmarshal(body, &in)
+			items := make([]map[string]any, 0, len(in.Cells))
+			for _, cell := range in.Cells {
+				sched := true
+				if cell.Schedulable != nil {
+					sched = *cell.Schedulable
+				}
+				items = append(items, map[string]any{"cell_id": cell.CellID, "action": "updated", "schedulable": sched})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"node_id": in.NodeID, "updated": len(items), "items": items}})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, ioNopCloserBytes(body), 16<<20)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = r
+		h.SyncToolGatewayCells(c)
+		for k, vv := range rec.Header() {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	})
+	mux.HandleFunc("/__e2e/legacy-mode", func(w http.ResponseWriter, r *http.Request) {
+		legacyMode.Store(r.URL.Query().Get("on") == "1")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/__e2e/state", func(w http.ResponseWriter, r *http.Request) {
+		var bal float64
+		if qErr := integrationDB.QueryRowContext(r.Context(), `SELECT balance FROM users WHERE id = $1`, user.ID).Scan(&bal); qErr != nil {
+			http.Error(w, qErr.Error(), 500)
+			return
+		}
+		var count int
+		if qErr := integrationDB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND output_tokens > 0`, user.ID).Scan(&count); qErr != nil {
+			http.Error(w, qErr.Error(), 500)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"balance": bal, "settled_logs": count, "opus_fast_2x_cost": fastCost.TotalCost})
+	})
+	mux.HandleFunc("/__e2e/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Seed cell-01 and two bound sessions (with 0-token first hops).
+	nodeID := "e2e-node-01"
+	regBody, _ := json.Marshal(map[string]any{
+		"schema_version": 1, "node_id": nodeID, "ingress_base_url": "https://e2e.example:8443", "target_group_id": group.ID,
+		"cells": []map[string]any{{"cell_id": "cell-01", "api_key": "e2e-secret", "concurrency": 1, "schedulable": true}},
+	})
+	resp, err := http.Post(srv.URL+"/api/v1/admin/tool-gateway/cells/sync", "application/json", bytes.NewReader(regBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var regReply struct {
+		Code int
+		Data service.ToolGatewaySyncResult
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&regReply))
+	require.Zero(t, regReply.Code)
+	accountID := regReply.Data.Items[0].AccountID
+	cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+
+	now := time.Now().UTC()
+	seedSession := func(sid string) {
+		sum := sha256.Sum256([]byte(sid))
+		_, e := integrationDB.ExecContext(ctx, `INSERT INTO tool_gateway_session_owners (session_digest, user_id) VALUES ($1, $2)`, sum[:], user.ID)
+		require.NoError(t, e)
+		t.Cleanup(func() { _, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_owners WHERE session_digest = $1`, sum[:]) })
+		_, e = integrationDB.ExecContext(ctx, `INSERT INTO tool_gateway_session_bindings (group_id, session_id, user_id, account_id, expires_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+			group.ID, sid, user.ID, accountID, now.Add(time.Hour), now.Add(-2*time.Minute))
+		require.NoError(t, e)
+		t.Cleanup(func() { _, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_bindings WHERE group_id = $1 AND session_id = $2`, group.ID, sid) })
+		_, e = usageLogs.Create(ctx, &service.UsageLog{
+			UserID: user.ID, APIKeyID: key.ID, AccountID: accountID, GroupID: &group.ID,
+			RequestID: "e2e-zero-" + uuid.NewString()[:8], Model: "claude-sonnet-5",
+			SessionID: &sid, BillingType: service.BillingTypeBalance, RequestType: service.RequestTypeSync,
+			CreatedAt: now.Add(-1 * time.Minute),
+		})
+		require.NoError(t, e)
+	}
+	sess1 := "e2e-sess-sonnet-" + uuid.NewString()[:8]
+	sess2 := "e2e-sess-opus-" + uuid.NewString()[:8]
+	seedSession(sess1)
+	seedSession(sess2)
+
+	meta, _ := json.Marshal(map[string]any{
+		"url": srv.URL, "node_id": nodeID, "group_id": group.ID, "user_id": user.ID,
+		"account_id": accountID, "session_1": sess1, "session_2": sess2,
+		"opus_fast_2x_cost": fastCost.TotalCost,
+	})
+	require.NoError(t, os.WriteFile(readyFile, meta, 0o600))
+	select {
+	case <-done:
+	case <-time.After(3 * time.Minute):
+		t.Fatal("E2E server timed out waiting for shutdown")
+	}
+}
+
+func ioNopCloserBytes(b []byte) *bytesReadCloser { return &bytesReadCloser{Reader: bytes.NewReader(b)} }
+
+type bytesReadCloser struct{ *bytes.Reader }
+
+func (*bytesReadCloser) Close() error { return nil }

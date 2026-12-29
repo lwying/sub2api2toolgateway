@@ -46,7 +46,7 @@ func TestPBCT02_CarryoverSettlementPostgresIntegration(t *testing.T) {
 
 	svc := service.ProvideAdminService(
 		cfg, nil, adminGroups, adminAccounts, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, billing, nil, nil,
+		integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, billing, nil, nil, nil,
 		cellGw, usageBilling, usageLogs,
 	)
 	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
