@@ -879,7 +879,7 @@ func TestSyncToolGatewayCellsValidatesStickyThresholdsAndProjectsNonResidentialT
 	require.False(t, hasAdminEnter)
 	require.Equal(t, strings.Repeat("ab", 32), acc.Extra["subject_hash"])
 
-	for _, badEnter := range []float64{79.9, 85.1} {
+	for _, badEnter := range []float64{49.9, 100.1, -1.0} {
 		v := valid
 		v.StickyOnlyEnterPercent = &badEnter
 		v.Cells = []ToolGatewaySyncCellInput{{CellID: "cell-01", APIKey: "agw_key_01"}}
@@ -894,6 +894,107 @@ func TestSyncToolGatewayCellsValidatesStickyThresholdsAndProjectsNonResidentialT
 	_, err = s.SyncToolGatewayCells(t.Context(), &v)
 	require.Error(t, err)
 	require.Equal(t, "INVALID_CELL_STICKY_THRESHOLD", infraerrors.Reason(err))
+
+	// Disabled enter=0 with non-zero exit must be rejected.
+	zero, exit10 := 0.0, 10.0
+	vBadDisable := valid
+	vBadDisable.StickyOnlyEnterPercent = &zero
+	vBadDisable.StickyOnlyExitPercent = &exit10
+	vBadDisable.Cells = []ToolGatewaySyncCellInput{{CellID: "cell-01", APIKey: "agw_key_01"}}
+	_, err = s.SyncToolGatewayCells(t.Context(), &vBadDisable)
+	require.Error(t, err)
+	require.Equal(t, "INVALID_CELL_STICKY_THRESHOLD", infraerrors.Reason(err))
+
+	now := time.Now().UTC()
+	obs := now.Add(-time.Minute).Format(time.RFC3339Nano)
+	futureReset := now.Add(2 * time.Hour).Format(time.RFC3339Nano)
+	quotaAt := func(util float64) map[string]any {
+		return map[string]any{
+			"account_binding_generation": 1,
+			"observed_at":                obs,
+			"windows": []any{
+				map[string]any{
+					"kind":        "five_hour",
+					"utilization": util,
+					"freshness":   "fresh",
+					"observed_at": obs,
+					"resets_at":   futureReset,
+				},
+			},
+		}
+	}
+
+	// Sync 92/80: does NOT latch at 88%, DOES latch at 93%.
+	enter92, exit80 := 92.0, 80.0
+	v92At88 := ToolGatewaySyncInput{
+		SchemaVersion:          1,
+		NodeID:                 "node-1",
+		IngressBaseURL:         "https://node.example",
+		TargetGroupID:          7,
+		StickyOnlyEnterPercent: &enter92,
+		StickyOnlyExitPercent:  &exit80,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:                   "cell-01",
+			APIKey:                   "agw_key_01",
+			AccountBindingGeneration: 1,
+			Revision:                 10,
+			QuotaSnapshot:            quotaAt(88.0),
+		}},
+	}
+	res, err = s.SyncToolGatewayCells(t.Context(), &v92At88)
+	require.NoError(t, err)
+	acc, err = ledger.GetAccount(t.Context(), res.Items[0].AccountID)
+	require.NoError(t, err)
+	require.Equal(t, 92.0, acc.Extra["node_sticky_only_enter_percent"])
+	require.Equal(t, 80.0, acc.Extra["node_sticky_only_exit_percent"])
+	require.False(t, cellgateway.EvaluateIntrinsicStickyOnly(acc.ID, acc.Extra, now))
+	_, hasLatch88 := acc.Extra["sticky_only_active"]
+	require.False(t, hasLatch88)
+
+	v92At93 := v92At88
+	v92At93.Cells = []ToolGatewaySyncCellInput{{
+		CellID:                   "cell-01",
+		APIKey:                   "agw_key_01",
+		AccountBindingGeneration: 1,
+		Revision:                 11,
+		QuotaSnapshot:            quotaAt(93.0),
+	}}
+	res, err = s.SyncToolGatewayCells(t.Context(), &v92At93)
+	require.NoError(t, err)
+	acc, err = ledger.GetAccount(t.Context(), res.Items[0].AccountID)
+	require.NoError(t, err)
+	require.True(t, cellgateway.EvaluateIntrinsicStickyOnly(acc.ID, acc.Extra, now))
+	require.Equal(t, true, acc.Extra["sticky_only_active"])
+
+	// Sync 0/0 (disabled) at 94%: persists explicit 0.0, clears prior sticky_only_active=true, and evaluates false!
+	vDisabled := ToolGatewaySyncInput{
+		SchemaVersion:          1,
+		NodeID:                 "node-1",
+		IngressBaseURL:         "https://node.example",
+		TargetGroupID:          7,
+		StickyOnlyEnterPercent: &zero,
+		StickyOnlyExitPercent:  &zero,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:                   "cell-01",
+			APIKey:                   "agw_key_01",
+			AccountBindingGeneration: 1,
+			Revision:                 12,
+			QuotaSnapshot:            quotaAt(94.0),
+		}},
+	}
+	res, err = s.SyncToolGatewayCells(t.Context(), &vDisabled)
+	require.NoError(t, err)
+	acc, err = ledger.GetAccount(t.Context(), res.Items[0].AccountID)
+	require.NoError(t, err)
+	enterVal, enterExists := acc.Extra["node_sticky_only_enter_percent"]
+	exitVal, exitExists := acc.Extra["node_sticky_only_exit_percent"]
+	require.True(t, enterExists)
+	require.True(t, exitExists)
+	require.Equal(t, 0.0, enterVal)
+	require.Equal(t, 0.0, exitVal)
+	require.False(t, cellgateway.EvaluateIntrinsicStickyOnly(acc.ID, acc.Extra, now))
+	_, hasLatchDisabled := acc.Extra["sticky_only_active"]
+	require.False(t, hasLatchDisabled, "disabling sticky-only with 0/0 must clear prior sticky_only_active latch")
 }
 
 func TestSetAccountSchedulableEnforcesDuplicateSubjectNonResidentialGatesAndSingleSurvivorAutoRecovery(t *testing.T) {

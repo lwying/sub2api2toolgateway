@@ -499,7 +499,7 @@ func ValidateAndNormalizeSyncBatch(batch *NodeSyncBatch, cfg *config.Config) (*N
 			effEnter = batch.StickyOnlyEnterPercent
 		}
 		effExit := c.StickyOnlyExitPercent
-		if effExit == nil {
+		if effExit == nil && c.StickyOnlyEnterPercent == nil {
 			effExit = batch.StickyOnlyExitPercent
 		}
 		if err := ValidateStickyThresholds(effEnter, effExit); err != nil {
@@ -579,14 +579,12 @@ func ValidateAndNormalizeSyncBatch(batch *NodeSyncBatch, cfg *config.Config) (*N
 			}
 			c.CarryoverReceipts = validatedReceipts
 		}
-		if c.StickyOnlyEnterPercent == nil && batch.StickyOnlyEnterPercent != nil {
-			v := *batch.StickyOnlyEnterPercent
-			c.StickyOnlyEnterPercent = &v
-		}
-		if c.StickyOnlyExitPercent == nil && batch.StickyOnlyExitPercent != nil {
-			v := *batch.StickyOnlyExitPercent
-			c.StickyOnlyExitPercent = &v
-		}
+		c.StickyOnlyEnterPercent, c.StickyOnlyExitPercent = InheritBatchStickyThresholds(
+			c.StickyOnlyEnterPercent,
+			c.StickyOnlyExitPercent,
+			batch.StickyOnlyEnterPercent,
+			batch.StickyOnlyExitPercent,
+		)
 		if c.APIKey != "" && cipher == nil {
 			var err error
 			cipher, err = newCellKeyCipher(cfg)

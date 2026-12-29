@@ -19,12 +19,12 @@ import (
 
 const (
 	DefaultStickyEnterPercent = 85.0
-	MinStickyEnterPercent     = 80.0
-	MaxStickyEnterPercent     = 85.0
+	MinStickyEnterPercent     = 50.0
+	MaxStickyEnterPercent     = 100.0
 	MaxGroupStickyEnterBound  = 100.0
 
 	DefaultStickyExitPercent = 75.0
-	MinStickyExitPercent     = 50.0
+	MinStickyExitPercent     = 0.0
 
 	StickyResetJitterMin = 60 * time.Second
 	StickyResetJitterMax = 300 * time.Second
@@ -65,29 +65,74 @@ func DefaultStickyPolicy() StickyPolicy {
 	}
 }
 
+func defaultStickyExitForEnter(enter float64) float64 {
+	if enter <= 0 {
+		return 0
+	}
+	if enter > DefaultStickyExitPercent {
+		return DefaultStickyExitPercent
+	}
+	return math.Max(0, enter-10.0)
+}
+
+func applyStickyEnter(policy StickyPolicy, enter float64) StickyPolicy {
+	prevEnter := policy.EnterPercent
+	policy.EnterPercent = enter
+	if enter == 0 {
+		policy.ExitPercent = 0
+		return policy
+	}
+	if prevEnter == 0 || !isValidStickyExit(policy.ExitPercent, enter) {
+		policy.ExitPercent = defaultStickyExitForEnter(enter)
+	}
+	return policy
+}
+
 func isValidPhysicalStickyEnter(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= MinStickyEnterPercent && v <= MaxStickyEnterPercent
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return false
+	}
+	return v == 0 || (v >= MinStickyEnterPercent && v <= MaxStickyEnterPercent)
 }
 
 func isValidGroupStickyEnter(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= MinStickyEnterPercent && v < MaxGroupStickyEnterBound
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return false
+	}
+	return v == 0 || (v >= MinStickyEnterPercent && v <= MaxGroupStickyEnterBound)
 }
 
 func isValidStickyExit(v, enter float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= MinStickyExitPercent && v < enter
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return false
+	}
+	if enter == 0 {
+		return v == 0
+	}
+	return v >= MinStickyExitPercent && v < enter
 }
 
-// ValidateStickyThresholds validates physical node or admin account Sticky-only overrides ([80, 85]).
+// ValidateStickyThresholds validates physical node or admin account Sticky-only overrides
+// (0 = disabled, or enter in [50, 100] with 0 <= exit < enter).
 func ValidateStickyThresholds(enter, exit *float64) error {
 	effectiveEnter := DefaultStickyEnterPercent
 	if enter != nil {
 		if !isValidPhysicalStickyEnter(*enter) {
 			return infraerrors.BadRequest(
 				"INVALID_CELL_STICKY_THRESHOLD",
-				fmt.Sprintf("sticky_only_enter_percent must be between %.0f and %.0f", MinStickyEnterPercent, MaxStickyEnterPercent),
+				fmt.Sprintf("sticky_only_enter_percent must be 0 (disabled) or between %.0f and %.0f", MinStickyEnterPercent, MaxStickyEnterPercent),
 			)
 		}
 		effectiveEnter = *enter
+	}
+	if effectiveEnter == 0 {
+		if exit != nil && (math.IsNaN(*exit) || math.IsInf(*exit, 0) || *exit != 0) {
+			return infraerrors.BadRequest(
+				"INVALID_CELL_STICKY_THRESHOLD",
+				"sticky_only_exit_percent must be 0 or omitted when sticky_only_enter_percent is 0",
+			)
+		}
+		return nil
 	}
 	if exit != nil {
 		if !isValidStickyExit(*exit, effectiveEnter) {
@@ -98,6 +143,32 @@ func ValidateStickyThresholds(enter, exit *float64) error {
 		}
 	}
 	return nil
+}
+
+// InheritBatchStickyThresholds resolves effective per-cell Sticky-only thresholds from
+// optional cell overrides and batch defaults, normalizing (0, nil) -> (0, 0).
+// Returned pointers are always fresh copies and never alias any input pointer.
+func InheritBatchStickyThresholds(cellEnter, cellExit, batchEnter, batchExit *float64) (*float64, *float64) {
+	cellSetEnter := cellEnter != nil
+	var enter, exit *float64
+	if cellSetEnter {
+		v := *cellEnter
+		enter = &v
+	} else if batchEnter != nil {
+		v := *batchEnter
+		enter = &v
+	}
+	if cellExit != nil {
+		v := *cellExit
+		exit = &v
+	} else if enter != nil && *enter == 0 {
+		zero := 0.0
+		exit = &zero
+	} else if !cellSetEnter && batchExit != nil {
+		v := *batchExit
+		exit = &v
+	}
+	return enter, exit
 }
 
 // ValidateAdminStickyExtraUpdates validates optional Sticky-only keys in an admin account extra map.
@@ -268,10 +339,7 @@ func applyAdminStickyOverride(policy StickyPolicy, extra map[string]any) StickyP
 		return policy
 	}
 	if enter, ok := ExtraFloat(extra, AdminStickyEnterExtraKey, LegacyAdminStickyEnterExtraKey); ok && isValidPhysicalStickyEnter(enter) {
-		policy.EnterPercent = enter
-		if !isValidStickyExit(policy.ExitPercent, policy.EnterPercent) {
-			policy.ExitPercent = min(DefaultStickyExitPercent, policy.EnterPercent-1)
-		}
+		policy = applyStickyEnter(policy, enter)
 	}
 	if exit, ok := ExtraFloat(extra, AdminStickyExitExtraKey, LegacyAdminStickyExitExtraKey); ok && isValidStickyExit(exit, policy.EnterPercent) {
 		policy.ExitPercent = exit
@@ -285,10 +353,7 @@ func ResolvePhysicalNodeStickyPolicy(extra map[string]any) StickyPolicy {
 	policy := DefaultStickyPolicy()
 	enter, hasEnter, exit, hasExit := resolveNodeStickyValues(extra)
 	if hasEnter {
-		policy.EnterPercent = enter
-		if !isValidStickyExit(policy.ExitPercent, policy.EnterPercent) {
-			policy.ExitPercent = min(DefaultStickyExitPercent, policy.EnterPercent-1)
-		}
+		policy = applyStickyEnter(policy, enter)
 	}
 	if hasExit && isValidStickyExit(exit, policy.EnterPercent) {
 		policy.ExitPercent = exit
@@ -323,13 +388,11 @@ func ResolveIntrinsicStickyPolicy(extra map[string]any) StickyPolicy {
 //	if nodeEnter > 0: effectiveEnter = min(resolvedEnter, nodeEnter)
 //	effectiveExit = min(resolvedExit, effectiveEnter - 1)
 func ResolveTrafficGroupStickyPolicy(extra map[string]any, groupPolicy *StickyPolicy) StickyPolicy {
-	policy := ResolvePhysicalNodeStickyPolicy(extra)
+	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
+	policy := physPolicy
 	if groupPolicy != nil {
 		if isValidGroupStickyEnter(groupPolicy.EnterPercent) {
-			policy.EnterPercent = groupPolicy.EnterPercent
-			if !isValidStickyExit(policy.ExitPercent, policy.EnterPercent) {
-				policy.ExitPercent = min(DefaultStickyExitPercent, policy.EnterPercent-1)
-			}
+			policy = applyStickyEnter(policy, groupPolicy.EnterPercent)
 		}
 		if isValidStickyExit(groupPolicy.ExitPercent, policy.EnterPercent) {
 			policy.ExitPercent = groupPolicy.ExitPercent
@@ -338,8 +401,17 @@ func ResolveTrafficGroupStickyPolicy(extra map[string]any, groupPolicy *StickyPo
 	policy = applyAdminStickyOverride(policy, extra)
 
 	nodeEnter := PhysicalCellStickyFloorEnter(extra)
-	if nodeEnter > 0 && nodeEnter < policy.EnterPercent {
-		policy.EnterPercent = nodeEnter
+	if nodeEnter > 0 {
+		if policy.EnterPercent <= 0 {
+			policy = physPolicy
+		} else if nodeEnter < policy.EnterPercent {
+			policy.EnterPercent = nodeEnter
+		}
+	}
+	if policy.EnterPercent <= 0 {
+		policy.EnterPercent = 0
+		policy.ExitPercent = 0
+		return policy
 	}
 	if policy.ExitPercent > policy.EnterPercent-1 {
 		policy.ExitPercent = policy.EnterPercent - 1
@@ -373,6 +445,9 @@ func StickyResetJitter(seed string) time.Duration {
 // and prior sticky state wasSticky, preserving sticky state across [resets_at, resets_at+jitter)
 // strictly via (hasUtil && util >= EnterPercent) || (wasSticky && (!hasUtil || util >= ExitPercent)).
 func EvaluateStickyWindows(extra map[string]any, seed string, now time.Time, policy StickyPolicy, wasSticky bool) bool {
+	if policy.EnterPercent <= 0 {
+		return false
+	}
 	quota, _ := extra["quota_snapshot"].(map[string]any)
 	windows, _ := quota["windows"].([]any)
 	if len(windows) == 0 {
@@ -718,9 +793,12 @@ func EvaluateIntrinsicStickyOnly(accountID int64, extra map[string]any, now time
 	if len(extra) == 0 {
 		return false
 	}
+	policy := ResolveIntrinsicStickyPolicy(extra)
+	if policy.EnterPercent <= 0 {
+		return false
+	}
 	health, _ := extra["upstream_health"].(map[string]any)
 	wasSticky := ExtraBool(health, "sticky_only") || ExtraBool(extra, "sticky_only_active")
-	policy := ResolveIntrinsicStickyPolicy(extra)
 	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, policy, wasSticky)
 }
 
@@ -729,6 +807,10 @@ func EvaluateIntrinsicStickyOnly(accountID int64, extra map[string]any, now time
 // resets_at + jitter or been superseded by a newer low-utilization quota_snapshot.
 func HasFreshPhysicalUpstreamStickyVeto(accountID int64, extra map[string]any, now time.Time) bool {
 	if len(extra) == 0 {
+		return false
+	}
+	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
+	if physPolicy.EnterPercent <= 0 {
 		return false
 	}
 	health, _ := extra["upstream_health"].(map[string]any)
@@ -748,7 +830,6 @@ func HasFreshPhysicalUpstreamStickyVeto(accountID int64, extra map[string]any, n
 	if !healthUpdatedAt.IsZero() && !latestQuotaObs.IsZero() && healthUpdatedAt.After(latestQuotaObs) {
 		return true
 	}
-	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
 	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, physPolicy, true)
 }
 
@@ -782,8 +863,17 @@ func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, 
 
 	policy := ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
 	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
-	effectiveEnter := min(policy.EnterPercent, physPolicy.EnterPercent)
-	effectiveExit := min(policy.ExitPercent, physPolicy.ExitPercent)
+	effectiveEnter := policy.EnterPercent
+	effectiveExit := policy.ExitPercent
+	if physPolicy.EnterPercent > 0 && (effectiveEnter <= 0 || physPolicy.EnterPercent < effectiveEnter) {
+		effectiveEnter = physPolicy.EnterPercent
+	}
+	if physPolicy.EnterPercent > 0 && (effectiveExit <= 0 || physPolicy.ExitPercent < effectiveExit) {
+		effectiveExit = physPolicy.ExitPercent
+	}
+	if effectiveEnter <= 0 {
+		return fallback
+	}
 	wasSticky := wasGroupSticky || HasFreshPhysicalUpstreamStickyVeto(accountID, extra, now)
 	jitter := StickyResetJitter(StickySeed(accountID, extra))
 
@@ -933,7 +1023,7 @@ func ParseStickyPolicyFromGroupDescription(desc string) *StickyPolicy {
 	if err != nil || !isValidGroupStickyEnter(enterVal) {
 		return nil
 	}
-	exitVal := DefaultStickyExitPercent
+	exitVal := defaultStickyExitForEnter(enterVal)
 	if len(parts) == 2 {
 		parsedExit, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
 		if err != nil || !isValidStickyExit(parsedExit, enterVal) {
@@ -966,7 +1056,7 @@ func ParseGroupStickyPoliciesJSON(raw string) map[string]StickyPolicy {
 			if !isValidGroupStickyEnter(*item.EnterPercent) {
 				continue
 			}
-			policy.EnterPercent = *item.EnterPercent
+			policy = applyStickyEnter(policy, *item.EnterPercent)
 		}
 		if item.ExitPercent != nil {
 			if !isValidStickyExit(*item.ExitPercent, policy.EnterPercent) {

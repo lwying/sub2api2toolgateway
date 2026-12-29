@@ -91,6 +91,35 @@ func TestToolGatewaySyncHandlerContract(t *testing.T) {
 	require.Equal(t, 0, envelope.Code)
 	require.Equal(t, 3, envelope.Data.Created)
 	require.False(t, envelope.Data.Items[1].Schedulable)
+
+	// 3. Explicit 0/0 sticky-only thresholds survive JSON decoding as non-nil pointers to 0.0.
+	zeroBody := `{
+		"schema_version": 1,
+		"node_id": "us-node-01",
+		"ingress_base_url": "https://198.51.100.10:8443",
+		"target_group_id": 3,
+		"sticky_only_enter_percent": 0,
+		"sticky_only_exit_percent": 0,
+		"cells": [
+			{"cell_id":"cell-01","api_key":"agw_secret_1","sticky_only_enter_percent":0,"sticky_only_exit_percent":0}
+		]
+	}`
+	wZero := httptest.NewRecorder()
+	cZero, _ := gin.CreateTestContext(wZero)
+	cZero.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/tool-gateway/cells/sync", strings.NewReader(zeroBody))
+	cZero.Request.Header.Set("Content-Type", "application/json")
+	h.SyncToolGatewayCells(cZero)
+	require.Equal(t, http.StatusOK, wZero.Code, wZero.Body.String())
+	require.NotNil(t, svc.last)
+	require.NotNil(t, svc.last.StickyOnlyEnterPercent)
+	require.NotNil(t, svc.last.StickyOnlyExitPercent)
+	require.Equal(t, 0.0, *svc.last.StickyOnlyEnterPercent)
+	require.Equal(t, 0.0, *svc.last.StickyOnlyExitPercent)
+	require.Len(t, svc.last.Cells, 1)
+	require.NotNil(t, svc.last.Cells[0].StickyOnlyEnterPercent)
+	require.NotNil(t, svc.last.Cells[0].StickyOnlyExitPercent)
+	require.Equal(t, 0.0, *svc.last.Cells[0].StickyOnlyEnterPercent)
+	require.Equal(t, 0.0, *svc.last.Cells[0].StickyOnlyExitPercent)
 }
 
 func TestToolGatewaySyncIngressLimits(t *testing.T) {

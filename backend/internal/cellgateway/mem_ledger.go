@@ -1403,14 +1403,12 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		c.APIKey = ""
 		c.FreshEmptyVolume = false
 	}
-	if c.StickyOnlyEnterPercent == nil && b.StickyOnlyEnterPercent != nil {
-		v := *b.StickyOnlyEnterPercent
-		c.StickyOnlyEnterPercent = &v
-	}
-	if c.StickyOnlyExitPercent == nil && b.StickyOnlyExitPercent != nil {
-		v := *b.StickyOnlyExitPercent
-		c.StickyOnlyExitPercent = &v
-	}
+	c.StickyOnlyEnterPercent, c.StickyOnlyExitPercent = InheritBatchStickyThresholds(
+		c.StickyOnlyEnterPercent,
+		c.StickyOnlyExitPercent,
+		b.StickyOnlyEnterPercent,
+		b.StickyOnlyExitPercent,
+	)
 	conflict := func() error {
 		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", "conflicting Cell identity or group; reconcile before registration")
 	}
