@@ -89,6 +89,7 @@ func ProvideAdminService(
 	compositeResolver *CompositeRouteResolver,
 	channelCacheInvalidator ChannelCacheInvalidator,
 	billingService *BillingService,
+	pricingResolver *ModelPricingResolver,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	availableModelsCacheInvalidator AvailableModelsCacheInvalidator,
 	cellGateway cellgateway.Turnstile,
@@ -127,6 +128,7 @@ func ProvideAdminService(
 		impl.SetCellGateway(cellGateway)
 		impl.SetUsageBillingRepository(usageBillingRepo)
 		impl.SetUsageLogRepository(usageLogRepo)
+		impl.SetModelPricingResolver(pricingResolver)
 	}
 	return svc
 }

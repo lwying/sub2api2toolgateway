@@ -85,6 +85,18 @@ func (s *adminServiceImpl) settleCarryoverReceipts(ctx context.Context, batch *c
 	}
 }
 
+// carryoverUsageTokens maps the wire receipt's 6 token counters into UsageTokens.
+func carryoverUsageTokens(r CarryoverSettlementReceipt) UsageTokens {
+	return UsageTokens{
+		InputTokens:           int(r.InputTokens),
+		OutputTokens:          int(r.OutputTokens),
+		CacheCreationTokens:   int(r.CacheCreationInputTokens),
+		CacheReadTokens:       int(r.CacheReadInputTokens),
+		CacheCreation5mTokens: int(r.CacheCreation5mTokens),
+		CacheCreation1hTokens: int(r.CacheCreation1hTokens),
+	}
+}
+
 func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, targetGroupID, accountID int64, r CarryoverSettlementReceipt) bool {
 	var observedAt time.Time
 	if r.ObservedAt != "" {
@@ -106,6 +118,19 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 	if groupID <= 0 {
 		groupID = targetGroupID
 	}
+	var group *Group
+	if s.groupRepo != nil && groupID > 0 {
+		if loaded, gErr := s.groupRepo.GetByID(ctx, groupID); gErr == nil {
+			group = loaded
+		} else if !errors.Is(gErr, ErrGroupNotFound) {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: group lookup aborted carryover_id=%s group_id=%d err=%v", r.CarryoverID, groupID, gErr)
+			return false
+		}
+	}
+	pricingAt := observedAt
+	if pricingAt.IsZero() {
+		pricingAt = time.Now().UTC()
+	}
 	rateMultiplier := attr.GroupRateMultiplier
 	if rateMultiplier <= 0 {
 		rateMultiplier = 1.0
@@ -115,30 +140,40 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 			rateMultiplier = *custom
 		}
 	}
+	if group != nil {
+		rateMultiplier *= group.PeakMultiplierAt(pricingAt)
+	}
 	accountRateMultiplier := attr.AccountRateMultiplier
 	if accountRateMultiplier <= 0 {
 		accountRateMultiplier = 1.0
 	}
 
-	tokens := UsageTokens{
-		InputTokens:           int(r.InputTokens),
-		OutputTokens:          int(r.OutputTokens),
-		CacheCreationTokens:   int(r.CacheCreationInputTokens),
-		CacheReadTokens:       int(r.CacheReadInputTokens),
-		CacheCreation5mTokens: int(r.CacheCreation5mTokens),
-		CacheCreation1hTokens: int(r.CacheCreation1hTokens),
+	tokens := carryoverUsageTokens(r)
+	resolver := s.pricingResolver
+	if resolver == nil {
+		resolver = NewModelPricingResolver(nil, s.billingService)
 	}
-	pricingAt := observedAt
-	if pricingAt.IsZero() {
-		pricingAt = time.Now().UTC()
+	var gidPtr *int64
+	if groupID > 0 {
+		g := groupID
+		gidPtr = &g
 	}
+	resolved := resolver.Resolve(ctx, PricingInput{
+		Model:   r.Model,
+		GroupID: gidPtr,
+		Group:   group,
+	})
 	cost, err := s.billingService.CalculateCostUnified(CostInput{
 		Ctx:            ctx,
 		Model:          r.Model,
+		Group:          group,
+		GroupID:        gidPtr,
 		Tokens:         tokens,
+		RequestCount:   1,
 		RateMultiplier: rateMultiplier,
 		PricingAt:      pricingAt,
-		Resolver:       NewModelPricingResolver(nil, s.billingService),
+		Resolver:       resolver,
+		Resolved:       resolved,
 	})
 	if err != nil {
 		logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: cost calculation aborted carryover_id=%s account_id=%d model=%s err=%v", r.CarryoverID, accountID, r.Model, err)
@@ -154,10 +189,10 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 		AccountType:         attr.AccountType,
 		Model:               r.Model,
 		BillingType:         attr.BillingType,
-		InputTokens:         int(r.InputTokens),
-		OutputTokens:        int(r.OutputTokens),
-		CacheCreationTokens: int(r.CacheCreationInputTokens),
-		CacheReadTokens:     int(r.CacheReadInputTokens),
+		InputTokens:         tokens.InputTokens,
+		OutputTokens:        tokens.OutputTokens,
+		CacheCreationTokens: tokens.CacheCreationTokens,
+		CacheReadTokens:     tokens.CacheReadTokens,
 	}
 	isSub := attr.BillingType == BillingTypeSubscription && attr.SubscriptionID != nil && *attr.SubscriptionID > 0
 	if isSub {
@@ -167,7 +202,18 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 	}
 	cmd.APIKeyQuotaCost = cost.ActualCost
 	cmd.APIKeyRateLimitCost = cost.ActualCost
-	if AccountTypeSupportsQuota(attr.AccountType) {
+	if s.accountRepo != nil && accountID > 0 {
+		if acct, acctErr := s.accountRepo.GetByID(ctx, accountID); acctErr == nil && acct != nil {
+			if cost.TotalCost > 0 && acct.SupportsAccountQuota() && acct.HasAnyQuotaLimit() {
+				cmd.AccountQuotaCost = cost.TotalCost * accountRateMultiplier
+				cmd.AccountQuotaHasDailyLimit = acct.GetQuotaDailyLimit() > 0
+				cmd.AccountQuotaHasWeeklyLimit = acct.GetQuotaWeeklyLimit() > 0
+			}
+		} else if acctErr != nil && !errors.Is(acctErr, ErrAccountNotFound) {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: account lookup aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, acctErr)
+			return false
+		}
+	} else if AccountTypeSupportsQuota(attr.AccountType) {
 		cmd.AccountQuotaCost = cost.TotalCost * accountRateMultiplier
 	}
 	cmd.Normalize()

@@ -277,7 +277,7 @@ func TestSyncToolGatewayCells_ImmediatelyInvalidatesModelsListCache(t *testing.T
 		cfg, nil,
 		&staticAdminGroupRepoForSyncStub{group: &Group{ID: groupID, Platform: PlatformAnthropic}},
 		nil,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		gwSvc,
 		ProvideCellGateway(cfg, ledger, nil),
 		nil,

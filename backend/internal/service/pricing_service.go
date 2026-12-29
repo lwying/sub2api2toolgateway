@@ -998,7 +998,13 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 		return rawData, nil
 	}
 	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
+	exactOverridden := make(map[string]bool, len(overrides))
+	canonicalOverrides := make(map[string]json.RawMessage)
 	for name, patch := range overrides {
+		norm := strings.ToLower(strings.TrimSpace(name))
+		if _, locked := firstPartyLockedClaudeModels[norm]; locked {
+			canonicalOverrides[norm] = patch
+		}
 		base, ok := rawData[name]
 		if !ok {
 			continue
@@ -1009,7 +1015,29 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 			continue
 		}
 		rawData[name] = merged
+		exactOverridden[name] = true
 		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
+	}
+	if len(canonicalOverrides) > 0 {
+		for rawKey, base := range rawData {
+			if exactOverridden[rawKey] {
+				continue
+			}
+			canon, locked := canonicalProtectedFirstPartyClaudeModel(rawKey)
+			if !locked || canon == rawKey {
+				continue
+			}
+			patch, ok := canonicalOverrides[canon]
+			if !ok {
+				continue
+			}
+			merged, valid := mergePricingOverrideEntry(base, patch)
+			if !valid {
+				continue
+			}
+			rawData[rawKey] = merged
+			priceOverrides[rawKey] = tokenPriceOverridesFromPatch(patch)
+		}
 	}
 	return rawData, priceOverrides
 }

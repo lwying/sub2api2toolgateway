@@ -231,3 +231,125 @@ func TestPBCT01_NonCoreMergeAntiLopsidedLadderGuard(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(remoteJSON), &checkMap))
 	require.True(t, logSink.ContainsMessageAtLevel("gpt-5.4", "warn"))
 }
+
+func TestPBCT01_CanonicalOverrideBeatsMaterializedFirstPartyAliasKeys(t *testing.T) {
+	t.Run("canonical_override_applies_to_all_aliases", func(t *testing.T) {
+		dir := t.TempDir()
+		overridePath := filepath.Join(dir, "overrides.json")
+		require.NoError(t, os.WriteFile(overridePath, []byte(`{
+			"claude-sonnet-5": {"cache_read_input_token_cost": 1.5e-7}
+		}`), 0644))
+
+		cfg := &config.Config{}
+		cfg.Pricing.OverrideFile = overridePath
+		svc := NewPricingService(cfg, nil)
+
+		remoteJSON := `{
+			"claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"anthropic/claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"global.anthropic.claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"claude-sonnet-5[1m]": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"claude-sonnet-5-20260101": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			}
+		}`
+		data, _, err := svc.buildPricingData([]byte(remoteJSON))
+		require.NoError(t, err)
+		svc.pricingData = data
+		billing := NewBillingService(cfg, svc)
+
+		for _, key := range []string{
+			"claude-sonnet-5",
+			"anthropic/claude-sonnet-5",
+			"global.anthropic.claude-sonnet-5",
+			"claude-sonnet-5[1m]",
+			"claude-sonnet-5-20260101",
+		} {
+			p := svc.GetModelPricing(key)
+			require.NotNil(t, p, key)
+			require.InDelta(t, 1.5e-7, p.CacheReadInputTokenCost, 1e-12, "GetModelPricing(%s)", key)
+
+			cost, err := billing.CalculateCostUnified(CostInput{
+				Ctx:            context.Background(),
+				Model:          key,
+				Tokens:         UsageTokens{CacheReadTokens: 1_000_000},
+				RateMultiplier: 1.0,
+				Resolver:       NewModelPricingResolver(nil, billing),
+			})
+			require.NoError(t, err, key)
+			require.InDelta(t, 0.15, cost.ActualCost, 1e-9, "CalculateCostUnified(%s)", key)
+		}
+	})
+
+	t.Run("exact_alias_override_wins_over_canonical_override", func(t *testing.T) {
+		dir := t.TempDir()
+		overridePath := filepath.Join(dir, "overrides.json")
+		require.NoError(t, os.WriteFile(overridePath, []byte(`{
+			"claude-sonnet-5": {"cache_read_input_token_cost": 1.5e-7},
+			"anthropic/claude-sonnet-5": {"cache_read_input_token_cost": 1.8e-7}
+		}`), 0644))
+
+		cfg := &config.Config{}
+		cfg.Pricing.OverrideFile = overridePath
+		svc := NewPricingService(cfg, nil)
+
+		remoteJSON := `{
+			"claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"anthropic/claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			},
+			"global.anthropic.claude-sonnet-5": {
+				"litellm_provider": "anthropic",
+				"mode": "chat",
+				"input_cost_per_token": 2e-6,
+				"output_cost_per_token": 1e-5,
+				"cache_read_input_token_cost": 2e-7
+			}
+		}`
+		data, _, err := svc.buildPricingData([]byte(remoteJSON))
+		require.NoError(t, err)
+		svc.pricingData = data
+
+		require.InDelta(t, 1.8e-7, svc.GetModelPricing("anthropic/claude-sonnet-5").CacheReadInputTokenCost, 1e-12)
+		require.InDelta(t, 1.5e-7, svc.GetModelPricing("global.anthropic.claude-sonnet-5").CacheReadInputTokenCost, 1e-12)
+		require.InDelta(t, 1.5e-7, svc.GetModelPricing("claude-sonnet-5").CacheReadInputTokenCost, 1e-12)
+	})
+}
