@@ -56,13 +56,21 @@ func openAICompactClientWantsStream(c *gin.Context) bool {
 // 若下游心跳已把响应头提交为 200（见 openAICompactSSEKeepalive），则本函数
 // 必须接管一切写回：非 2xx 或不可合成的响应降级为 response.failed 终止事件，
 // 不能再返回 false（否则调用方的 JSON 写回会与已提交的 SSE 流交错）。
+func isOpenAISSEStreamCommitted(c *gin.Context) bool {
+	if StopOpenAICompactSSEKeepaliveCommitted(c) {
+		return true
+	}
+	return c != nil && c.Writer != nil && c.Writer.Written() &&
+		strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream")
+}
+
 func writeOpenAICompactSSEBridge(c *gin.Context, statusCode int, finalResponse []byte) bool {
 	if c == nil || !openAICompactClientWantsStream(c) {
 		return false
 	}
 	// 先停心跳再写回，避免注释行与最终事件交错；停止后经互斥锁与心跳
 	// goroutine 建立 happens-before，可安全接管 ResponseWriter。
-	committed := StopOpenAICompactSSEKeepaliveCommitted(c)
+	committed := isOpenAISSEStreamCommitted(c)
 	if statusCode < 200 || statusCode >= 300 {
 		if committed {
 			writeOpenAICompactSSEFailure(c, statusCode, finalResponse)

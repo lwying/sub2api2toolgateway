@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -434,10 +435,15 @@ type delegatedOpenAIUsage struct {
 	LogComponent       string
 }
 
+func isUpstreamFailoverError(err error) bool {
+	var failoverErr *service.UpstreamFailoverError
+	return errors.As(err, &failoverErr)
+}
+
 // recordDelegatedCyberPolicyIfMarked 在池委派 OpenAI 网关链的 attempt 返回后做 cyber
 // 事后记录（会话封禁、风控事件、forward 出错时的用量行），与 OpenAI handler 各入口
 // forward 之后的 recordCyberPolicyIfMarked 同口径。无 cyber 标记时为空操作。
-func (h *GatewayHandler) recordDelegatedCyberPolicyIfMarked(c *gin.Context, apiKey *service.APIKey, account *service.Account, subscription *service.UserSubscription, model string, forwardErrored bool, body []byte, channelFields service.ChannelUsageFields) {
+func (h *GatewayHandler) recordDelegatedCyberPolicyIfMarked(c *gin.Context, apiKey *service.APIKey, account *service.Account, subscription *service.UserSubscription, model string, forwardErrored bool, forwardErr error, body []byte, channelFields service.ChannelUsageFields) {
 	if h == nil || h.openAIHandler == nil {
 		return
 	}
@@ -445,9 +451,7 @@ func (h *GatewayHandler) recordDelegatedCyberPolicyIfMarked(c *gin.Context, apiK
 		h.openAIHandler.recordCyberPolicyIfMarked(c, apiKey, account, subscription, model, forwardErrored, body, channelFields, service.HashUsageRequestPayload(body))
 		return
 	}
-	if service.GetOpsOpenAISafety(c) != nil {
-		h.openAIHandler.recordOpenAISafetyIfMarked(c, apiKey, account, model, body)
-	}
+	h.openAIHandler.recordOpenAISafetyIfMarked(c, forwardErr, apiKey, account, model, body)
 }
 
 // compositePoolDelegatedForwardErrorAlreadyCommunicated 按 attempt 实际走的转发链判定

@@ -1230,6 +1230,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			case "response.incomplete":
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, upstreamMessage, "")
+			default:
+				if IsOpenAIRefusalStreamEvent(eventType, upstreamMessage) {
+					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, upstreamMessage, "")
+				}
 			}
 			terminateOnRelayedError := false
 			if eventType == "error" {

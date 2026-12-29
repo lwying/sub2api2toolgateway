@@ -316,3 +316,108 @@ func (h *GatewayHandler) recordGatewayCyberPolicyIfMarked(
 		}
 	}()
 }
+
+// recordOpenAISafetyOutcome handles the terminal outcome of an OpenAI-style
+// upstream safety mark: clears it on failover so retries start clean, or
+// asynchronously records the moderation event with consistent metadata.
+func recordOpenAISafetyOutcome(
+	c *gin.Context,
+	cmSvc *service.ContentModerationService,
+	logOnly bool,
+	forwardErr error,
+	apiKey *service.APIKey,
+	account *service.Account,
+	model string,
+	requestBody []byte,
+) {
+	if c == nil || service.GetOpsCyberPolicy(c) != nil {
+		return
+	}
+	mark := service.GetOpsOpenAISafety(c)
+	if mark == nil {
+		return
+	}
+	if isUpstreamFailoverError(forwardErr) {
+		service.ClearOpsOpenAISafety(c)
+		return
+	}
+	if c.GetBool(openAISafetyRecordedKey) {
+		return
+	}
+	c.Set(openAISafetyRecordedKey, true)
+	if cmSvc == nil {
+		return
+	}
+	model = clientRequestedModel(c, model)
+	requestID := ""
+	if c.Request != nil {
+		requestID = contentModerationRequestID(c.Request.Context())
+	}
+	if requestID == "" && c.Writer != nil {
+		requestID = c.Writer.Header().Get("X-Request-Id")
+	}
+	inboundEndpoint := GetInboundEndpoint(c)
+	upstreamModel := strings.TrimSpace(c.GetString(service.OpsUpstreamModelKey))
+	promptExcerpt := service.ExtractPostModerationAuditText(
+		service.InferContentModerationProtocol(inboundEndpoint, requestBody),
+		requestBody,
+	)
+	in := service.OpenAISafetyRecordInput{
+		LogOnly:           logOnly,
+		IsImageModel:      service.IsImageGenerationSafetyModel(model) || service.IsImageGenerationSafetyModel(upstreamModel),
+		IsImageGeneration: service.IsExplicitImageGenerationIntent(inboundEndpoint, model, requestBody),
+		RequestID:         requestID,
+		Endpoint:          inboundEndpoint,
+		Model:             model,
+		Prompt:            promptExcerpt,
+		Category:          mark.Category,
+		UpstreamStatus:    mark.UpstreamStatus,
+		UpstreamType:      mark.ErrorType,
+		UpstreamCode:      mark.Code,
+		UpstreamMessage:   mark.Message,
+		UpstreamBody:      mark.Body,
+		UpstreamRequestID: mark.UpstreamRequestID,
+	}
+	if apiKey != nil {
+		in.APIKeyID = apiKey.ID
+		in.APIKeyName = apiKey.Name
+		in.GroupID = apiKey.GroupID
+		if apiKey.User != nil {
+			in.UserID = apiKey.User.ID
+			in.UserEmail = apiKey.User.Email
+		}
+		if apiKey.Group != nil {
+			in.GroupName = apiKey.Group.Name
+		}
+	}
+	if account != nil {
+		in.Provider = account.Platform
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), imageSafetyRecordTimeout)
+		defer cancel()
+		cmSvc.RecordOpenAISafetyEvent(ctx, in)
+	}()
+}
+
+// recordGatewayOpenAISafetyIfMarked records non-Claude / compatible-provider
+// upstream safety rejections or refusals observed on GatewayHandler paths,
+// clearing the mark instead when forwardErr triggers failover.
+func (h *GatewayHandler) recordGatewayOpenAISafetyIfMarked(
+	c *gin.Context,
+	forwardErr error,
+	apiKey *service.APIKey,
+	account *service.Account,
+	model string,
+	requestBody []byte,
+) {
+	if h == nil || c == nil || service.GetOpsCyberPolicy(c) != nil || service.GetOpsOpenAISafety(c) == nil {
+		return
+	}
+	requestCtx := context.Background()
+	if c.Request != nil {
+		requestCtx = c.Request.Context()
+	}
+	logOnly := !isUpstreamFailoverError(forwardErr) && h.gatewayCyberPolicyLogOnly(requestCtx, c, apiKey)
+	recordOpenAISafetyOutcome(c, h.gatewayContentModerationService(), logOnly, forwardErr, apiKey, account, model, requestBody)
+}

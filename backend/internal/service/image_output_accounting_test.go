@@ -1,7 +1,16 @@
 package service
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func TestOpenAIImageOutputCounter_TextOnlyMessage(t *testing.T) {
@@ -251,4 +260,126 @@ func TestOpenAIImageOutputCounter_AddJSONResponse_Exported(t *testing.T) {
 			t.Logf("  count=%d", count)
 		})
 	}
+}
+
+func TestOpenAIImageOutputCounter_PartialImageStructuredFilter(t *testing.T) {
+	t.Run("completed_item_with_partial_images_param_and_prompt_mention_still_counts", func(t *testing.T) {
+		sseBody := `data: {"type":"response.output_item.done","item":{"id":"img_1","type":"image_generation_call","status":"completed","partial_images":2,"revised_prompt":"Diagram showing a partial_image pipeline","size":"1024x1024","result":"iVBORw0KGgo="}}
+
+data: {"type":"response.completed","response":{"id":"resp_1","output":[{"id":"img_1","type":"image_generation_call","status":"completed","partial_images":2,"revised_prompt":"Diagram showing a partial_image pipeline","size":"1024x1024","result":"iVBORw0KGgo="}]}}
+
+data: [DONE]`
+
+		counter := newOpenAIImageOutputCounter()
+		counter.AddSSEBody(sseBody)
+		if got := counter.Count(); got != 1 {
+			t.Fatalf("expected 1 completed image, got %d", got)
+		}
+		sizes := counter.Sizes()
+		if len(sizes) != 1 || sizes[0] != "1024x1024" {
+			t.Fatalf("expected size 1024x1024, got %v", sizes)
+		}
+	})
+
+	t.Run("actual_partial_preview_items_remain_filtered", func(t *testing.T) {
+		sseBody := `data: {"type":"response.image_generation_call.partial_image","item_id":"img_1","partial_image_index":0,"partial_image_b64":"AAAA"}
+
+data: {"type":"response.output_item.done","item":{"id":"img_2","type":"image_generation_call","status":"partial_image","result":"BBBB"}}
+
+data: {"type":"response.output_item.done","item":{"id":"img_3","type":"image_generation_call","status":"in_progress","result":"CCCC"}}
+
+data: {"type":"response.output_item.done","item":{"id":"img_4","type":"image_generation_call","status":"completed","partial_image_b64":"DDDD","result":"EEEE"}}
+
+data: [DONE]`
+
+		if got := countOpenAIImageOutputsFromSSEBody(sseBody); got != 0 {
+			t.Fatalf("expected 0 images for partial preview items, got %d", got)
+		}
+	})
+}
+
+func TestOpenAIWSPassthroughImageTracker_PerTurnAndTotalAccounting(t *testing.T) {
+	tracker := newOpenAIWSPassthroughImageTracker()
+
+	// Turn 1: 2 images (one with partial_images config echoed, one deduplicated across done+completed).
+	tracker.Observe(coderws.MessageText, []byte(`{"type":"response.output_item.done","item":{"id":"img_a","type":"image_generation_call","status":"completed","partial_images":1,"size":"1024x1024","result":"AAA"}}`))
+	tracker.Observe(coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_1","output":[{"id":"img_a","type":"image_generation_call","status":"completed","size":"1024x1024","result":"AAA"},{"id":"img_b","type":"image_generation_call","status":"completed","size":"1536x1024","result":"BBB"}]}}`))
+	c1, s1 := tracker.CompleteTurn()
+	require.Equal(t, 2, c1)
+	require.Equal(t, []string{"1024x1024", "1536x1024"}, s1)
+
+	// Turn 2: text-only turn must report 0 images without bleeding Turn 1 counts.
+	tracker.Observe(coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_2","output":[{"id":"msg_1","type":"message","content":[{"type":"output_text","text":"hello"}]}]}}`))
+	c2, s2 := tracker.CompleteTurn()
+	require.Equal(t, 0, c2)
+	require.Empty(t, s2)
+
+	// Unfinished turn 3 emits one completed image item before disconnect.
+	tracker.Observe(coderws.MessageText, []byte(`{"type":"response.output_item.done","item":{"id":"img_c","type":"image_generation_call","status":"completed","size":"1024x1024","result":"CCC"}}`))
+	totalCount, totalSizes := tracker.Finish()
+	require.Equal(t, 3, totalCount)
+	require.Equal(t, []string{"1024x1024", "1536x1024", "1024x1024"}, totalSizes)
+}
+
+func TestOpenAICompatResponsesPaths_CountImageGenerationOutputs(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_img","model":"gpt-image-2.5-sunburst","status":"in_progress"}}`,
+		``,
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"img_1","type":"image_generation_call","status":"completed","size":"1024x1024","result":"iVBORw0KGgo="}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"resp_img","model":"gpt-image-2.5-sunburst","status":"completed","output":[{"id":"img_1","type":"image_generation_call","status":"completed","size":"1024x1024","result":"iVBORw0KGgo="}],"usage":{"input_tokens":20,"output_tokens":10}}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	svc := &OpenAIGatewayService{}
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+
+	newResp := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "X-Request-Id": []string{"req_img"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}
+	}
+
+	t.Run("chat_buffered", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		res, err := svc.handleChatBufferedStreamingResponse(newResp(), c, account, "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", time.Now())
+		require.NoError(t, err)
+		require.Equal(t, 1, res.ImageCount)
+		require.Equal(t, []string{"1024x1024"}, res.ImageOutputSizes)
+	})
+
+	t.Run("chat_streaming", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		res, err := svc.handleChatStreamingResponse(newResp(), c, account, "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", time.Now(), 64)
+		require.NoError(t, err)
+		require.Equal(t, 1, res.ImageCount)
+		require.Equal(t, []string{"1024x1024"}, res.ImageOutputSizes)
+	})
+
+	t.Run("messages_buffered", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		res, err := svc.handleAnthropicBufferedStreamingResponse(newResp(), c, account, "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", time.Now())
+		require.NoError(t, err)
+		require.Equal(t, 1, res.ImageCount)
+		require.Equal(t, []string{"1024x1024"}, res.ImageOutputSizes)
+	})
+
+	t.Run("messages_streaming", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		res, err := svc.handleAnthropicStreamingResponse(newResp(), c, account, "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst", time.Now())
+		require.NoError(t, err)
+		require.Equal(t, 1, res.ImageCount)
+		require.Equal(t, []string{"1024x1024"}, res.ImageOutputSizes)
+	})
 }

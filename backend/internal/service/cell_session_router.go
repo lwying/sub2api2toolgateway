@@ -631,8 +631,8 @@ func (s *GatewayService) doCellIngress(
 		if c != nil {
 			setOpsUpstreamError(c, 0, reason, "")
 		}
-		if classifyUpstreamTransportError(err) != upstreamTransportTransient {
-			s.tempUnscheduleTransportError(ctx, a, reason)
+		if cooldown := classifyUpstreamTransportError(err).cooldown(); cooldown > 0 {
+			s.tempUnscheduleTransportError(ctx, a, reason, cooldown)
 		}
 		if isCellPreWriteDialError(err) {
 			return nil, cellgateway.ErrCellDialRefused

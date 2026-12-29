@@ -1074,8 +1074,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		if service.GetOpsCyberPolicy(c) != nil {
 			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, sessionHashBody, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), getRequestPayloadHash())
-		} else if service.GetOpsOpenAISafety(c) != nil {
-			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, sessionHashBody)
+		} else {
+			h.recordOpenAISafetyIfMarked(c, err, apiKey, account, reqModel, sessionHashBody)
 		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
@@ -1773,9 +1773,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			cyberBlockBodyMsg = body
 		}
 		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyMsg, clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
-		if service.GetOpsCyberPolicy(c) == nil && service.GetOpsOpenAISafety(c) != nil {
-			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)
-		}
+		h.recordOpenAISafetyIfMarked(c, err, apiKey, account, reqModel, body)
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
 		responseLatencyMs := forwardDurationMs
@@ -3844,8 +3842,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				turnUsageFields := turnMapping.ToUsageFields(turnRequestedModel, turnUpstreamModel)
 				cyberMarked := service.GetOpsCyberPolicy(c) != nil
 				h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, turnRequestedModel, turnErr != nil, cyberBlockBody, turnUsageFields, requestPayloadHash)
-				if !cyberMarked && service.GetOpsOpenAISafety(c) != nil {
-					h.recordOpenAISafetyIfMarked(c, apiKey, account, turnRequestedModel, cyberBlockBody)
+				if !cyberMarked {
+					h.recordOpenAISafetyIfMarked(c, turnErr, apiKey, account, turnRequestedModel, cyberBlockBody)
 				}
 				cyberBlockedThisConn, cyberBlockPendingAfterFailover = advanceOpenAIWSCyberBlockState(
 					cyberBlockedThisConn,
@@ -5391,68 +5389,12 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 	}()
 }
 
-func (h *OpenAIGatewayHandler) recordOpenAISafetyIfMarked(c *gin.Context, apiKey *service.APIKey, account *service.Account, model string, requestBody []byte) {
-	if h == nil || c == nil || service.GetOpsCyberPolicy(c) != nil {
+func (h *OpenAIGatewayHandler) recordOpenAISafetyIfMarked(c *gin.Context, forwardErr error, apiKey *service.APIKey, account *service.Account, model string, requestBody []byte) {
+	if h == nil || c == nil || service.GetOpsCyberPolicy(c) != nil || service.GetOpsOpenAISafety(c) == nil {
 		return
 	}
-	mark := service.GetOpsOpenAISafety(c)
-	if mark == nil {
-		return
-	}
-	if c.GetBool(openAISafetyRecordedKey) {
-		return
-	}
-	c.Set(openAISafetyRecordedKey, true)
-	cmSvc := h.contentModerationService
-	if cmSvc == nil {
-		return
-	}
-	model = clientRequestedModel(c, model)
-	requestID := ""
-	if c.Request != nil {
-		requestID = contentModerationRequestID(c.Request.Context())
-	}
-	if requestID == "" {
-		requestID = c.Writer.Header().Get("X-Request-Id")
-	}
-	inboundEndpoint := GetInboundEndpoint(c)
-	promptExcerpt := service.ExtractPostModerationAuditText(
-		service.InferContentModerationProtocol(inboundEndpoint, requestBody),
-		requestBody,
-	)
-	in := service.OpenAISafetyRecordInput{
-		RequestID:         requestID,
-		Endpoint:          inboundEndpoint,
-		Model:             model,
-		Prompt:            promptExcerpt,
-		Category:          mark.Category,
-		UpstreamStatus:    mark.UpstreamStatus,
-		UpstreamType:      mark.ErrorType,
-		UpstreamCode:      mark.Code,
-		UpstreamMessage:   mark.Message,
-		UpstreamBody:      mark.Body,
-		UpstreamRequestID: mark.UpstreamRequestID,
-	}
-	if apiKey != nil {
-		in.APIKeyID = apiKey.ID
-		in.APIKeyName = apiKey.Name
-		in.GroupID = apiKey.GroupID
-		if apiKey.User != nil {
-			in.UserID = apiKey.User.ID
-			in.UserEmail = apiKey.User.Email
-		}
-		if apiKey.Group != nil {
-			in.GroupName = apiKey.Group.Name
-		}
-	}
-	if account != nil {
-		in.Provider = account.Platform
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), imageSafetyRecordTimeout)
-		defer cancel()
-		cmSvc.RecordOpenAISafetyEvent(ctx, in)
-	}()
+	logOnly := !isUpstreamFailoverError(forwardErr) && h.cyberPolicyLogOnly(c, apiKey)
+	recordOpenAISafetyOutcome(c, h.contentModerationService, logOnly, forwardErr, apiKey, account, model, requestBody)
 }
 
 // clearCyberPolicyTurnState resets the cyber mark and recorded guard after a
