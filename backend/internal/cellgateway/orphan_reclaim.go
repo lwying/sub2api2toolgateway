@@ -373,7 +373,7 @@ func (g *Gateway) reclaimAccountOrphans(
 		return
 	}
 
-	detail, err := g.callFleetAction(accCtx, acc, ControlActionHealthDetail, nil, "", "")
+	detail, _, err := g.callFleetAction(accCtx, acc, ControlActionHealthDetail, nil, "", "")
 	if err != nil {
 		slog.Warn("tool_gateway_orphan_reclaim_health_failed",
 			"reason", "rate_limited_orphan_reclaim",
@@ -471,7 +471,7 @@ func (g *Gateway) reclaimAccountOrphans(
 			sessionHasUnstopped[session] = true
 			continue
 		}
-		_, stopErr := g.callFleetAction(accCtx, acc, ControlActionStopRun, stopBody, "", "")
+		_, _, stopErr := g.callFleetAction(accCtx, acc, ControlActionStopRun, stopBody, "", "")
 		if stopErr != nil {
 			slog.Warn("tool_gateway_orphan_reclaim_stop_failed",
 				"reason", "rate_limited_orphan_reclaim",

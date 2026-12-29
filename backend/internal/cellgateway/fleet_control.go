@@ -2,6 +2,7 @@ package cellgateway
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -117,8 +118,11 @@ func ValidateCellStopRunPayload(body map[string]any) error {
 	var fence int64
 	switch f := body["fence"].(type) {
 	case float64:
-		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f <= 0 || f > float64(maxStopRunFence) {
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f <= 0 {
 			return infraerrors.BadRequest("INVALID_STOP_REQUEST", "stop-run fence must be a positive integer")
+		}
+		if f > float64(maxStopRunFence) {
+			return infraerrors.BadRequest("INVALID_STOP_REQUEST", fmt.Sprintf("stop-run fence must be between 1 and %d", maxStopRunFence))
 		}
 		fence = int64(f)
 	case int64:
@@ -127,7 +131,7 @@ func ValidateCellStopRunPayload(body map[string]any) error {
 		fence = int64(f)
 	}
 	if fence <= 0 || fence > maxStopRunFence {
-		return infraerrors.BadRequest("INVALID_STOP_REQUEST", "stop-run fence must be between 1 and 9007199254740991")
+		return infraerrors.BadRequest("INVALID_STOP_REQUEST", fmt.Sprintf("stop-run fence must be between 1 and %d", maxStopRunFence))
 	}
 	return nil
 }
@@ -198,18 +202,6 @@ func (g *Gateway) callFleetAction(
 	body map[string]any,
 	idemKey string,
 	corrID string,
-) (map[string]any, error) {
-	payload, _, err := g.callFleetActionWithMeta(ctx, acc, action, body, idemKey, corrID)
-	return payload, err
-}
-
-func (g *Gateway) callFleetActionWithMeta(
-	ctx context.Context,
-	acc *CellAccount,
-	action ControlAction,
-	body map[string]any,
-	idemKey string,
-	corrID string,
 ) (map[string]any, string, error) {
 	if g.transport == nil {
 		return nil, "", infraerrors.New(http.StatusServiceUnavailable, "CELL_CONTROL_UNAVAILABLE", "Cell control is unavailable")
@@ -256,7 +248,7 @@ func (g *Gateway) GetCellHealthDetail(ctx context.Context, accountID int64) (map
 	if !acc.HasControl() {
 		return buildSnapshotHealthFallback(acc, "control_not_configured"), true, nil
 	}
-	payload, err := g.callFleetAction(ctx, acc, ControlActionHealthDetail, nil, "", "")
+	payload, _, err := g.callFleetAction(ctx, acc, ControlActionHealthDetail, nil, "", "")
 	if err != nil {
 		reason := "node_unreachable"
 		if infraerrors.Code(err) == http.StatusNotFound {
@@ -343,7 +335,7 @@ func (g *Gateway) ReconcileCellHistory(ctx context.Context, accountID int64, ide
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	res, opID, err := g.callFleetActionWithMeta(ctx, acc, ControlActionReconcileHistory, map[string]any{}, idemKey, "")
+	res, opID, err := g.callFleetAction(ctx, acc, ControlActionReconcileHistory, map[string]any{}, idemKey, "")
 	if err == nil && res != nil {
 		if rem, okRem := res["remaining_unknown"].(bool); okRem && !rem {
 			g.projectFleetActionPatch(ctx, acc, map[string]any{
@@ -366,7 +358,7 @@ func (g *Gateway) RecoverCell(ctx context.Context, accountID int64, req CellReco
 	if req.ExpectedGeneration > 0 {
 		body["expected_generation"] = req.ExpectedGeneration
 	}
-	res, opID, err := g.callFleetActionWithMeta(ctx, acc, ControlActionRecover, body, idemKey, "")
+	res, opID, err := g.callFleetAction(ctx, acc, ControlActionRecover, body, idemKey, "")
 	if err == nil && res != nil {
 		g.projectFleetActionPatch(ctx, acc, buildRecoverOrResetProjectionPatch(acc, res), opID)
 	}
@@ -383,7 +375,7 @@ func (g *Gateway) ResetCellLedger(ctx context.Context, accountID int64, req Cell
 	if req.ExpectedGeneration > 0 {
 		body["expected_generation"] = req.ExpectedGeneration
 	}
-	res, opID, err := g.callFleetActionWithMeta(ctx, acc, ControlActionResetLedger, body, idemKey, "")
+	res, opID, err := g.callFleetAction(ctx, acc, ControlActionResetLedger, body, idemKey, "")
 	if err == nil && res != nil {
 		g.projectFleetActionPatch(ctx, acc, buildRecoverOrResetProjectionPatch(acc, res), opID)
 	}
@@ -399,7 +391,7 @@ func (g *Gateway) StopCellRun(ctx context.Context, accountID int64, body map[str
 	if err := ValidateCellStopRunPayload(body); err != nil {
 		return nil, true, err
 	}
-	res, err := g.callFleetAction(ctx, acc, ControlActionStopRun, body, "", "")
+	res, _, err := g.callFleetAction(ctx, acc, ControlActionStopRun, body, "", "")
 	return res, true, err
 }
 
@@ -409,7 +401,7 @@ func (g *Gateway) GetCellSelfHealPolicy(ctx context.Context, accountID int64) (m
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	res, err := g.callFleetAction(ctx, acc, ControlActionGetSelfHealPolicy, nil, "", "")
+	res, _, err := g.callFleetAction(ctx, acc, ControlActionGetSelfHealPolicy, nil, "", "")
 	return res, true, err
 }
 
@@ -419,6 +411,6 @@ func (g *Gateway) SetCellSelfHealPolicy(ctx context.Context, accountID int64, pa
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	res, err := g.callFleetAction(ctx, acc, ControlActionSetSelfHealPolicy, patch, "", "")
+	res, _, err := g.callFleetAction(ctx, acc, ControlActionSetSelfHealPolicy, patch, "", "")
 	return res, true, err
 }

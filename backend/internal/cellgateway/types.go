@@ -707,53 +707,65 @@ type AdmissionReceipt struct {
 	ConfirmedAt     string `json:"confirmed_at"`
 }
 
+// CellHealthTelemetry bundles the 13 ASH-T03 self-heal and readiness fields
+// synced from nodeadm to sub2api across service and repository boundaries.
+type CellHealthTelemetry struct {
+	AllRolesRunning         *bool      `json:"all_roles_running,omitempty"`
+	NeedsRecover            *bool      `json:"needs_recover,omitempty"`
+	ReadinessLatch          string     `json:"readiness_latch,omitempty"`
+	RunsUnknown             *bool      `json:"runs_unknown,omitempty"`
+	UnreconciledCount       *int       `json:"unreconciled_count,omitempty"`
+	SafeReconcilableCount   *int       `json:"safe_reconcilable_count,omitempty"`
+	ActiveRunCount          *int       `json:"active_run_count,omitempty"`
+	MaxApprovalWaitMS       *int64     `json:"max_approval_wait_ms,omitempty"`
+	AutoHealState           string     `json:"auto_heal_state,omitempty"`
+	AutoHealAttempts        *int       `json:"auto_heal_attempts,omitempty"`
+	LastAutoHealAt          *time.Time `json:"last_auto_heal_at,omitempty"`
+	LastAutoHealError       string     `json:"last_auto_heal_error,omitempty"`
+	NodeControlCapabilities []string   `json:"node_control_capabilities,omitempty"`
+}
+
+func (t CellHealthTelemetry) clone() CellHealthTelemetry {
+	out := t
+	out.NodeControlCapabilities = append([]string(nil), t.NodeControlCapabilities...)
+	return out
+}
+
 // NodeSyncCellInput represents one Cell entry in a Node Admin sync bundle.
 type NodeSyncCellInput struct {
-	ConfigGeneration         int64                        `json:"config_generation,omitempty"`
-	AccountBindingGeneration int64                        `json:"account_binding_generation,omitempty"`
-	Revision                 int64                        `json:"revision,omitempty"`
-	ObservedAt               string                       `json:"observed_at,omitempty"`
-	AuthMode                 *string                      `json:"auth_mode,omitempty"`
-	SubscriptionType         *string                      `json:"subscription_type,omitempty"`
-	LoginExpiresAt           *string                      `json:"login_expires_at,omitempty"`
-	LoginExpiresSupported    *bool                        `json:"login_expires_supported,omitempty"`
-	SubjectHash              *string                      `json:"subject_hash,omitempty"`
-	IdentityState            *string                      `json:"identity_state,omitempty"`
-	NodeSchedulable          *bool                        `json:"node_schedulable,omitempty"`
-	NodeReason               *string                      `json:"node_reason,omitempty"`
-	UpstreamHealth           map[string]any               `json:"upstream_health,omitempty"`
-	QuotaSnapshot            map[string]any               `json:"quota_snapshot,omitempty"`
-	ResetCredits             map[string]any               `json:"reset_credits,omitempty"`
-	ResetCreditsSummary      map[string]any               `json:"reset_credits_summary,omitempty"`
-	OperationID              string                       `json:"operation_id,omitempty"`
-	CellID                   string                       `json:"cell_id"`
-	Name                     string                       `json:"name,omitempty"`
-	APIKey                   string                       `json:"api_key,omitempty"`
-	Concurrency              int                          `json:"concurrency,omitempty"`
-	MaxScopes                int                          `json:"max_scopes,omitempty"`
-	MaxMainSessions          int                          `json:"max_main_sessions,omitempty"`
-	Schedulable              *bool                        `json:"schedulable,omitempty"`
-	Reason                   string                       `json:"reason,omitempty"`
-	FreshEmptyVolume         bool                         `json:"fresh_empty_volume,omitempty"`
-	NonResidentialTest       *bool                        `json:"non_residential_test,omitempty"`
-	HistoryFork              *bool                        `json:"history_fork,omitempty"`
-	MainOnly                 *bool                        `json:"main_only,omitempty"`
-	StickyOnlyEnterPercent   *float64                     `json:"sticky_only_enter_percent,omitempty"`
-	StickyOnlyExitPercent    *float64                     `json:"sticky_only_exit_percent,omitempty"`
-	AllRolesRunning          *bool                        `json:"all_roles_running,omitempty"`
-	NeedsRecover             *bool                        `json:"needs_recover,omitempty"`
-	ReadinessLatch           string                       `json:"readiness_latch,omitempty"`
-	RunsUnknown              *bool                        `json:"runs_unknown,omitempty"`
-	UnreconciledCount        *int                         `json:"unreconciled_count,omitempty"`
-	SafeReconcilableCount    *int                         `json:"safe_reconcilable_count,omitempty"`
-	ActiveRunCount           *int                         `json:"active_run_count,omitempty"`
-	MaxApprovalWaitMS        *int64                       `json:"max_approval_wait_ms,omitempty"`
-	AutoHealState            string                       `json:"auto_heal_state,omitempty"`
-	AutoHealAttempts         *int                         `json:"auto_heal_attempts,omitempty"`
-	LastAutoHealAt           *time.Time                   `json:"last_auto_heal_at,omitempty"`
-	LastAutoHealError        string                       `json:"last_auto_heal_error,omitempty"`
-	NodeControlCapabilities  []string                     `json:"node_control_capabilities,omitempty"`
-	CarryoverReceipts        []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
+	ConfigGeneration         int64          `json:"config_generation,omitempty"`
+	AccountBindingGeneration int64          `json:"account_binding_generation,omitempty"`
+	Revision                 int64          `json:"revision,omitempty"`
+	ObservedAt               string         `json:"observed_at,omitempty"`
+	AuthMode                 *string        `json:"auth_mode,omitempty"`
+	SubscriptionType         *string        `json:"subscription_type,omitempty"`
+	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
+	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
+	SubjectHash              *string        `json:"subject_hash,omitempty"`
+	IdentityState            *string        `json:"identity_state,omitempty"`
+	NodeSchedulable          *bool          `json:"node_schedulable,omitempty"`
+	NodeReason               *string        `json:"node_reason,omitempty"`
+	UpstreamHealth           map[string]any `json:"upstream_health,omitempty"`
+	QuotaSnapshot            map[string]any `json:"quota_snapshot,omitempty"`
+	ResetCredits             map[string]any `json:"reset_credits,omitempty"`
+	ResetCreditsSummary      map[string]any `json:"reset_credits_summary,omitempty"`
+	OperationID              string         `json:"operation_id,omitempty"`
+	CellID                   string         `json:"cell_id"`
+	Name                     string         `json:"name,omitempty"`
+	APIKey                   string         `json:"api_key,omitempty"`
+	Concurrency              int            `json:"concurrency,omitempty"`
+	MaxScopes                int            `json:"max_scopes,omitempty"`
+	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
+	Schedulable              *bool          `json:"schedulable,omitempty"`
+	Reason                   string         `json:"reason,omitempty"`
+	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
+	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
+	HistoryFork              *bool          `json:"history_fork,omitempty"`
+	MainOnly                 *bool          `json:"main_only,omitempty"`
+	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
+	CellHealthTelemetry
+	CarryoverReceipts []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
 }
 
 // SanitizeTelemetryString strips control characters, trims whitespace, and
@@ -798,61 +810,17 @@ func SanitizeCapabilities(raw []string) []string {
 	return out
 }
 
-// Projection projects NodeSyncCellInput into accounts.extra patch fields.
-// Node-level sticky thresholds are written strictly to node_sticky_only_* (setting
-// nil when omitted to clear old node baselines) so admin overrides are never clobbered.
-// CellHealthTelemetry bundles the 13 ASH-T03 self-heal and readiness fields
-// synced from nodeadm to sub2api across service and repository boundaries.
-type CellHealthTelemetry struct {
-	AllRolesRunning         *bool      `json:"all_roles_running,omitempty"`
-	NeedsRecover            *bool      `json:"needs_recover,omitempty"`
-	ReadinessLatch          string     `json:"readiness_latch,omitempty"`
-	RunsUnknown             *bool      `json:"runs_unknown,omitempty"`
-	UnreconciledCount       *int       `json:"unreconciled_count,omitempty"`
-	SafeReconcilableCount   *int       `json:"safe_reconcilable_count,omitempty"`
-	ActiveRunCount          *int       `json:"active_run_count,omitempty"`
-	MaxApprovalWaitMS       *int64     `json:"max_approval_wait_ms,omitempty"`
-	AutoHealState           string     `json:"auto_heal_state,omitempty"`
-	AutoHealAttempts        *int       `json:"auto_heal_attempts,omitempty"`
-	LastAutoHealAt          *time.Time `json:"last_auto_heal_at,omitempty"`
-	LastAutoHealError       string     `json:"last_auto_heal_error,omitempty"`
-	NodeControlCapabilities []string   `json:"node_control_capabilities,omitempty"`
-}
-
 func (c NodeSyncCellInput) HealthTelemetry() CellHealthTelemetry {
-	return CellHealthTelemetry{
-		AllRolesRunning:         c.AllRolesRunning,
-		NeedsRecover:            c.NeedsRecover,
-		ReadinessLatch:          c.ReadinessLatch,
-		RunsUnknown:             c.RunsUnknown,
-		UnreconciledCount:       c.UnreconciledCount,
-		SafeReconcilableCount:   c.SafeReconcilableCount,
-		ActiveRunCount:          c.ActiveRunCount,
-		MaxApprovalWaitMS:       c.MaxApprovalWaitMS,
-		AutoHealState:           c.AutoHealState,
-		AutoHealAttempts:        c.AutoHealAttempts,
-		LastAutoHealAt:          c.LastAutoHealAt,
-		LastAutoHealError:       c.LastAutoHealError,
-		NodeControlCapabilities: append([]string(nil), c.NodeControlCapabilities...),
-	}
+	return c.clone()
 }
 
 func (c *NodeSyncCellInput) SetHealthTelemetry(t CellHealthTelemetry) {
-	c.AllRolesRunning = t.AllRolesRunning
-	c.NeedsRecover = t.NeedsRecover
-	c.ReadinessLatch = t.ReadinessLatch
-	c.RunsUnknown = t.RunsUnknown
-	c.UnreconciledCount = t.UnreconciledCount
-	c.SafeReconcilableCount = t.SafeReconcilableCount
-	c.ActiveRunCount = t.ActiveRunCount
-	c.MaxApprovalWaitMS = t.MaxApprovalWaitMS
-	c.AutoHealState = t.AutoHealState
-	c.AutoHealAttempts = t.AutoHealAttempts
-	c.LastAutoHealAt = t.LastAutoHealAt
-	c.LastAutoHealError = t.LastAutoHealError
-	c.NodeControlCapabilities = append([]string(nil), t.NodeControlCapabilities...)
+	c.CellHealthTelemetry = t.clone()
 }
 
+// Projection projects NodeSyncCellInput into accounts.extra patch fields.
+// Node-level sticky thresholds are written strictly to node_sticky_only_* (setting
+// nil when omitted to clear old node baselines) so admin overrides are never clobbered.
 func (c NodeSyncCellInput) Projection() map[string]any {
 	patch := make(map[string]any)
 	for key, value := range map[string]int64{
@@ -980,7 +948,7 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	// extra["node_schedulable"], so force it false whenever circuit_open is set.
 	if reasonStr, _ := patch["node_reason"].(string); healState == "circuit_open" || reasonStr == "auto_heal_circuit_open" {
 		patch["node_schedulable"] = false
-		if reasonStr == "" {
+		if reasonStr == "" || (healState == "circuit_open" && reasonStr == "ready") {
 			patch["node_reason"] = "auto_heal_circuit_open"
 			patch["sync_reason"] = "auto_heal_circuit_open"
 		}

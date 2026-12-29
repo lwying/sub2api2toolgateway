@@ -125,7 +125,7 @@ describe('cellControlHelpers', () => {
       generation: 'gen-1',
       operation_id: 'op-1',
     }
-    for (const bad of ['rt?1', 'rt[1]', 'rt]1', 'rt\\1', 'rt 1', 'a'.repeat(257)]) {
+    for (const bad of ['rt?1', 'rt[1]', 'rt]1', 'rt\\1', 'rt 1', 'rt\u00851', 'a'.repeat(257)]) {
       expect(validateStopRunForm({ ...valid, scope: { ...valid.scope, runtime: bad } })).not.toBeNull()
     }
   })

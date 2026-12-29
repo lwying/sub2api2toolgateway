@@ -2395,7 +2395,7 @@ func (s *RateLimitService) recoverCellAfterSuccessfulTest(ctx context.Context, a
 		return nil
 	}
 	var controlErr error
-	if account.hasCellControl() {
+	if account.HasCellControl() {
 		if s.cellGateway == nil {
 			controlErr = errors.New("cell control is unavailable")
 		} else {
@@ -2410,7 +2410,7 @@ func (s *RateLimitService) recoverCellAfterSuccessfulTest(ctx context.Context, a
 		patch["route_auth_failed"] = false
 		patch["route_auth_failed_at"] = nil
 	}
-	if !account.hasCellControl() {
+	if !account.HasCellControl() {
 		patch["upstream_health"] = nil
 	}
 	if len(patch) > 0 {

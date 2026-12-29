@@ -157,12 +157,21 @@ function utf8ByteLength(val: string): number {
   return utf8Encoder.encode(val).length
 }
 
+export function coerceAllowForcedPolicy<T extends SelfHealPolicy>(pol: T): T {
+  return {
+    ...pol,
+    auto_ledger_reset_allow_forced: pol.auto_ledger_reset_enabled
+      ? Boolean(pol.auto_ledger_reset_allow_forced)
+      : false,
+  }
+}
+
 function isStrictToken(val: unknown): val is string {
   if (typeof val !== 'string' || val.length === 0 || utf8ByteLength(val) > 256) return false
   if (val.trim() !== val || /[\s*?[\]\\]/.test(val)) return false
   for (let i = 0; i < val.length; i++) {
     const code = val.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return false
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return false
   }
   return true
 }
@@ -278,13 +287,11 @@ export function extractSelfHealPolicyPayload(
     }
     backoffSeconds.push(Number(part))
   }
-  const payload: SelfHealPolicy = {
+  const payload: SelfHealPolicy = coerceAllowForcedPolicy({
     auto_reconcile_enabled: draft.auto_reconcile_enabled,
     auto_recover_enabled: draft.auto_recover_enabled,
     auto_ledger_reset_enabled: draft.auto_ledger_reset_enabled,
-    auto_ledger_reset_allow_forced: draft.auto_ledger_reset_enabled
-      ? Boolean(draft.auto_ledger_reset_allow_forced)
-      : false,
+    auto_ledger_reset_allow_forced: draft.auto_ledger_reset_allow_forced,
     auto_reclaim_rate_limited_orphans_enabled: draft.auto_reclaim_rate_limited_orphans_enabled,
     rate_limited_orphan_subagent_grace_seconds: draft.rate_limited_orphan_subagent_grace_seconds,
     rate_limited_orphan_main_grace_seconds: draft.rate_limited_orphan_main_grace_seconds,
@@ -293,7 +300,7 @@ export function extractSelfHealPolicyPayload(
     window_seconds: draft.window_seconds,
     backoff_seconds: backoffSeconds,
     egress_challenge_recovery: draft.egress_challenge_recovery,
-  }
+  })
   const error = validateSelfHealPolicyPatch(payload)
   if (error) {
     return { payload: null, error }

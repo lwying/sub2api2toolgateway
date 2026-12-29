@@ -419,7 +419,7 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 		return nil, fmt.Errorf("account is required")
 	}
 	if account.IsToolGateway() {
-		if !account.hasCellControl() {
+		if !account.HasCellControl() {
 			return cellUsage(account.CellPublicSnapshot("quota_snapshot"), "passive"), nil
 		}
 		if s.cellGateway == nil {

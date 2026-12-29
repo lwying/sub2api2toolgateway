@@ -20,22 +20,24 @@ func TestASHT03SyncTelemetryProjectionAndCircuitOpenForcesUnschedulable(t *testi
 	reason := "auto_heal_circuit_open"
 
 	cell := NodeSyncCellInput{
-		CellID:                  "cell-01",
-		NodeSchedulable:         &schedTrue,
-		NodeReason:              &reason,
-		AllRolesRunning:         &allRoles,
-		NeedsRecover:            &needsRecover,
-		ReadinessLatch:          "termination_unconfirmed",
-		RunsUnknown:             &runsUnknown,
-		UnreconciledCount:       &unrecCount,
-		SafeReconcilableCount:   &safeCount,
-		ActiveRunCount:          &activeCount,
-		MaxApprovalWaitMS:       &maxWait,
-		AutoHealState:           "circuit_open",
-		AutoHealAttempts:        &attempts,
-		LastAutoHealAt:          &lastAt,
-		LastAutoHealError:       "recover_failed\n" + strings.Repeat("x", 400),
-		NodeControlCapabilities: []string{"health-detail", "recover", "recover"},
+		CellID:          "cell-01",
+		NodeSchedulable: &schedTrue,
+		NodeReason:      &reason,
+		CellHealthTelemetry: CellHealthTelemetry{
+			AllRolesRunning:         &allRoles,
+			NeedsRecover:            &needsRecover,
+			ReadinessLatch:          "termination_unconfirmed",
+			RunsUnknown:             &runsUnknown,
+			UnreconciledCount:       &unrecCount,
+			SafeReconcilableCount:   &safeCount,
+			ActiveRunCount:          &activeCount,
+			MaxApprovalWaitMS:       &maxWait,
+			AutoHealState:           "circuit_open",
+			AutoHealAttempts:        &attempts,
+			LastAutoHealAt:          &lastAt,
+			LastAutoHealError:       "recover_failed\n" + strings.Repeat("x", 400),
+			NodeControlCapabilities: []string{"health-detail", "recover", "recover"},
+		},
 	}
 
 	patch := cell.Projection()
@@ -50,6 +52,19 @@ func TestASHT03SyncTelemetryProjectionAndCircuitOpenForcesUnschedulable(t *testi
 	}
 	if errStr, ok := patch["last_auto_heal_error"].(string); !ok || len([]rune(errStr)) > 256 || strings.Contains(errStr, "\n") {
 		t.Fatalf("last_auto_heal_error not sanitized/bounded: %q", errStr)
+	}
+
+	// circuit_open overrides stale "ready" node_reason so UI and routing stay aligned.
+	readyReason := "ready"
+	spoofed := NodeSyncCellInput{
+		CellID:              "cell-spoof",
+		NodeSchedulable:     &schedTrue,
+		NodeReason:          &readyReason,
+		CellHealthTelemetry: CellHealthTelemetry{AutoHealState: "circuit_open"},
+	}
+	sp := spoofed.Projection()
+	if sp["node_schedulable"] != false || sp["node_reason"] != "auto_heal_circuit_open" || sp["sync_reason"] != "auto_heal_circuit_open" {
+		t.Fatalf("circuit_open with ready reason = %+v, want false/auto_heal_circuit_open", sp)
 	}
 
 	// Legacy cell omitting all 13 new fields must NOT synthesize false fault booleans.
@@ -70,13 +85,13 @@ func TestASHT03ValidateSyncBatchRejectsInvalidAutoHealStateAndNegativeCounts(t *
 		IngressBaseURL: "https://node.example.com",
 		TargetGroupID:  1,
 		Cells: []NodeSyncCellInput{
-			{CellID: "cell-01", AutoHealState: "bogus_state"},
+			{CellID: "cell-01", CellHealthTelemetry: CellHealthTelemetry{AutoHealState: "bogus_state"}},
 		},
 	}
 	if _, _, err := ValidateAndNormalizeSyncBatch(badBatch, nil); err == nil {
 		t.Fatal("expected error for invalid auto_heal_state")
 	}
-	badBatch.Cells[0] = NodeSyncCellInput{CellID: "cell-01", UnreconciledCount: &neg}
+	badBatch.Cells[0] = NodeSyncCellInput{CellID: "cell-01", CellHealthTelemetry: CellHealthTelemetry{UnreconciledCount: &neg}}
 	if _, _, err := ValidateAndNormalizeSyncBatch(badBatch, nil); err == nil {
 		t.Fatal("expected error for negative unreconciled_count")
 	}
@@ -86,12 +101,14 @@ func TestASHT03ProjectionClearsStaleLatchAndErrorOnRecovery(t *testing.T) {
 	allRoles := true
 	runsUnknown := false
 	recovered := NodeSyncCellInput{
-		CellID:            "cell-01",
-		AllRolesRunning:   &allRoles,
-		RunsUnknown:       &runsUnknown,
-		ReadinessLatch:    "",
-		AutoHealState:     "idle",
-		LastAutoHealError: "",
+		CellID: "cell-01",
+		CellHealthTelemetry: CellHealthTelemetry{
+			AllRolesRunning:   &allRoles,
+			RunsUnknown:       &runsUnknown,
+			ReadinessLatch:    "",
+			AutoHealState:     "idle",
+			LastAutoHealError: "",
+		},
 	}
 	patch := recovered.Projection()
 	latch, hasLatch := patch["readiness_latch"]

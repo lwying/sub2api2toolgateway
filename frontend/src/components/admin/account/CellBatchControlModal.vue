@@ -88,6 +88,7 @@ import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { batchCellControl, type BatchCellAction, type BatchCellControlReceipt, type SelfHealPolicy } from '@/api/admin/cellControl'
 import {
+  coerceAllowForcedPolicy,
   defaultBatchSelfHealPolicy,
   extractApiErrorMessage,
   sanitizeDisplayMessage,
@@ -138,12 +139,7 @@ async function submit() {
   if (props.accountIds.length === 0 || props.accountIds.length > 50) return
   const policyPayload =
     action.value === 'self-heal-policy'
-      ? {
-          ...policy,
-          auto_ledger_reset_allow_forced: policy.auto_ledger_reset_enabled
-            ? Boolean(policy.auto_ledger_reset_allow_forced)
-            : false,
-        }
+      ? coerceAllowForcedPolicy(policy)
       : undefined
   if (policyPayload) {
     const vErr = validateSelfHealPolicyPatch(policyPayload)

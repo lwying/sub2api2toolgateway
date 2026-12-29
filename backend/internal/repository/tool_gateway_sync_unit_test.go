@@ -147,11 +147,11 @@ func TestCSRT08ApplySyncCellNormalizesConcurrency(t *testing.T) {
 	const node, origin = "node-1", "https://node.example"
 	t.Run("create normalizes legacy MaxActive concurrency to effective max_main_sessions", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			inConcur    int
-			maxScopes   int
-			maxMain     int
-			wantConcur  int
+			name       string
+			inConcur   int
+			maxScopes  int
+			maxMain    int
+			wantConcur int
 		}{
 			{"explicit_12_8_3", 8, 12, 3, 3},
 			{"legacy_blank_9_3_0", 3, 9, 0, 9},
@@ -329,21 +329,23 @@ func TestToServiceSyncInputPreservesAll13ASHT03TelemetryFields(t *testing.T) {
 		TargetGroupID:  7,
 		SnapshotOnly:   true,
 		Cells: []cellgateway.NodeSyncCellInput{{
-			CellID:                  "cell-01",
-			NodeSchedulable:         &nodeSched,
-			AllRolesRunning:         &allRoles,
-			NeedsRecover:            &needsRecover,
-			ReadinessLatch:          "termination_unconfirmed",
-			RunsUnknown:             &runsUnknown,
-			UnreconciledCount:       &unreconciled,
-			SafeReconcilableCount:   &safeReconcilable,
-			ActiveRunCount:          &activeRuns,
-			MaxApprovalWaitMS:       &maxWaitMS,
-			AutoHealState:           "circuit_open",
-			AutoHealAttempts:        &attempts,
-			LastAutoHealAt:          &healAt,
-			LastAutoHealError:       "recover_requires_reconciliation",
-			NodeControlCapabilities: []string{"health_detail", "recover"},
+			CellID:          "cell-01",
+			NodeSchedulable: &nodeSched,
+			CellHealthTelemetry: cellgateway.CellHealthTelemetry{
+				AllRolesRunning:         &allRoles,
+				NeedsRecover:            &needsRecover,
+				ReadinessLatch:          "termination_unconfirmed",
+				RunsUnknown:             &runsUnknown,
+				UnreconciledCount:       &unreconciled,
+				SafeReconcilableCount:   &safeReconcilable,
+				ActiveRunCount:          &activeRuns,
+				MaxApprovalWaitMS:       &maxWaitMS,
+				AutoHealState:           "circuit_open",
+				AutoHealAttempts:        &attempts,
+				LastAutoHealAt:          &healAt,
+				LastAutoHealError:       "recover_requires_reconciliation",
+				NodeControlCapabilities: []string{"health_detail", "recover"},
+			},
 		}},
 	}
 

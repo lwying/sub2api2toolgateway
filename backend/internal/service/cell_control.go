@@ -25,14 +25,10 @@ type CellControlAdminService interface {
 	ClearCellUpstreamState(ctx context.Context, id int64) (bool, error)
 }
 
-func (a *Account) hasCellControl() bool {
-	return a.IsToolGateway() && a.GetCredential("control_base_url") != "" && a.GetCredential("node_control_token") != ""
-}
-
 // HasCellControl reports whether this ToolGateway account has both control_base_url
 // and node_control_token configured without exposing either credential value.
 func (a *Account) HasCellControl() bool {
-	return a.hasCellControl()
+	return a.IsToolGateway() && a.GetCredential("control_base_url") != "" && a.GetCredential("node_control_token") != ""
 }
 
 func (s *adminServiceImpl) RefreshCellUsage(ctx context.Context, id int64, force bool) (map[string]any, bool, error) {
