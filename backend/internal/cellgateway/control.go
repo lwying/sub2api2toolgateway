@@ -577,6 +577,13 @@ func ValidateAndNormalizeSyncBatch(batch *NodeSyncBatch, cfg *config.Config) (*N
 		c.ReadinessLatch = SanitizeTelemetryString(c.ReadinessLatch)
 		c.LastAutoHealError = SanitizeTelemetryString(c.LastAutoHealError)
 		c.NodeControlCapabilities = SanitizeCapabilities(c.NodeControlCapabilities)
+		if len(c.CarryoverReceipts) > 0 {
+			validatedReceipts, err := validateCarryoverReceipts(c.CarryoverReceipts)
+			if err != nil {
+				return nil, nil, err
+			}
+			c.CarryoverReceipts = validatedReceipts
+		}
 		if c.StickyOnlyEnterPercent == nil && batch.StickyOnlyEnterPercent != nil {
 			v := *batch.StickyOnlyEnterPercent
 			c.StickyOnlyEnterPercent = &v

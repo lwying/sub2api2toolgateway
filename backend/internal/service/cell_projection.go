@@ -43,6 +43,7 @@ func (c ToolGatewaySyncCellInput) toCellGateway() cellgateway.NodeSyncCellInput 
 		MainOnly:                 c.MainOnly,
 		StickyOnlyEnterPercent:   c.StickyOnlyEnterPercent,
 		StickyOnlyExitPercent:    c.StickyOnlyExitPercent,
+		CarryoverReceipts:        append([]cellgateway.CarryoverSettlementReceipt(nil), c.CarryoverReceipts...),
 	}
 }
 

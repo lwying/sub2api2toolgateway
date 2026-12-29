@@ -1,0 +1,234 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+)
+
+// CarryoverSettlementReceipt aliases the wire DTO shared with cellgateway.
+type CarryoverSettlementReceipt = cellgateway.CarryoverSettlementReceipt
+
+// ErrCarryoverAttributionNotFound is returned when a carryover receipt cannot
+// be traced to an authoritative active (user, api_key, account, session) chain.
+var ErrCarryoverAttributionNotFound = errors.New("tool gateway carryover attribution not found")
+
+// ToolGatewayCarryoverAttribution holds the server-authoritative billing owner
+// resolved from tool_gateway_session_owners, tool_gateway_session_bindings, and
+// historical usage_logs (including 0-token first hops).
+type ToolGatewayCarryoverAttribution struct {
+	UserID                int64
+	APIKeyID              int64
+	GroupID               int64
+	SubscriptionID        *int64
+	BillingType           int8
+	AccountType           string
+	AccountRateMultiplier float64
+	GroupRateMultiplier   float64
+}
+
+// ToolGatewayCarryoverAttributionRepo resolves server-authoritative attribution
+// for out-of-band carryover settlement receipts without widening UsageLogRepository.
+type ToolGatewayCarryoverAttributionRepo interface {
+	ResolveCarryoverAttribution(ctx context.Context, groupID, accountID int64, sessionID string, observedAt time.Time) (*ToolGatewayCarryoverAttribution, error)
+}
+
+// carryoverUsageLogRequestID maps carryover_id (up to 255 chars, stored verbatim
+// in usage_billing_dedup.request_id) into usage_logs.request_id (VARCHAR(64)).
+func carryoverUsageLogRequestID(carryoverID string) string {
+	if len(carryoverID) <= 64 {
+		return carryoverID
+	}
+	sum := sha256.Sum256([]byte(carryoverID))
+	return "agwc:" + hex.EncodeToString(sum[:])[:59]
+}
+
+func (s *adminServiceImpl) settleCarryoverReceipts(ctx context.Context, batch *cellgateway.NodeSyncBatch, res *ToolGatewaySyncResult) {
+	if s == nil || batch == nil || res == nil {
+		return
+	}
+	byCell := make(map[string][]CarryoverSettlementReceipt, len(batch.Cells))
+	hasAny := false
+	for _, c := range batch.Cells {
+		if len(c.CarryoverReceipts) > 0 {
+			byCell[c.CellID] = c.CarryoverReceipts
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return
+	}
+	if s.carryoverAttrRepo == nil || s.usageBillingRepo == nil || s.billingService == nil {
+		logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: carryover settlement dependencies not configured; leaving receipts unsettled")
+		return
+	}
+
+	for i := range res.Items {
+		item := &res.Items[i]
+		receipts := byCell[item.CellID]
+		if len(receipts) == 0 {
+			continue
+		}
+		if item.AccountID <= 0 || item.Stale || item.Action == "skipped_unregistered" {
+			continue
+		}
+		for _, r := range receipts {
+			if s.settleOneCarryoverReceipt(ctx, batch.TargetGroupID, item.AccountID, r) {
+				item.SettledCarryoverIDs = append(item.SettledCarryoverIDs, r.CarryoverID)
+			}
+		}
+	}
+}
+
+func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, targetGroupID, accountID int64, r CarryoverSettlementReceipt) bool {
+	var observedAt time.Time
+	if r.ObservedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, r.ObservedAt); err == nil {
+			observedAt = parsed.UTC()
+		}
+	}
+	attr, err := s.carryoverAttrRepo.ResolveCarryoverAttribution(ctx, targetGroupID, accountID, r.SessionID, observedAt)
+	if err != nil {
+		if errors.Is(err, ErrCarryoverAttributionNotFound) {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: attribution not found carryover_id=%s account_id=%d", r.CarryoverID, accountID)
+		} else {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: attribution lookup aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, err)
+		}
+		return false
+	}
+
+	groupID := attr.GroupID
+	if groupID <= 0 {
+		groupID = targetGroupID
+	}
+	rateMultiplier := attr.GroupRateMultiplier
+	if rateMultiplier <= 0 {
+		rateMultiplier = 1.0
+	}
+	if s.userGroupRateRepo != nil && groupID > 0 {
+		if custom, err := s.userGroupRateRepo.GetByUserAndGroup(ctx, attr.UserID, groupID); err == nil && custom != nil && *custom >= 0 {
+			rateMultiplier = *custom
+		}
+	}
+	accountRateMultiplier := attr.AccountRateMultiplier
+	if accountRateMultiplier <= 0 {
+		accountRateMultiplier = 1.0
+	}
+
+	tokens := UsageTokens{
+		InputTokens:           int(r.InputTokens),
+		OutputTokens:          int(r.OutputTokens),
+		CacheCreationTokens:   int(r.CacheCreationInputTokens),
+		CacheReadTokens:       int(r.CacheReadInputTokens),
+		CacheCreation5mTokens: int(r.CacheCreation5mTokens),
+		CacheCreation1hTokens: int(r.CacheCreation1hTokens),
+	}
+	pricingAt := observedAt
+	if pricingAt.IsZero() {
+		pricingAt = time.Now().UTC()
+	}
+	cost, err := s.billingService.CalculateCostUnified(CostInput{
+		Ctx:            ctx,
+		Model:          r.Model,
+		Tokens:         tokens,
+		RateMultiplier: rateMultiplier,
+		PricingAt:      pricingAt,
+		Resolver:       NewModelPricingResolver(nil, s.billingService),
+	})
+	if err != nil {
+		logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: cost calculation aborted carryover_id=%s account_id=%d model=%s err=%v", r.CarryoverID, accountID, r.Model, err)
+		return false
+	}
+
+	cmd := &UsageBillingCommand{
+		RequestID:           r.CarryoverID,
+		APIKeyID:            attr.APIKeyID,
+		UserID:              attr.UserID,
+		AccountID:           accountID,
+		SubscriptionID:      attr.SubscriptionID,
+		AccountType:         attr.AccountType,
+		Model:               r.Model,
+		BillingType:         attr.BillingType,
+		InputTokens:         int(r.InputTokens),
+		OutputTokens:        int(r.OutputTokens),
+		CacheCreationTokens: int(r.CacheCreationInputTokens),
+		CacheReadTokens:     int(r.CacheReadInputTokens),
+	}
+	isSub := attr.BillingType == BillingTypeSubscription && attr.SubscriptionID != nil && *attr.SubscriptionID > 0
+	if isSub {
+		cmd.SubscriptionCost = cost.ActualCost
+	} else {
+		cmd.BalanceCost = cost.ActualCost
+	}
+	cmd.APIKeyQuotaCost = cost.ActualCost
+	cmd.APIKeyRateLimitCost = cost.ActualCost
+	if AccountTypeSupportsQuota(attr.AccountType) {
+		cmd.AccountQuotaCost = cost.TotalCost * accountRateMultiplier
+	}
+	cmd.Normalize()
+
+	applyRes, err := s.usageBillingRepo.Apply(ctx, cmd)
+	if err != nil {
+		if errors.Is(err, ErrUsageBillingRequestConflict) {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] error: billing fingerprint conflict carryover_id=%s account_id=%d", r.CarryoverID, accountID)
+		} else {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: billing apply aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, err)
+		}
+		return false
+	}
+
+	if s.usageLogRepo != nil {
+		upReqID := r.CarryoverID
+		if len(upReqID) > 128 {
+			upReqID = upReqID[:128]
+		}
+		billingMode := string(BillingModeToken)
+		grpID := groupID
+		arm := accountRateMultiplier
+		logEntry := &UsageLog{
+			UserID:                    attr.UserID,
+			APIKeyID:                  attr.APIKeyID,
+			AccountID:                 accountID,
+			GroupID:                   &grpID,
+			SubscriptionID:            attr.SubscriptionID,
+			RequestID:                 carryoverUsageLogRequestID(r.CarryoverID),
+			UpstreamRequestID:         &upReqID,
+			Model:                     r.Model,
+			RequestedModel:            r.Model,
+			SessionID:                 &r.SessionID,
+			BillingMode:               &billingMode,
+			InputTokens:               int(r.InputTokens),
+			OutputTokens:              int(r.OutputTokens),
+			CacheCreationTokens:       int(r.CacheCreationInputTokens),
+			CacheReadTokens:           int(r.CacheReadInputTokens),
+			CacheCreation5mTokens:     int(r.CacheCreation5mTokens),
+			CacheCreation1hTokens:     int(r.CacheCreation1hTokens),
+			InputCost:                 cost.InputCost,
+			OutputCost:                cost.OutputCost,
+			CacheCreationCost:         cost.CacheCreationCost,
+			CacheReadCost:             cost.CacheReadCost,
+			TotalCost:                 cost.TotalCost,
+			ActualCost:                cost.ActualCost,
+			RateMultiplier:            rateMultiplier,
+			AccountRateMultiplier:     &arm,
+			LongContextBillingApplied: cost.LongContextBillingApplied,
+			BillingType:               attr.BillingType,
+			RequestType:               RequestTypeSync,
+			Stream:                    false,
+			CreatedAt:                 pricingAt,
+		}
+		if _, logErr := s.usageLogRepo.Create(ctx, logEntry); logErr != nil {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: usage log write aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, logErr)
+		}
+	}
+
+	if applyRes != nil && applyRes.Applied && s.billingCacheService != nil && cmd.BalanceCost > 0 {
+		_ = s.billingCacheService.InvalidateUserBalance(ctx, attr.UserID)
+	}
+	return true
+}

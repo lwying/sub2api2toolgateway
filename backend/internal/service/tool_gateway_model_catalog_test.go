@@ -280,6 +280,8 @@ func TestSyncToolGatewayCells_ImmediatelyInvalidatesModelsListCache(t *testing.T
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		gwSvc,
 		ProvideCellGateway(cfg, ledger, nil),
+		nil,
+		nil,
 	)
 	syncer, ok := adminSvc.(ToolGatewaySyncService)
 	require.True(t, ok)

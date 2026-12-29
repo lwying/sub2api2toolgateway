@@ -739,6 +739,9 @@ type adminServiceImpl struct {
 	// 账号配置或 ToolGateway Cell 套餐状态变更后失效 /v1/models 与 composite 归属缓存
 	availableModelsCacheInvalidator AvailableModelsCacheInvalidator
 	cellGateway                     cellgateway.Turnstile
+	usageBillingRepo                UsageBillingRepository
+	usageLogRepo                    UsageLogRepository
+	carryoverAttrRepo               ToolGatewayCarryoverAttributionRepo
 }
 
 func (s *adminServiceImpl) SetCellGateway(cg cellgateway.Turnstile) {
@@ -746,6 +749,30 @@ func (s *adminServiceImpl) SetCellGateway(cg cellgateway.Turnstile) {
 		return
 	}
 	s.cellGateway = cg
+}
+
+func (s *adminServiceImpl) SetUsageBillingRepository(repo UsageBillingRepository) {
+	if s == nil {
+		return
+	}
+	s.usageBillingRepo = repo
+}
+
+func (s *adminServiceImpl) SetUsageLogRepository(repo UsageLogRepository) {
+	if s == nil {
+		return
+	}
+	s.usageLogRepo = repo
+	if resolver, ok := repo.(ToolGatewayCarryoverAttributionRepo); ok {
+		s.carryoverAttrRepo = resolver
+	}
+}
+
+func (s *adminServiceImpl) SetCarryoverAttributionRepo(repo ToolGatewayCarryoverAttributionRepo) {
+	if s == nil {
+		return
+	}
+	s.carryoverAttrRepo = repo
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。

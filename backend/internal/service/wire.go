@@ -92,6 +92,8 @@ func ProvideAdminService(
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	availableModelsCacheInvalidator AvailableModelsCacheInvalidator,
 	cellGateway cellgateway.Turnstile,
+	usageBillingRepo UsageBillingRepository,
+	usageLogRepo UsageLogRepository,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -123,6 +125,8 @@ func ProvideAdminService(
 	if impl, ok := svc.(*adminServiceImpl); ok {
 		impl.SetAvailableModelsCacheInvalidator(availableModelsCacheInvalidator)
 		impl.SetCellGateway(cellGateway)
+		impl.SetUsageBillingRepository(usageBillingRepo)
+		impl.SetUsageLogRepository(usageLogRepo)
 	}
 	return svc
 }

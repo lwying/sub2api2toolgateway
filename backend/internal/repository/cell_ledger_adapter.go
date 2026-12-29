@@ -477,16 +477,17 @@ func (a *PostgresRedisCellLedgerAdapter) SyncNodeBatch(
 	}
 	for i, it := range res.Items {
 		out.Items[i] = cellgateway.NodeSyncItemResult{
-			Stale:             it.Stale,
-			KeySHA256:         it.KeySHA256,
-			CellID:            it.CellID,
-			AccountID:         it.AccountID,
-			Name:              it.Name,
-			Schedulable:       it.Schedulable,
-			Action:            it.Action,
-			CredentialUpdated: it.CredentialUpdated,
-			Admitted:          it.Admitted,
-			Message:           it.Message,
+			Stale:               it.Stale,
+			KeySHA256:           it.KeySHA256,
+			CellID:              it.CellID,
+			AccountID:           it.AccountID,
+			Name:                it.Name,
+			Schedulable:         it.Schedulable,
+			Action:              it.Action,
+			CredentialUpdated:   it.CredentialUpdated,
+			Admitted:            it.Admitted,
+			Message:             it.Message,
+			SettledCarryoverIDs: append([]string(nil), it.SettledCarryoverIDs...),
 		}
 	}
 	return out, nil
@@ -650,6 +651,7 @@ func toServiceSyncInput(b *cellgateway.NodeSyncBatch) *service.ToolGatewaySyncIn
 			MainOnly:                 c.MainOnly,
 			StickyOnlyEnterPercent:   c.StickyOnlyEnterPercent,
 			StickyOnlyExitPercent:    c.StickyOnlyExitPercent,
+			CarryoverReceipts:        append([]service.CarryoverSettlementReceipt(nil), c.CarryoverReceipts...),
 		}
 	}
 	return &service.ToolGatewaySyncInput{

@@ -25,11 +25,30 @@ const (
 	AccountTypeAPIKey = "apikey"
 	StatusActive      = "active"
 
-	SyncSchemaVersion = 1
-	MaxSyncBatchSize  = 200
-	MaxIdentRunes     = 128
-	MaxAccountNameLen = 100
+	SyncSchemaVersion           = 1
+	MaxSyncBatchSize            = 200
+	MaxIdentRunes               = 128
+	MaxAccountNameLen           = 100
+	MaxCarryoverReceiptsPerCell = 64
+	MaxCarryoverIDLen           = 255
+	CarryoverIDPrefix           = "agw-carry:"
 )
+
+// CarryoverSettlementReceipt carries an out-of-band settled token summary for
+// a bound ToolGateway session whose deferred tool_use usage could not be
+// claimed on the next online HTTP hop (e.g., 95% strict 429 or abandoned run).
+type CarryoverSettlementReceipt struct {
+	CarryoverID              string `json:"carryover_id"`
+	SessionID                string `json:"session_id"`
+	Model                    string `json:"model"`
+	InputTokens              int64  `json:"input_tokens"`
+	OutputTokens             int64  `json:"output_tokens"`
+	CacheReadInputTokens     int64  `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64  `json:"cache_creation_input_tokens"`
+	CacheCreation5mTokens    int64  `json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens    int64  `json:"cache_creation_1h_tokens"`
+	ObservedAt               string `json:"observed_at,omitempty"`
+}
 
 const (
 	ClientRateLimitMessage          = "Current account has reached its rate limit. Please try starting a new conversation."
@@ -690,50 +709,51 @@ type AdmissionReceipt struct {
 
 // NodeSyncCellInput represents one Cell entry in a Node Admin sync bundle.
 type NodeSyncCellInput struct {
-	ConfigGeneration         int64          `json:"config_generation,omitempty"`
-	AccountBindingGeneration int64          `json:"account_binding_generation,omitempty"`
-	Revision                 int64          `json:"revision,omitempty"`
-	ObservedAt               string         `json:"observed_at,omitempty"`
-	AuthMode                 *string        `json:"auth_mode,omitempty"`
-	SubscriptionType         *string        `json:"subscription_type,omitempty"`
-	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
-	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
-	SubjectHash              *string        `json:"subject_hash,omitempty"`
-	IdentityState            *string        `json:"identity_state,omitempty"`
-	NodeSchedulable          *bool          `json:"node_schedulable,omitempty"`
-	NodeReason               *string        `json:"node_reason,omitempty"`
-	UpstreamHealth           map[string]any `json:"upstream_health,omitempty"`
-	QuotaSnapshot            map[string]any `json:"quota_snapshot,omitempty"`
-	ResetCredits             map[string]any `json:"reset_credits,omitempty"`
-	ResetCreditsSummary      map[string]any `json:"reset_credits_summary,omitempty"`
-	OperationID              string         `json:"operation_id,omitempty"`
-	CellID                   string         `json:"cell_id"`
-	Name                     string         `json:"name,omitempty"`
-	APIKey                   string         `json:"api_key,omitempty"`
-	Concurrency              int            `json:"concurrency,omitempty"`
-	MaxScopes                int            `json:"max_scopes,omitempty"`
-	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
-	Schedulable              *bool          `json:"schedulable,omitempty"`
-	Reason                   string         `json:"reason,omitempty"`
-	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
-	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
-	HistoryFork              *bool          `json:"history_fork,omitempty"`
-	MainOnly                 *bool          `json:"main_only,omitempty"`
-	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
-	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
-	AllRolesRunning          *bool          `json:"all_roles_running,omitempty"`
-	NeedsRecover             *bool          `json:"needs_recover,omitempty"`
-	ReadinessLatch           string         `json:"readiness_latch,omitempty"`
-	RunsUnknown              *bool          `json:"runs_unknown,omitempty"`
-	UnreconciledCount        *int           `json:"unreconciled_count,omitempty"`
-	SafeReconcilableCount    *int           `json:"safe_reconcilable_count,omitempty"`
-	ActiveRunCount           *int           `json:"active_run_count,omitempty"`
-	MaxApprovalWaitMS        *int64         `json:"max_approval_wait_ms,omitempty"`
-	AutoHealState            string         `json:"auto_heal_state,omitempty"`
-	AutoHealAttempts         *int           `json:"auto_heal_attempts,omitempty"`
-	LastAutoHealAt           *time.Time     `json:"last_auto_heal_at,omitempty"`
-	LastAutoHealError        string         `json:"last_auto_heal_error,omitempty"`
-	NodeControlCapabilities  []string       `json:"node_control_capabilities,omitempty"`
+	ConfigGeneration         int64                        `json:"config_generation,omitempty"`
+	AccountBindingGeneration int64                        `json:"account_binding_generation,omitempty"`
+	Revision                 int64                        `json:"revision,omitempty"`
+	ObservedAt               string                       `json:"observed_at,omitempty"`
+	AuthMode                 *string                      `json:"auth_mode,omitempty"`
+	SubscriptionType         *string                      `json:"subscription_type,omitempty"`
+	LoginExpiresAt           *string                      `json:"login_expires_at,omitempty"`
+	LoginExpiresSupported    *bool                        `json:"login_expires_supported,omitempty"`
+	SubjectHash              *string                      `json:"subject_hash,omitempty"`
+	IdentityState            *string                      `json:"identity_state,omitempty"`
+	NodeSchedulable          *bool                        `json:"node_schedulable,omitempty"`
+	NodeReason               *string                      `json:"node_reason,omitempty"`
+	UpstreamHealth           map[string]any               `json:"upstream_health,omitempty"`
+	QuotaSnapshot            map[string]any               `json:"quota_snapshot,omitempty"`
+	ResetCredits             map[string]any               `json:"reset_credits,omitempty"`
+	ResetCreditsSummary      map[string]any               `json:"reset_credits_summary,omitempty"`
+	OperationID              string                       `json:"operation_id,omitempty"`
+	CellID                   string                       `json:"cell_id"`
+	Name                     string                       `json:"name,omitempty"`
+	APIKey                   string                       `json:"api_key,omitempty"`
+	Concurrency              int                          `json:"concurrency,omitempty"`
+	MaxScopes                int                          `json:"max_scopes,omitempty"`
+	MaxMainSessions          int                          `json:"max_main_sessions,omitempty"`
+	Schedulable              *bool                        `json:"schedulable,omitempty"`
+	Reason                   string                       `json:"reason,omitempty"`
+	FreshEmptyVolume         bool                         `json:"fresh_empty_volume,omitempty"`
+	NonResidentialTest       *bool                        `json:"non_residential_test,omitempty"`
+	HistoryFork              *bool                        `json:"history_fork,omitempty"`
+	MainOnly                 *bool                        `json:"main_only,omitempty"`
+	StickyOnlyEnterPercent   *float64                     `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent    *float64                     `json:"sticky_only_exit_percent,omitempty"`
+	AllRolesRunning          *bool                        `json:"all_roles_running,omitempty"`
+	NeedsRecover             *bool                        `json:"needs_recover,omitempty"`
+	ReadinessLatch           string                       `json:"readiness_latch,omitempty"`
+	RunsUnknown              *bool                        `json:"runs_unknown,omitempty"`
+	UnreconciledCount        *int                         `json:"unreconciled_count,omitempty"`
+	SafeReconcilableCount    *int                         `json:"safe_reconcilable_count,omitempty"`
+	ActiveRunCount           *int                         `json:"active_run_count,omitempty"`
+	MaxApprovalWaitMS        *int64                       `json:"max_approval_wait_ms,omitempty"`
+	AutoHealState            string                       `json:"auto_heal_state,omitempty"`
+	AutoHealAttempts         *int                         `json:"auto_heal_attempts,omitempty"`
+	LastAutoHealAt           *time.Time                   `json:"last_auto_heal_at,omitempty"`
+	LastAutoHealError        string                       `json:"last_auto_heal_error,omitempty"`
+	NodeControlCapabilities  []string                     `json:"node_control_capabilities,omitempty"`
+	CarryoverReceipts        []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
 }
 
 // SanitizeTelemetryString strips control characters, trims whitespace, and
@@ -930,16 +950,17 @@ type NodeSyncBatch struct {
 
 // NodeSyncItemResult reports the per-Cell outcome of SyncNodeBatch.
 type NodeSyncItemResult struct {
-	Stale             bool   `json:"stale,omitempty"`
-	KeySHA256         string `json:"key_sha256,omitempty"`
-	CellID            string `json:"cell_id"`
-	AccountID         int64  `json:"account_id,omitempty"`
-	Name              string `json:"name,omitempty"`
-	Schedulable       bool   `json:"schedulable"`
-	Action            string `json:"action"`
-	CredentialUpdated bool   `json:"credential_updated,omitempty"`
-	Admitted          bool   `json:"admitted,omitempty"`
-	Message           string `json:"message,omitempty"`
+	Stale               bool     `json:"stale,omitempty"`
+	KeySHA256           string   `json:"key_sha256,omitempty"`
+	CellID              string   `json:"cell_id"`
+	AccountID           int64    `json:"account_id,omitempty"`
+	Name                string   `json:"name,omitempty"`
+	Schedulable         bool     `json:"schedulable"`
+	Action              string   `json:"action"`
+	CredentialUpdated   bool     `json:"credential_updated,omitempty"`
+	Admitted            bool     `json:"admitted,omitempty"`
+	Message             string   `json:"message,omitempty"`
+	SettledCarryoverIDs []string `json:"settled_carryover_ids,omitempty"`
 }
 
 // NodeSyncReceipt summarizes the applied SyncNodeBatch transaction.

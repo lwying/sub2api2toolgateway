@@ -15,37 +15,38 @@ type ToolGatewaySyncService interface {
 }
 
 type ToolGatewaySyncCellInput struct {
-	ConfigGeneration         int64          `json:"config_generation,omitempty"`
-	AccountBindingGeneration int64          `json:"account_binding_generation,omitempty"`
-	Revision                 int64          `json:"revision,omitempty"`
-	ObservedAt               string         `json:"observed_at,omitempty"`
-	AuthMode                 *string        `json:"auth_mode,omitempty"`
-	SubscriptionType         *string        `json:"subscription_type,omitempty"`
-	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
-	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
-	SubjectHash              *string        `json:"subject_hash,omitempty"`
-	IdentityState            *string        `json:"identity_state,omitempty"`
-	NodeSchedulable          *bool          `json:"node_schedulable,omitempty"`
-	NodeReason               *string        `json:"node_reason,omitempty"`
-	UpstreamHealth           map[string]any `json:"upstream_health,omitempty"`
-	QuotaSnapshot            map[string]any `json:"quota_snapshot,omitempty"`
-	ResetCredits             map[string]any `json:"reset_credits,omitempty"`
-	ResetCreditsSummary      map[string]any `json:"reset_credits_summary,omitempty"`
-	OperationID              string         `json:"operation_id,omitempty"`
-	CellID                   string         `json:"cell_id"`
-	Name                     string         `json:"name,omitempty"`
-	APIKey                   string         `json:"api_key,omitempty"`
-	Concurrency              int            `json:"concurrency,omitempty"`
-	MaxScopes                int            `json:"max_scopes,omitempty"`
-	MaxMainSessions          int            `json:"max_main_sessions,omitempty"`
-	Schedulable              *bool          `json:"schedulable,omitempty"`
-	Reason                   string         `json:"reason,omitempty"`
-	FreshEmptyVolume         bool           `json:"fresh_empty_volume,omitempty"`
-	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
-	HistoryFork              *bool          `json:"history_fork,omitempty"`
-	MainOnly                 *bool          `json:"main_only,omitempty"`
-	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
-	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
+	ConfigGeneration         int64                        `json:"config_generation,omitempty"`
+	AccountBindingGeneration int64                        `json:"account_binding_generation,omitempty"`
+	Revision                 int64                        `json:"revision,omitempty"`
+	ObservedAt               string                       `json:"observed_at,omitempty"`
+	AuthMode                 *string                      `json:"auth_mode,omitempty"`
+	SubscriptionType         *string                      `json:"subscription_type,omitempty"`
+	LoginExpiresAt           *string                      `json:"login_expires_at,omitempty"`
+	LoginExpiresSupported    *bool                        `json:"login_expires_supported,omitempty"`
+	SubjectHash              *string                      `json:"subject_hash,omitempty"`
+	IdentityState            *string                      `json:"identity_state,omitempty"`
+	NodeSchedulable          *bool                        `json:"node_schedulable,omitempty"`
+	NodeReason               *string                      `json:"node_reason,omitempty"`
+	UpstreamHealth           map[string]any               `json:"upstream_health,omitempty"`
+	QuotaSnapshot            map[string]any               `json:"quota_snapshot,omitempty"`
+	ResetCredits             map[string]any               `json:"reset_credits,omitempty"`
+	ResetCreditsSummary      map[string]any               `json:"reset_credits_summary,omitempty"`
+	OperationID              string                       `json:"operation_id,omitempty"`
+	CellID                   string                       `json:"cell_id"`
+	Name                     string                       `json:"name,omitempty"`
+	APIKey                   string                       `json:"api_key,omitempty"`
+	Concurrency              int                          `json:"concurrency,omitempty"`
+	MaxScopes                int                          `json:"max_scopes,omitempty"`
+	MaxMainSessions          int                          `json:"max_main_sessions,omitempty"`
+	Schedulable              *bool                        `json:"schedulable,omitempty"`
+	Reason                   string                       `json:"reason,omitempty"`
+	FreshEmptyVolume         bool                         `json:"fresh_empty_volume,omitempty"`
+	NonResidentialTest       *bool                        `json:"non_residential_test,omitempty"`
+	HistoryFork              *bool                        `json:"history_fork,omitempty"`
+	MainOnly                 *bool                        `json:"main_only,omitempty"`
+	StickyOnlyEnterPercent   *float64                     `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent    *float64                     `json:"sticky_only_exit_percent,omitempty"`
+	CarryoverReceipts        []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
 }
 
 type ToolGatewaySyncInput struct {
@@ -62,16 +63,17 @@ type ToolGatewaySyncInput struct {
 }
 
 type ToolGatewaySyncItemResult struct {
-	Stale             bool   `json:"stale,omitempty"`
-	KeySHA256         string `json:"key_sha256,omitempty"`
-	CellID            string `json:"cell_id"`
-	AccountID         int64  `json:"account_id,omitempty"`
-	Name              string `json:"name,omitempty"`
-	Schedulable       bool   `json:"schedulable"`
-	Action            string `json:"action"` // created / updated / skipped_unregistered
-	CredentialUpdated bool   `json:"credential_updated,omitempty"`
-	Admitted          bool   `json:"admitted,omitempty"`
-	Message           string `json:"message,omitempty"`
+	Stale               bool     `json:"stale,omitempty"`
+	KeySHA256           string   `json:"key_sha256,omitempty"`
+	CellID              string   `json:"cell_id"`
+	AccountID           int64    `json:"account_id,omitempty"`
+	Name                string   `json:"name,omitempty"`
+	Schedulable         bool     `json:"schedulable"`
+	Action              string   `json:"action"` // created / updated / skipped_unregistered
+	CredentialUpdated   bool     `json:"credential_updated,omitempty"`
+	Admitted            bool     `json:"admitted,omitempty"`
+	Message             string   `json:"message,omitempty"`
+	SettledCarryoverIDs []string `json:"settled_carryover_ids,omitempty"`
 }
 
 type ToolGatewaySyncResult struct {
@@ -88,12 +90,14 @@ func CellTargetDigest(origin, id, key string) string {
 
 func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *ToolGatewaySyncInput) (*ToolGatewaySyncResult, error) {
 	cgBatch := toCellGatewaySyncBatch(input)
-	if _, _, err := cellgateway.ValidateAndNormalizeSyncBatch(cgBatch, s.cfg); err != nil {
+	cgBatch, _, err := cellgateway.ValidateAndNormalizeSyncBatch(cgBatch, s.cfg)
+	if err != nil {
 		// Defer encryption-key check until group validation passes so bad target_group_id
 		// still returns 400/404 before 503 TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE.
 		if infraerrors.Reason(err) != "TOOL_GATEWAY_SYNC_KEY_UNAVAILABLE" {
 			return nil, err
 		}
+		cgBatch = toCellGatewaySyncBatch(input)
 	}
 
 	if s.groupRepo == nil {
@@ -118,6 +122,11 @@ func (s *adminServiceImpl) SyncToolGatewayCells(ctx context.Context, input *Tool
 		return nil, err
 	}
 	res := fromCellGatewaySyncReceipt(receipt)
+	// Settle out-of-band carryover receipts strictly OUTSIDE ApplyToolGatewaySync's
+	// 5s FOR UPDATE transaction, using independent short billing transactions.
+	if res != nil && cgBatch != nil {
+		s.settleCarryoverReceipts(ctx, cgBatch, res)
+	}
 	if res == nil || res.Created > 0 || res.Updated > 0 || res.Skipped == 0 {
 		s.invalidateAvailableModelsCache(nil, PlatformAnthropic)
 	}
@@ -153,16 +162,17 @@ func fromCellGatewaySyncReceipt(r *cellgateway.NodeSyncReceipt) *ToolGatewaySync
 	items := make([]ToolGatewaySyncItemResult, len(r.Items))
 	for i, it := range r.Items {
 		items[i] = ToolGatewaySyncItemResult{
-			Stale:             it.Stale,
-			KeySHA256:         it.KeySHA256,
-			CellID:            it.CellID,
-			AccountID:         it.AccountID,
-			Name:              it.Name,
-			Schedulable:       it.Schedulable,
-			Action:            it.Action,
-			CredentialUpdated: it.CredentialUpdated,
-			Admitted:          it.Admitted,
-			Message:           it.Message,
+			Stale:               it.Stale,
+			KeySHA256:           it.KeySHA256,
+			CellID:              it.CellID,
+			AccountID:           it.AccountID,
+			Name:                it.Name,
+			Schedulable:         it.Schedulable,
+			Action:              it.Action,
+			CredentialUpdated:   it.CredentialUpdated,
+			Admitted:            it.Admitted,
+			Message:             it.Message,
+			SettledCarryoverIDs: append([]string(nil), it.SettledCarryoverIDs...),
 		}
 	}
 	return &ToolGatewaySyncResult{
