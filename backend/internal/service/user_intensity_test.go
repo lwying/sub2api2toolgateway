@@ -816,3 +816,107 @@ func TestUserIntensityResolverBoundedL1CacheEviction(t *testing.T) {
 	}
 	require.LessOrEqual(t, resolver.Metrics().L1Size, maxEntries, "L1 cache size must stay bounded at maxEntries")
 }
+
+func TestUserIntensityResolverParentDeadlineIsolationAndFlightMapCleanup(t *testing.T) {
+	t.Run("tighter parentCtx deadline fails open without incrementing DBErrorCount or evicting shared healthy flight", func(t *testing.T) {
+		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		started := make(chan struct{})
+		var startOnce sync.Once
+		release := make(chan struct{})
+		var sqlCalls atomic.Int64
+
+		repo := &fakeUserIntensityUsageRepo{
+			fn: func(ctx context.Context, _ int64, _, _ time.Time) (UserIntensityWindowCost, error) {
+				sqlCalls.Add(1)
+				startOnce.Do(func() { close(started) })
+				select {
+				case <-release:
+					return UserIntensityWindowCost{Cost7d: 280.0, Cost5h: 22.0}, nil
+				case <-ctx.Done():
+					return UserIntensityWindowCost{}, ctx.Err()
+				}
+			},
+		}
+		settings := &fakeUserIntensitySettingReader{err: ErrSettingNotFound}
+		resolver := NewUserIntensityResolver(repo, nil, settings, WithUserIntensityNow(clock.Now))
+
+		// Caller A has a 10ms upstream deadline (shorter than 80ms resolveTimeout).
+		ctxA, cancelA := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancelA()
+
+		var snapA, snapB UserIntensitySnapshot
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			snapA = resolver.ResolveSnapshot(ctxA, 701)
+		}()
+		go func() {
+			defer wg.Done()
+			<-started
+			// Caller B joins after Caller A starts (even right around Caller A's 10ms deadline) and shares the healthy flight.
+			snapB = resolver.ResolveSnapshot(context.Background(), 701)
+		}()
+
+		<-started
+		// Wait past Caller A's 10ms deadline, then release SQL at ~25ms.
+		timer := time.NewTimer(25 * time.Millisecond)
+		<-timer.C
+		close(release)
+		wg.Wait()
+
+		require.Equal(t, int64(1), sqlCalls.Load(), "upstream parentCtx timeout must not evict healthy shared flight")
+		require.Equal(t, UserIntensityMedium, snapA.Tier)
+		require.True(t, snapA.Degraded)
+		require.Equal(t, UserIntensityHeavy, snapB.Tier)
+		require.False(t, snapB.Degraded)
+		require.Zero(t, resolver.Metrics().DBErrorCount, "upstream parentCtx deadline must not increment DBErrorCount")
+		require.Zero(t, resolver.Metrics().DegradedCount, "upstream parentCtx deadline must not increment infrastructure DegradedCount")
+		require.Zero(t, resolver.activeUserCallCount())
+	})
+
+	t.Run("overlapping concurrent calls across rotating userIDs leave zero leaked entries in userCalls map", func(t *testing.T) {
+		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		var seq atomic.Int64
+
+		repo := &fakeUserIntensityUsageRepo{
+			fn: func(ctx context.Context, userID int64, _, _ time.Time) (UserIntensityWindowCost, error) {
+				n := seq.Add(1)
+				if n%5 == 0 {
+					return UserIntensityWindowCost{}, errors.New("transient db error")
+				}
+				return UserIntensityWindowCost{Cost7d: float64((userID % 10) * 30), Cost5h: float64(userID % 25)}, nil
+			},
+		}
+		settings := &fakeUserIntensitySettingReader{err: ErrSettingNotFound}
+		// Disable L1 caching (maxEntries=1, maxTTL=1ns) so every rotating wave exercises userCalls acquire/evict concurrency.
+		resolver := NewUserIntensityResolver(
+			repo,
+			nil,
+			settings,
+			WithUserIntensityNow(clock.Now),
+			WithUserIntensityL1MaxEntries(1),
+			WithUserIntensityL1MaxTTL(time.Nanosecond),
+		)
+
+		const workers = 64
+		const rounds = 20
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			w := w
+			go func() {
+				defer wg.Done()
+				for r := 0; r < rounds; r++ {
+					uid := int64((w+r)%16 + 1)
+					tier := resolver.Resolve(context.Background(), uid)
+					require.NotEmpty(t, tier)
+				}
+			}()
+		}
+		wg.Wait()
+
+		require.Zero(t, resolver.activeUserCallCount(), "userCalls map must have 0 leaked entries after all goroutines complete")
+		require.False(t, resolver.hasActivePolicyCall(), "policyCall must be nil after all goroutines complete")
+	})
+}

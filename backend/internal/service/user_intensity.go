@@ -14,7 +14,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -39,6 +38,7 @@ const (
 	defaultUserIntensityPolicyErrBackoff = 5 * time.Second
 	defaultUserIntensityResolveTimeout   = 80 * time.Millisecond
 	defaultUserIntensityWarnInterval     = 30 * time.Second
+	userIntensityEvictSlack              = 2 * time.Millisecond
 
 	userIntensityStagePolicy int32 = 1
 	userIntensityStageRedis  int32 = 2
@@ -322,13 +322,26 @@ type userIntensitySlowResult struct {
 	degraded   bool
 }
 
-type userIntensityFlight struct {
-	stage       atomic.Int32
-	degradeOnce sync.Once
+type userIntensityPolicyCall struct {
+	done         chan struct{}
+	workCtx      context.Context
+	workDeadline time.Time
+	policy       UserIntensityPolicy
+	degraded     bool
+	degradeOnce  sync.Once
+}
+
+type userIntensityCall struct {
+	done         chan struct{}
+	workCtx      context.Context
+	workDeadline time.Time
+	result       userIntensitySlowResult
+	stage        atomic.Int32
+	degradeOnce  sync.Once
 }
 
 // UserIntensityResolver resolves a user's historical scheduling intensity tier
-// with L1 bounded memory cache, L2 Redis cache, singleflight deduplication, and 80ms fail-open.
+// with L1 bounded memory cache, L2 Redis cache, unified single-flight deduplication, and 80ms fail-open.
 type UserIntensityResolver struct {
 	usageRepo      UserIntensityUsageRepository
 	cache          UserIntensityCache
@@ -346,15 +359,14 @@ type UserIntensityResolver struct {
 	policyLoaded    bool
 	policyDegraded  bool
 	policyExpiresAt time.Time
-	policySF        singleflight.Group
 
 	l1Mu      sync.Mutex
 	l1Entries map[int64]*list.Element
 	l1Order   *list.List
 
-	flightsMu sync.Mutex
-	flights   map[string]*userIntensityFlight
-	sf        singleflight.Group
+	flightsMu  sync.Mutex
+	policyCall *userIntensityPolicyCall
+	userCalls  map[int64]*userIntensityCall
 
 	degradedCount    atomic.Int64
 	redisErrorCount  atomic.Int64
@@ -386,7 +398,7 @@ func NewUserIntensityResolver(
 		cachedPolicy:   DefaultUserIntensityPolicy(),
 		l1Entries:      make(map[int64]*list.Element),
 		l1Order:        list.New(),
-		flights:        make(map[string]*userIntensityFlight),
+		userCalls:      make(map[int64]*userIntensityCall),
 	}
 	r.warnFn = defaultUserIntensityWarn
 	for _, opt := range opts {
@@ -498,24 +510,32 @@ func (r *UserIntensityResolver) policyErrorBackoffTTL() time.Duration {
 	return defaultUserIntensityPolicyErrBackoff
 }
 
-func (r *UserIntensityResolver) acquireFlight(key string, initialStage int32) *userIntensityFlight {
+func (r *UserIntensityResolver) evictPolicyCall(call *userIntensityPolicyCall) {
 	r.flightsMu.Lock()
-	defer r.flightsMu.Unlock()
-	if f, ok := r.flights[key]; ok {
-		return f
-	}
-	f := &userIntensityFlight{}
-	f.stage.Store(initialStage)
-	r.flights[key] = f
-	return f
-}
-
-func (r *UserIntensityResolver) releaseFlight(key string, f *userIntensityFlight) {
-	r.flightsMu.Lock()
-	if r.flights[key] == f {
-		delete(r.flights, key)
+	if r.policyCall == call {
+		r.policyCall = nil
 	}
 	r.flightsMu.Unlock()
+}
+
+func (r *UserIntensityResolver) evictUserCall(userID int64, call *userIntensityCall) {
+	r.flightsMu.Lock()
+	if r.userCalls[userID] == call {
+		delete(r.userCalls, userID)
+	}
+	r.flightsMu.Unlock()
+}
+
+func (r *UserIntensityResolver) activeUserCallCount() int {
+	r.flightsMu.Lock()
+	defer r.flightsMu.Unlock()
+	return len(r.userCalls)
+}
+
+func (r *UserIntensityResolver) hasActivePolicyCall() bool {
+	r.flightsMu.Lock()
+	defer r.flightsMu.Unlock()
+	return r.policyCall != nil
 }
 
 func (r *UserIntensityResolver) loadPolicy(
@@ -540,39 +560,47 @@ func (r *UserIntensityResolver) loadPolicy(
 		return DefaultUserIntensityPolicy(), true
 	}
 
-	type policyResult struct {
-		policy   UserIntensityPolicy
-		degraded bool
+	// Single unified flightsMu lock eliminates any split-lock TOCTOU or leaked map entries.
+	r.flightsMu.Lock()
+	if call := r.policyCall; call != nil && call.workCtx.Err() == nil {
+		r.flightsMu.Unlock()
+		return r.waitPolicyCall(parentCtx, resolveCtx, userID, call)
 	}
 
-	const policyFlightKey = "policy:" + SettingKeyToolGatewayUserIntensityPolicy
-	flight := r.acquireFlight(policyFlightKey, userIntensityStagePolicy)
+	workCtx, workCancel := context.WithTimeout(context.WithoutCancel(parentCtx), r.resolveTimeout)
+	workDeadline, _ := workCtx.Deadline()
+	call := &userIntensityPolicyCall{
+		done:         make(chan struct{}),
+		workCtx:      workCtx,
+		workDeadline: workDeadline,
+		policy:       DefaultUserIntensityPolicy(),
+		degraded:     true,
+	}
+	r.policyCall = call
+	r.flightsMu.Unlock()
 
-	ch := r.policySF.DoChan(SettingKeyToolGatewayUserIntensityPolicy, func() (any, error) {
-		// Double-check policy cache in case a preceding flight just populated it.
-		r.policyMu.RLock()
-		if r.policyLoaded && now.Before(r.policyExpiresAt) {
-			p := r.cachedPolicy
-			degraded := r.policyDegraded
-			r.policyMu.RUnlock()
-			r.releaseFlight(policyFlightKey, flight)
-			return policyResult{policy: p, degraded: degraded}, nil
-		}
-		r.policyMu.RUnlock()
-
-		// Isolate singleflight I/O from individual caller cancellation while enforcing hard resolveTimeout.
-		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(parentCtx), r.resolveTimeout)
-		stopForget := context.AfterFunc(workCtx, func() {
+	go func() {
+		stopEvict := context.AfterFunc(workCtx, func() {
 			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-				r.policySF.Forget(SettingKeyToolGatewayUserIntensityPolicy)
-				r.releaseFlight(policyFlightKey, flight)
+				r.evictPolicyCall(call)
 			}
 		})
 		defer func() {
-			stopForget()
+			stopEvict()
 			workCancel()
-			r.releaseFlight(policyFlightKey, flight)
+			r.evictPolicyCall(call)
+			close(call.done)
 		}()
+
+		// Double-check policy cache in case a preceding flight just populated it.
+		r.policyMu.RLock()
+		if r.policyLoaded && now.Before(r.policyExpiresAt) {
+			call.policy = r.cachedPolicy
+			call.degraded = r.policyDegraded
+			r.policyMu.RUnlock()
+			return
+		}
+		r.policyMu.RUnlock()
 
 		raw, err := r.settingReader.GetValue(workCtx, SettingKeyToolGatewayUserIntensityPolicy)
 		if err != nil {
@@ -581,44 +609,53 @@ func (r *UserIntensityResolver) loadPolicy(
 				if workCtx.Err() == nil {
 					r.storePolicy(def, false, now, r.policyCacheTTL)
 				}
-				return policyResult{policy: def, degraded: false}, nil
+				call.policy = def
+				call.degraded = false
+				return
 			}
-			r.recordFlightDegradation(flight, "policy_read", userID, err, false, true)
+			r.recordOnceDegradation(&call.degradeOnce, "policy_read", userID, err, false, true)
 			if workCtx.Err() == nil {
 				r.storePolicy(DefaultUserIntensityPolicy(), true, now, r.policyErrorBackoffTTL())
 			}
-			return policyResult{policy: DefaultUserIntensityPolicy(), degraded: true}, nil
+			return
 		}
 
 		if workCtx.Err() != nil {
-			r.recordFlightDegradation(flight, "policy_timeout", userID, workCtx.Err(), false, true)
-			return policyResult{policy: DefaultUserIntensityPolicy(), degraded: true}, nil
+			r.recordOnceDegradation(&call.degradeOnce, "policy_timeout", userID, workCtx.Err(), false, true)
+			return
 		}
 
 		parsed, parseErr := ParseUserIntensityPolicy(raw)
 		if parseErr != nil {
-			r.recordFlightDegradation(flight, "policy_parse", userID, parseErr, false, false)
+			r.recordOnceDegradation(&call.degradeOnce, "policy_parse", userID, parseErr, false, false)
 			r.storePolicy(DefaultUserIntensityPolicy(), true, now, r.policyErrorBackoffTTL())
-			return policyResult{policy: DefaultUserIntensityPolicy(), degraded: true}, nil
+			return
 		}
 
 		r.storePolicy(parsed, false, now, r.policyCacheTTL)
-		return policyResult{policy: parsed, degraded: false}, nil
-	})
+		call.policy = parsed
+		call.degraded = false
+	}()
 
+	return r.waitPolicyCall(parentCtx, resolveCtx, userID, call)
+}
+
+func (r *UserIntensityResolver) waitPolicyCall(
+	parentCtx, resolveCtx context.Context,
+	userID int64,
+	call *userIntensityPolicyCall,
+) (UserIntensityPolicy, bool) {
 	select {
-	case res := <-ch:
-		if pr, ok := res.Val.(policyResult); ok {
-			return pr.policy, pr.degraded
-		}
-		return DefaultUserIntensityPolicy(), true
+	case <-call.done:
+		return call.policy, call.degraded
 	case <-resolveCtx.Done():
-		if parentCtx.Err() != nil && errors.Is(parentCtx.Err(), context.Canceled) {
+		if parentCtx.Err() != nil {
 			return DefaultUserIntensityPolicy(), true
 		}
-		r.policySF.Forget(SettingKeyToolGatewayUserIntensityPolicy)
-		r.releaseFlight(policyFlightKey, flight)
-		r.recordFlightDegradation(flight, "policy_timeout", userID, context.DeadlineExceeded, false, true)
+		r.recordOnceDegradation(&call.degradeOnce, "policy_timeout", userID, context.DeadlineExceeded, false, true)
+		if call.workCtx.Err() != nil || time.Until(call.workDeadline) <= userIntensityEvictSlack {
+			r.evictPolicyCall(call)
+		}
 		return DefaultUserIntensityPolicy(), true
 	}
 }
@@ -650,80 +687,94 @@ func (r *UserIntensityResolver) resolveSlowPath(
 	policy UserIntensityPolicy,
 	now time.Time,
 ) UserIntensitySnapshot {
-	key := strconv.FormatInt(userID, 10)
-	flightKey := "user:" + key
-	initialStage := userIntensityStageDB
-	if r.cache != nil {
-		initialStage = userIntensityStageRedis
+	// Single unified flightsMu lock guarantees 1-to-1 bijection between map entry and worker cleanup.
+	r.flightsMu.Lock()
+	if call, ok := r.userCalls[userID]; ok && call.workCtx.Err() == nil {
+		r.flightsMu.Unlock()
+		return r.waitUserCall(parentCtx, resolveCtx, userID, policy, now, call)
 	}
-	flight := r.acquireFlight(flightKey, initialStage)
 
-	ch := r.sf.DoChan(key, func() (any, error) {
-		// Double-check L1 in case another flight just populated it.
-		if item, hit := r.getL1(userID, now); hit {
-			r.l1HitCount.Add(1)
-			r.releaseFlight(flightKey, flight)
-			return userIntensitySlowResult{
-				cost5h:     item.cost5h,
-				dailyAvg7d: item.dailyAvg7d,
-				source:     "l1",
-			}, nil
-		}
+	workCtx, workCancel := context.WithTimeout(context.WithoutCancel(parentCtx), r.resolveTimeout)
+	workDeadline, _ := workCtx.Deadline()
+	call := &userIntensityCall{
+		done:         make(chan struct{}),
+		workCtx:      workCtx,
+		workDeadline: workDeadline,
+		result:       userIntensitySlowResult{degraded: true},
+	}
+	if r.cache != nil {
+		call.stage.Store(userIntensityStageRedis)
+	} else {
+		call.stage.Store(userIntensityStageDB)
+	}
+	r.userCalls[userID] = call
+	r.flightsMu.Unlock()
 
-		// Isolate singleflight I/O from individual caller cancellation while enforcing hard resolveTimeout.
-		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(parentCtx), r.resolveTimeout)
-		stopForget := context.AfterFunc(workCtx, func() {
+	go func() {
+		stopEvict := context.AfterFunc(workCtx, func() {
 			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-				r.sf.Forget(key)
-				r.releaseFlight(flightKey, flight)
+				r.evictUserCall(userID, call)
 			}
 		})
 		defer func() {
-			stopForget()
+			stopEvict()
 			workCancel()
-			r.releaseFlight(flightKey, flight)
+			r.evictUserCall(userID, call)
+			close(call.done)
 		}()
+
+		// Double-check L1 in case a preceding flight just populated it.
+		if item, hit := r.getL1(userID, now); hit {
+			r.l1HitCount.Add(1)
+			call.result = userIntensitySlowResult{
+				cost5h:     item.cost5h,
+				dailyAvg7d: item.dailyAvg7d,
+				source:     "l1",
+			}
+			return
+		}
 
 		// 1. Check L2 Redis cache.
 		if r.cache != nil {
-			flight.stage.Store(userIntensityStageRedis)
+			call.stage.Store(userIntensityStageRedis)
 			entry, hit, err := r.cache.GetUserIntensity(workCtx, userID)
 			if err != nil {
-				r.recordFlightDegradation(flight, "redis_get", userID, err, true, false)
-				return userIntensitySlowResult{degraded: true}, nil
+				r.recordOnceDegradation(&call.degradeOnce, "redis_get", userID, err, true, false)
+				return
 			}
 			if workCtx.Err() != nil {
-				r.recordFlightDegradation(flight, "redis_timeout", userID, workCtx.Err(), true, false)
-				return userIntensitySlowResult{degraded: true}, nil
+				r.recordOnceDegradation(&call.degradeOnce, "redis_timeout", userID, workCtx.Err(), true, false)
+				return
 			}
 			if hit && entry != nil {
 				r.setL1(userID, entry.Cost5h, entry.DailyAvg7d, now, r.effectiveL1TTL(policy))
 				r.l2HitCount.Add(1)
-				return userIntensitySlowResult{
+				call.result = userIntensitySlowResult{
 					cost5h:     entry.Cost5h,
 					dailyAvg7d: entry.DailyAvg7d,
 					source:     "l2",
-				}, nil
+				}
+				return
 			}
 		}
 
 		// 2. Query PostgreSQL usage_logs using (user_id, created_at) composite index.
-		flight.stage.Store(userIntensityStageDB)
+		call.stage.Store(userIntensityStageDB)
 		if r.usageRepo == nil {
-			r.recordFlightDegradation(flight, "db_unconfigured", userID, errors.New("usage repository is nil"), false, true)
-			return userIntensitySlowResult{degraded: true}, nil
+			r.recordOnceDegradation(&call.degradeOnce, "db_unconfigured", userID, errors.New("usage repository is nil"), false, true)
+			return
 		}
 
 		since7d := now.Add(-7 * 24 * time.Hour)
 		since5h := now.Add(-5 * time.Hour)
 		costs, err := r.usageRepo.GetUserWindowCosts(workCtx, userID, since7d, since5h)
 		if err != nil {
-			r.recordFlightDegradation(flight, "db_query", userID, err, false, true)
-			return userIntensitySlowResult{degraded: true}, nil
+			r.recordOnceDegradation(&call.degradeOnce, "db_query", userID, err, false, true)
+			return
 		}
 		if workCtx.Err() != nil {
-			r.recordFlightDegradation(flight, "db_timeout", userID, workCtx.Err(), false, true)
-			return userIntensitySlowResult{degraded: true}, nil
+			r.recordOnceDegradation(&call.degradeOnce, "db_timeout", userID, workCtx.Err(), false, true)
+			return
 		}
 
 		r.dbQueryCount.Add(1)
@@ -745,34 +796,41 @@ func (r *UserIntensityResolver) resolveSlowPath(
 			}
 		}
 
-		return userIntensitySlowResult{
+		call.result = userIntensitySlowResult{
 			cost5h:     costs.Cost5h,
 			dailyAvg7d: dailyAvg7d,
 			source:     "db",
-		}, nil
-	})
+		}
+	}()
 
+	return r.waitUserCall(parentCtx, resolveCtx, userID, policy, now, call)
+}
+
+func (r *UserIntensityResolver) waitUserCall(
+	parentCtx, resolveCtx context.Context,
+	userID int64,
+	policy UserIntensityPolicy,
+	now time.Time,
+	call *userIntensityCall,
+) UserIntensitySnapshot {
 	select {
-	case res := <-ch:
-		slow, ok := res.Val.(userIntensitySlowResult)
-		if !ok || slow.degraded {
+	case <-call.done:
+		if call.result.degraded {
 			return fallbackSnapshot(userID, now)
 		}
 		return UserIntensitySnapshot{
 			UserID:     userID,
-			Tier:       policy.Classify(slow.cost5h, slow.dailyAvg7d),
-			Cost5h:     slow.cost5h,
-			DailyAvg7d: slow.dailyAvg7d,
-			Source:     slow.source,
+			Tier:       policy.Classify(call.result.cost5h, call.result.dailyAvg7d),
+			Cost5h:     call.result.cost5h,
+			DailyAvg7d: call.result.dailyAvg7d,
+			Source:     call.result.source,
 			ResolvedAt: now,
 		}
 	case <-resolveCtx.Done():
-		if parentCtx.Err() != nil && errors.Is(parentCtx.Err(), context.Canceled) {
+		if parentCtx.Err() != nil {
 			return fallbackSnapshot(userID, now)
 		}
-		r.sf.Forget(key)
-		r.releaseFlight(flightKey, flight)
-		stage := flight.stage.Load()
+		stage := call.stage.Load()
 		isRedis := stage == userIntensityStageRedis
 		isDB := stage == userIntensityStageDB
 		reason := "wait_timeout"
@@ -781,7 +839,10 @@ func (r *UserIntensityResolver) resolveSlowPath(
 		} else if isDB {
 			reason = "db_timeout"
 		}
-		r.recordFlightDegradation(flight, reason, userID, context.DeadlineExceeded, isRedis, isDB)
+		r.recordOnceDegradation(&call.degradeOnce, reason, userID, context.DeadlineExceeded, isRedis, isDB)
+		if call.workCtx.Err() != nil || time.Until(call.workDeadline) <= userIntensityEvictSlack {
+			r.evictUserCall(userID, call)
+		}
 		return fallbackSnapshot(userID, now)
 	}
 }
@@ -852,18 +913,18 @@ func (r *UserIntensityResolver) setL1(userID int64, cost5h, dailyAvg7d float64, 
 	}
 }
 
-func (r *UserIntensityResolver) recordFlightDegradation(
-	flight *userIntensityFlight,
+func (r *UserIntensityResolver) recordOnceDegradation(
+	once *sync.Once,
 	reason string,
 	userID int64,
 	err error,
 	isRedis, isDB bool,
 ) {
-	if flight == nil {
+	if once == nil {
 		r.recordDegradation(reason, userID, err, isRedis, isDB)
 		return
 	}
-	flight.degradeOnce.Do(func() {
+	once.Do(func() {
 		r.recordDegradation(reason, userID, err, isRedis, isDB)
 	})
 }
