@@ -55,23 +55,28 @@ func TestUserIntensityRepoIntegration_WindowAggregationAndBoundaries(t *testing.
 		return u, k, a
 	}
 
-	t.Run("excludes records older than 7d and splits 5h window accurately", func(t *testing.T) {
+	t.Run("excludes records older than 7d and splits 5h window accurately at exact boundaries", func(t *testing.T) {
 		u, k, a := makeFixtures("windows")
-		// 8 days ago: MUST be excluded from both 7d and 5h!
+		// 8 days ago and 7d+1s ago: MUST be excluded from both 7d and 5h.
 		insertLog(u, k, a, 500.0, now.Add(-8*24*time.Hour))
-		// 6 days ago: included in 7d only
+		insertLog(u, k, a, 100.0, now.Add(-7*24*time.Hour-time.Second))
+		// Exact now-7d: MUST be included in 7d only.
+		insertLog(u, k, a, 10.0, now.Add(-7*24*time.Hour))
+		// 6 days ago: included in 7d only.
 		insertLog(u, k, a, 30.0, now.Add(-6*24*time.Hour))
-		// 6 hours ago: included in 7d only (outside 5h window)
-		insertLog(u, k, a, 20.0, now.Add(-6*time.Hour))
-		// 4h59m59s ago: included in BOTH 7d and 5h
+		// 5h+1s ago: slid out of 5h window, included in 7d only.
+		insertLog(u, k, a, 20.0, now.Add(-5*time.Hour-time.Second))
+		// Exact now-5h: included in BOTH 7d and 5h.
+		insertLog(u, k, a, 2.0, now.Add(-5*time.Hour))
+		// 4h59m59s ago: included in BOTH 7d and 5h.
 		insertLog(u, k, a, 3.5, now.Add(-5*time.Hour+time.Second))
-		// 10m ago: included in BOTH 7d and 5h
+		// 10m ago: included in BOTH 7d and 5h.
 		insertLog(u, k, a, 1.5, now.Add(-10*time.Minute))
 
 		got, err := intensityRepo.GetUserWindowCosts(ctx, u.ID, now.Add(-7*24*time.Hour), now.Add(-5*time.Hour))
 		require.NoError(t, err)
-		require.InDelta(t, 55.0, got.Cost7d, 1e-6, "8d-old $500 must be excluded")
-		require.InDelta(t, 5.0, got.Cost5h, 1e-6, "only records within 5h count in cost_5h")
+		require.InDelta(t, 67.0, got.Cost7d, 1e-6, "records older than 7d must be excluded while exact now-7d is included")
+		require.InDelta(t, 7.0, got.Cost5h, 1e-6, "5h+1s must slide out while exact now-5h is included")
 	})
 
 	t.Run("end-to-end light/medium/heavy boundaries and live policy reclassification", func(t *testing.T) {
@@ -113,7 +118,7 @@ func TestUserIntensityRepoIntegration_WindowAggregationAndBoundaries(t *testing.
 		require.Equal(t, service.UserIntensityHeavy, resolver.Resolve(ctx, uHeavy7d.ID))
 
 		// Live policy threshold change: lower 5h heavy threshold to $3.50 so uLight ($3.99) becomes heavy
-		// WITHOUT flushing Redis tg_user_tier:<uLight.ID>!
+		// WITHOUT flushing Redis tg_user_tier:<uLight.ID>.
 		require.True(t, mr.Exists(fmt.Sprintf("tg_user_tier:%d", uLight.ID)))
 		require.NoError(t, settingRepo.Set(ctx, service.SettingKeyToolGatewayUserIntensityPolicy, `{"enabled": true, "window_5h_heavy_usd": 3.50}`))
 		resolver.InvalidatePolicyCache()

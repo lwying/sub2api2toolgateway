@@ -74,6 +74,29 @@ func TestUserIntensityCacheRedisRoundTripAndKeyFormat(t *testing.T) {
 	require.InDelta(t, want.DailyAvg7d, got.DailyAvg7d, 1e-9)
 	require.True(t, want.At.Equal(got.At))
 
+	// Corrupt JSON in Redis is treated as a cache miss and purged so SQL self-heals immediately
+	require.NoError(t, mr.Set("tg_user_tier:77", "{corrupt-json"))
+	got, hit, err = cache.GetUserIntensity(ctx, 77)
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.Nil(t, got)
+	require.False(t, mr.Exists("tg_user_tier:77"), "corrupt entry must be purged on read")
+
+	// Invalid payload (negative cost or zero timestamp) is also treated as a cache miss and purged
+	require.NoError(t, mr.Set("tg_user_tier:78", `{"tier":"heavy","cost_5h":-1,"daily_avg_7d":10,"at":"2026-06-08T12:00:00Z"}`))
+	got, hit, err = cache.GetUserIntensity(ctx, 78)
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.Nil(t, got)
+	require.False(t, mr.Exists("tg_user_tier:78"))
+
+	require.NoError(t, mr.Set("tg_user_tier:79", `{"tier":"heavy","cost_5h":10,"daily_avg_7d":10}`))
+	got, hit, err = cache.GetUserIntensity(ctx, 79)
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.Nil(t, got)
+	require.False(t, mr.Exists("tg_user_tier:79"))
+
 	// Disconnected Redis returns error on Get
 	mr.Close()
 	_, hit, err = cache.GetUserIntensity(ctx, 42)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -77,6 +78,7 @@ type fakeUserIntensityCache struct {
 	setCalls int64
 	getErr   error
 	setErr   error
+	getFn    func(ctx context.Context, userID int64) (*UserIntensityCacheEntry, bool, error)
 }
 
 func newFakeUserIntensityCache(clock *fakeUserIntensityClock) *fakeUserIntensityCache {
@@ -86,13 +88,22 @@ func newFakeUserIntensityCache(clock *fakeUserIntensityClock) *fakeUserIntensity
 	}
 }
 
-func (c *fakeUserIntensityCache) GetUserIntensity(_ context.Context, userID int64) (*UserIntensityCacheEntry, bool, error) {
+func (c *fakeUserIntensityCache) GetUserIntensity(ctx context.Context, userID int64) (*UserIntensityCacheEntry, bool, error) {
+	c.mu.Lock()
+	c.getCalls++
+	fn := c.getFn
+	getErr := c.getErr
+	c.mu.Unlock()
+
+	if fn != nil {
+		return fn(ctx, userID)
+	}
+	if getErr != nil {
+		return nil, false, getErr
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.getCalls++
-	if c.getErr != nil {
-		return nil, false, c.getErr
-	}
 	item, ok := c.items[userID]
 	if !ok {
 		return nil, false, nil
@@ -136,19 +147,27 @@ type fakeUserIntensitySettingReader struct {
 	val   string
 	err   error
 	calls int64
+	fn    func(ctx context.Context, key string) (string, error)
 }
 
-func (s *fakeUserIntensitySettingReader) GetValue(_ context.Context, key string) (string, error) {
+func (s *fakeUserIntensitySettingReader) GetValue(ctx context.Context, key string) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.calls++
+	fn := s.fn
+	val := s.val
+	err := s.err
+	s.mu.Unlock()
+
+	if fn != nil {
+		return fn(ctx, key)
+	}
 	if key != SettingKeyToolGatewayUserIntensityPolicy {
 		return "", ErrSettingNotFound
 	}
-	if s.err != nil {
-		return "", s.err
+	if err != nil {
+		return "", err
 	}
-	return s.val, nil
+	return val, nil
 }
 
 func (s *fakeUserIntensitySettingReader) SetValue(val string, err error) {
@@ -187,6 +206,22 @@ func TestUserIntensityPolicyParseAndDefaults(t *testing.T) {
 
 		_, ok = p.OverrideForUser(99)
 		require.False(t, ok)
+	})
+
+	t.Run("zero and negative thresholds fallback to OQ-1 defaults", func(t *testing.T) {
+		p, err := ParseUserIntensityPolicy(`{"window_5h_medium_usd": 0, "window_5h_heavy_usd": -5, "daily_avg_7d_medium_usd": -1, "daily_avg_7d_heavy_usd": 0}`)
+		require.NoError(t, err)
+		require.Equal(t, 4.0, p.Window5hMediumUSD)
+		require.Equal(t, 18.0, p.Window5hHeavyUSD)
+		require.Equal(t, 8.0, p.DailyAvg7dMediumUSD)
+		require.Equal(t, 35.0, p.DailyAvg7dHeavyUSD)
+
+		require.False(t, isValidPositiveFloat(math.NaN()))
+		require.False(t, isValidPositiveFloat(math.Inf(1)))
+		require.False(t, isValidPositiveFloat(math.Inf(-1)))
+		require.False(t, isValidPositiveFloat(0))
+		require.False(t, isValidPositiveFloat(-0.01))
+		require.True(t, isValidPositiveFloat(0.01))
 	})
 
 	t.Run("TTL clamped at upper bound 3600s and explicit enabled=false", func(t *testing.T) {
@@ -228,6 +263,19 @@ func TestUserIntensityClassificationBoundaries(t *testing.T) {
 			require.Equal(t, tc.want, p.Classify(tc.cost5h, tc.dailyAvg7d))
 		})
 	}
+
+	t.Run("inverted medium>heavy misconfig still evaluates heavy first deterministically", func(t *testing.T) {
+		inverted := UserIntensityPolicy{
+			Enabled:             true,
+			Window5hMediumUSD:   20.0,
+			Window5hHeavyUSD:    10.0,
+			DailyAvg7dMediumUSD: 40.0,
+			DailyAvg7dHeavyUSD:  20.0,
+			CacheTTLSeconds:     300,
+		}
+		require.Equal(t, UserIntensityHeavy, inverted.Classify(12.0, 0.0))
+		require.Equal(t, UserIntensityLight, inverted.Classify(5.0, 5.0))
+	})
 }
 
 func TestUserIntensityResolverDisabledAndInvalidUserAndOverrides(t *testing.T) {
@@ -300,16 +348,16 @@ func TestUserIntensityResolverL1L2CacheAndLivePolicyReclassification(t *testing.
 	require.Equal(t, int64(1), cache.GetCalls())
 
 	// 3. Hot-update threshold so 5h heavy threshold drops to 9.0 (below cached cost_5h=10.0).
-	// After policy cache TTL (15s), L1 expires at +61s total, hits L2 Redis, and reclassifies as heavy WITHOUT flushing Redis!
+	// Advance past both L1 TTL (60s) and policy cache TTL (15s) while L2 (300s) remains warm:
+	// hits L2 Redis and reclassifies as heavy without flushing Redis.
 	settings.SetValue(`{"enabled": true, "window_5h_heavy_usd": 9.0}`, nil)
-	clock.Advance(2 * time.Second)  // total +61s: L1 expired (60s), L2 still valid (300s), policy expired (last loaded at +59s? wait advance 16s for policy)
-	clock.Advance(16 * time.Second) // total +77s: L1 expired, policy refreshed, L2 still valid (300s)
+	clock.Advance(18 * time.Second)
 	snap = resolver.ResolveSnapshot(context.Background(), 7)
 	require.Equal(t, UserIntensityHeavy, snap.Tier)
 	require.Equal(t, "l2", snap.Source)
 	require.Equal(t, int64(1), repo.Calls(), "should not hit SQL when L2 is warm")
 
-	// 4. Hot-update threshold again while L1 is warm (+16s -> L1 still valid for 60s, policy refreshed) -> immediate reclassification from L1!
+	// 4. Hot-update threshold again while L1 is warm (+16s -> L1 still valid for 60s, policy refreshed) -> immediate reclassification from L1.
 	settings.SetValue(`{"enabled": true, "window_5h_medium_usd": 50.0, "window_5h_heavy_usd": 100.0, "daily_avg_7d_medium_usd": 50.0, "daily_avg_7d_heavy_usd": 100.0}`, nil)
 	clock.Advance(16 * time.Second)
 	snap = resolver.ResolveSnapshot(context.Background(), 7)
@@ -384,6 +432,75 @@ func TestUserIntensityResolverSingleflight50Concurrent(t *testing.T) {
 	}
 }
 
+func TestUserIntensityResolverSingleflightCancellationIsolation(t *testing.T) {
+	clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	started := make(chan struct{})
+	var startOnce sync.Once
+	release := make(chan struct{})
+	var sqlCalls atomic.Int64
+
+	repo := &fakeUserIntensityUsageRepo{
+		fn: func(ctx context.Context, _ int64, _, _ time.Time) (UserIntensityWindowCost, error) {
+			sqlCalls.Add(1)
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+				return UserIntensityWindowCost{Cost7d: 280.0, Cost5h: 22.0}, nil
+			case <-ctx.Done():
+				return UserIntensityWindowCost{}, ctx.Err()
+			}
+		},
+	}
+	cache := newFakeUserIntensityCache(clock)
+	settings := &fakeUserIntensitySettingReader{err: ErrSettingNotFound}
+
+	resolver := NewUserIntensityResolver(repo, cache, settings, WithUserIntensityNow(clock.Now))
+
+	// Already-canceled context makes 0 Redis/SQL calls and 0 DBErrorCount.
+	preCanceledCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	preSnap := resolver.ResolveSnapshot(preCanceledCtx, 601)
+	require.Equal(t, UserIntensityMedium, preSnap.Tier)
+	require.True(t, preSnap.Degraded)
+	require.Zero(t, repo.Calls())
+	require.Zero(t, cache.GetCalls())
+	require.Zero(t, resolver.Metrics().DBErrorCount)
+
+	// Caller A cancels its ctx at 5ms while Caller B (fresh ctx) shares the singleflight and still gets "heavy" at ~20ms.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+
+	var snapA, snapB UserIntensitySnapshot
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		snapA = resolver.ResolveSnapshot(ctxA, 602)
+	}()
+	go func() {
+		defer wg.Done()
+		<-started
+		snapB = resolver.ResolveSnapshot(context.Background(), 602)
+	}()
+
+	<-started
+	cancelTimer := time.NewTimer(5 * time.Millisecond)
+	<-cancelTimer.C
+	cancelA()
+
+	releaseTimer := time.NewTimer(15 * time.Millisecond)
+	<-releaseTimer.C
+	close(release)
+	wg.Wait()
+
+	require.Equal(t, int64(1), sqlCalls.Load(), "Caller A and Caller B must share 1 SQL call")
+	require.Equal(t, UserIntensityMedium, snapA.Tier)
+	require.True(t, snapA.Degraded)
+	require.Equal(t, UserIntensityHeavy, snapB.Tier, "Caller B must not be poisoned by Caller A cancellation")
+	require.False(t, snapB.Degraded)
+	require.Zero(t, resolver.Metrics().DBErrorCount, "parent context.Canceled must not increment DBErrorCount")
+}
+
 func TestUserIntensityResolverFailOpenOnTimeoutAndRedisError(t *testing.T) {
 	t.Run("SQL hanging 500ms fails open to medium in <100ms without caching to Redis", func(t *testing.T) {
 		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
@@ -428,7 +545,187 @@ func TestUserIntensityResolverFailOpenOnTimeoutAndRedisError(t *testing.T) {
 		metrics := resolver.Metrics()
 		require.Equal(t, int64(1), metrics.DegradedCount)
 		require.Equal(t, int64(1), metrics.TimeoutCount)
+		require.Equal(t, int64(1), metrics.DBErrorCount)
 		require.Equal(t, int64(1), warnCount.Load())
+	})
+
+	t.Run("end-to-end 80ms budget shared across 50ms policy read and 500ms hung SQL", func(t *testing.T) {
+		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		settings := &fakeUserIntensitySettingReader{
+			fn: func(ctx context.Context, _ string) (string, error) {
+				timer := time.NewTimer(50 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-timer.C:
+					return "", ErrSettingNotFound
+				}
+			},
+		}
+		repo := &fakeUserIntensityUsageRepo{
+			fn: func(ctx context.Context, _ int64, _, _ time.Time) (UserIntensityWindowCost, error) {
+				timer := time.NewTimer(500 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return UserIntensityWindowCost{}, ctx.Err()
+				case <-timer.C:
+					return UserIntensityWindowCost{Cost7d: 500, Cost5h: 50}, nil
+				}
+			},
+		}
+		cache := newFakeUserIntensityCache(clock)
+
+		resolver := NewUserIntensityResolver(
+			repo,
+			cache,
+			settings,
+			WithUserIntensityNow(clock.Now),
+			WithUserIntensityTimeout(80*time.Millisecond),
+		)
+
+		start := time.Now()
+		snap := resolver.ResolveSnapshot(context.Background(), 188)
+		elapsed := time.Since(start)
+
+		require.Equal(t, UserIntensityMedium, snap.Tier)
+		require.True(t, snap.Degraded)
+		require.Equal(t, "fallback", snap.Source)
+		require.Less(t, elapsed, 100*time.Millisecond, "policy + SQL must share one 80ms end-to-end budget")
+		metrics := resolver.Metrics()
+		require.Equal(t, int64(1), metrics.DegradedCount)
+		require.Equal(t, int64(1), metrics.TimeoutCount)
+	})
+
+	t.Run("settings read hang fails open in <100ms with +1 degradation", func(t *testing.T) {
+		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		settings := &fakeUserIntensitySettingReader{
+			fn: func(ctx context.Context, _ string) (string, error) {
+				timer := time.NewTimer(500 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-timer.C:
+					return `{"enabled": true}`, nil
+				}
+			},
+		}
+		repo := &fakeUserIntensityUsageRepo{}
+		cache := newFakeUserIntensityCache(clock)
+
+		resolver := NewUserIntensityResolver(
+			repo,
+			cache,
+			settings,
+			WithUserIntensityNow(clock.Now),
+			WithUserIntensityTimeout(80*time.Millisecond),
+		)
+
+		start := time.Now()
+		snap := resolver.ResolveSnapshot(context.Background(), 189)
+		elapsed := time.Since(start)
+
+		require.Equal(t, UserIntensityMedium, snap.Tier)
+		require.True(t, snap.Degraded)
+		require.Less(t, elapsed, 100*time.Millisecond)
+		require.Zero(t, repo.Calls())
+		require.Zero(t, cache.GetCalls())
+		metrics := resolver.Metrics()
+		require.Equal(t, int64(1), metrics.DegradedCount)
+		require.Equal(t, int64(1), metrics.TimeoutCount)
+	})
+
+	t.Run("broken policy JSON and fast policy read error fail open to medium with +1 degradation and 0 Redis/SQL calls", func(t *testing.T) {
+		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		repo := &fakeUserIntensityUsageRepo{
+			fn: func(_ context.Context, _ int64, _, _ time.Time) (UserIntensityWindowCost, error) {
+				return UserIntensityWindowCost{Cost7d: 500, Cost5h: 50}, nil
+			},
+		}
+		cache := newFakeUserIntensityCache(clock)
+		settings := &fakeUserIntensitySettingReader{val: `{broken-json`}
+
+		resolver := NewUserIntensityResolver(repo, cache, settings, WithUserIntensityNow(clock.Now))
+
+		snap := resolver.ResolveSnapshot(context.Background(), 190)
+		require.Equal(t, UserIntensityMedium, snap.Tier)
+		require.True(t, snap.Degraded)
+		require.Equal(t, "fallback", snap.Source)
+		require.Zero(t, repo.Calls(), "policy parse error must short-circuit to medium without querying SQL")
+		require.Zero(t, cache.SetCalls(), "policy parse error must not populate Redis")
+		require.Equal(t, int64(1), resolver.Metrics().DegradedCount)
+		require.Equal(t, int64(0), resolver.Metrics().DBErrorCount)
+
+		// Fast non-timeout settings DB error -> short-circuits with exact +1 DegradedCount & +1 DBErrorCount.
+		settings.SetValue("", errors.New("settings db connection lost"))
+		resolver.InvalidatePolicyCache()
+		snap2 := resolver.ResolveSnapshot(context.Background(), 191)
+		require.Equal(t, UserIntensityMedium, snap2.Tier)
+		require.True(t, snap2.Degraded)
+		require.Zero(t, repo.Calls(), "policy DB error must not hit down DB a second time")
+		require.Equal(t, int64(2), resolver.Metrics().DegradedCount)
+		require.Equal(t, int64(1), resolver.Metrics().DBErrorCount)
+	})
+
+	t.Run("non-cooperative 300ms Redis hang fails open in <100ms with RedisErrorCount=1 DBErrorCount=0 and recovers via Forget", func(t *testing.T) {
+		clock := newFakeUserIntensityClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		var hangOnce atomic.Bool
+		hangOnce.Store(true)
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		repo := &fakeUserIntensityUsageRepo{
+			fn: func(_ context.Context, _ int64, _, _ time.Time) (UserIntensityWindowCost, error) {
+				return UserIntensityWindowCost{Cost7d: 280.0, Cost5h: 22.0}, nil
+			},
+		}
+		cache := newFakeUserIntensityCache(clock)
+		cache.getFn = func(_ context.Context, _ int64) (*UserIntensityCacheEntry, bool, error) {
+			if hangOnce.Swap(false) {
+				// Intentionally ignore ctx.Done() to simulate a wedged socket.
+				timer := time.NewTimer(300 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-unblock:
+				}
+				return nil, false, nil
+			}
+			return nil, false, nil
+		}
+		settings := &fakeUserIntensitySettingReader{err: ErrSettingNotFound}
+
+		resolver := NewUserIntensityResolver(
+			repo,
+			cache,
+			settings,
+			WithUserIntensityNow(clock.Now),
+			WithUserIntensityTimeout(80*time.Millisecond),
+		)
+
+		start := time.Now()
+		snap := resolver.ResolveSnapshot(context.Background(), 202)
+		elapsed := time.Since(start)
+
+		require.Equal(t, UserIntensityMedium, snap.Tier)
+		require.True(t, snap.Degraded)
+		require.Equal(t, "fallback", snap.Source)
+		require.Less(t, elapsed, 100*time.Millisecond)
+
+		metrics := resolver.Metrics()
+		require.Equal(t, int64(1), metrics.DegradedCount)
+		require.Equal(t, int64(1), metrics.TimeoutCount)
+		require.Equal(t, int64(1), metrics.RedisErrorCount)
+		require.Equal(t, int64(0), metrics.DBErrorCount, "Redis hang must not attribute error to DB")
+
+		// Subsequent call after Redis recovers must NOT be wedged on the old flight (sf.Forget evicted it).
+		recovered := resolver.ResolveSnapshot(context.Background(), 202)
+		require.Equal(t, UserIntensityHeavy, recovered.Tier)
+		require.False(t, recovered.Degraded)
+		require.Equal(t, "db", recovered.Source)
 	})
 
 	t.Run("Redis error fails open to medium with rate-limited warn and +1 degradation counter", func(t *testing.T) {
@@ -483,23 +780,39 @@ func TestUserIntensityResolverBoundedL1CacheEviction(t *testing.T) {
 			return UserIntensityWindowCost{Cost7d: float64(userID), Cost5h: 1.0}, nil
 		},
 	}
-	cache := newFakeUserIntensityCache(clock)
 	settings := &fakeUserIntensitySettingReader{err: ErrSettingNotFound}
 
-	const maxEntries = 32
+	const maxEntries = 4
 	resolver := NewUserIntensityResolver(
 		repo,
-		cache,
+		nil,
 		settings,
 		WithUserIntensityNow(clock.Now),
 		WithUserIntensityL1MaxEntries(maxEntries),
 	)
 
-	for uid := int64(1); uid <= maxEntries*3; uid++ {
-		tier := resolver.Resolve(context.Background(), uid)
-		require.NotEmpty(t, tier, fmt.Sprintf("uid=%d", uid))
+	// Fill L1 to exact capacity: keys 1, 2, 3, 4 (order MRU->LRU: 4, 3, 2, 1).
+	for uid := int64(1); uid <= maxEntries; uid++ {
+		require.NotEmpty(t, resolver.Resolve(context.Background(), uid), fmt.Sprintf("uid=%d", uid))
 	}
+	require.Equal(t, maxEntries, resolver.Metrics().L1Size)
 
-	metrics := resolver.Metrics()
-	require.LessOrEqual(t, metrics.L1Size, maxEntries, "L1 cache size must stay bounded at maxEntries")
+	// Touch key 1 so MoveToFront promotes it to MRU (order MRU->LRU: 1, 4, 3, 2).
+	snap1 := resolver.ResolveSnapshot(context.Background(), 1)
+	require.Equal(t, "l1", snap1.Source)
+
+	// Insert key 5 -> must evict LRU key 2 while keeping recently accessed key 1 alive.
+	snap5 := resolver.ResolveSnapshot(context.Background(), 5)
+	require.Equal(t, "db", snap5.Source)
+	require.Equal(t, maxEntries, resolver.Metrics().L1Size)
+
+	// Key 1 must still hit L1; key 2 must have been evicted and re-query DB.
+	require.Equal(t, "l1", resolver.ResolveSnapshot(context.Background(), 1).Source)
+	require.Equal(t, "db", resolver.ResolveSnapshot(context.Background(), 2).Source)
+
+	// Burst well beyond maxEntries -> size stays strictly bounded.
+	for uid := int64(10); uid <= 60; uid++ {
+		require.NotEmpty(t, resolver.Resolve(context.Background(), uid))
+	}
+	require.LessOrEqual(t, resolver.Metrics().L1Size, maxEntries, "L1 cache size must stay bounded at maxEntries")
 }

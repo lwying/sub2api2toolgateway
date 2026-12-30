@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -68,11 +69,25 @@ func userIntensityRedisKey(userID int64) string {
 	return fmt.Sprintf("%s%d", userIntensityRedisKeyPrefix, userID)
 }
 
+func isValidUserIntensityCacheEntry(entry service.UserIntensityCacheEntry) bool {
+	if entry.At.IsZero() {
+		return false
+	}
+	if math.IsNaN(entry.Cost5h) || math.IsInf(entry.Cost5h, 0) || entry.Cost5h < 0 {
+		return false
+	}
+	if math.IsNaN(entry.DailyAvg7d) || math.IsInf(entry.DailyAvg7d, 0) || entry.DailyAvg7d < 0 {
+		return false
+	}
+	return true
+}
+
 func (c *userIntensityCache) GetUserIntensity(ctx context.Context, userID int64) (*service.UserIntensityCacheEntry, bool, error) {
 	if c == nil || c.rdb == nil {
 		return nil, false, nil
 	}
-	raw, err := c.rdb.Get(ctx, userIntensityRedisKey(userID)).Bytes()
+	key := userIntensityRedisKey(userID)
+	raw, err := c.rdb.Get(ctx, key).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, false, nil
@@ -80,8 +95,10 @@ func (c *userIntensityCache) GetUserIntensity(ctx context.Context, userID int64)
 		return nil, false, fmt.Errorf("get user intensity cache: %w", err)
 	}
 	var entry service.UserIntensityCacheEntry
-	if err := json.Unmarshal(raw, &entry); err != nil {
-		return nil, false, fmt.Errorf("unmarshal user intensity cache: %w", err)
+	if err := json.Unmarshal(raw, &entry); err != nil || !isValidUserIntensityCacheEntry(entry) {
+		// Treat corrupt/incompatible payloads as a cache miss and best-effort purge so SQL self-heals Redis.
+		_ = c.rdb.Del(ctx, key).Err()
+		return nil, false, nil
 	}
 	return &entry, true, nil
 }

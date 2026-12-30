@@ -33,12 +33,16 @@ const (
 	minUserIntensityCacheTTLSeconds         = 30
 	maxUserIntensityCacheTTLSeconds         = 3600
 
-	defaultUserIntensityL1MaxTTL       = 60 * time.Second
-	defaultUserIntensityL1MaxEntries   = 10000
-	defaultUserIntensityPolicyCacheTTL = 15 * time.Second
-	defaultUserIntensityResolveTimeout = 80 * time.Millisecond
-	defaultUserIntensityWarnInterval   = 30 * time.Second
-	userIntensityWaitGrace             = 5 * time.Millisecond
+	defaultUserIntensityL1MaxTTL         = 60 * time.Second
+	defaultUserIntensityL1MaxEntries     = 10000
+	defaultUserIntensityPolicyCacheTTL   = 15 * time.Second
+	defaultUserIntensityPolicyErrBackoff = 5 * time.Second
+	defaultUserIntensityResolveTimeout   = 80 * time.Millisecond
+	defaultUserIntensityWarnInterval     = 30 * time.Second
+
+	userIntensityStagePolicy int32 = 1
+	userIntensityStageRedis  int32 = 2
+	userIntensityStageDB     int32 = 3
 )
 
 // UserIntensityPolicy defines the hot-reloadable thresholds, TTL, and per-user overrides.
@@ -117,7 +121,7 @@ func WithUserIntensityNow(fn func() time.Time) UserIntensityOption {
 	}
 }
 
-// WithUserIntensityTimeout sets the hard timeout for the slow path (Redis + SQL).
+// WithUserIntensityTimeout sets the end-to-end hard timeout for Resolve / ResolveSnapshot.
 func WithUserIntensityTimeout(d time.Duration) UserIntensityOption {
 	return func(r *UserIntensityResolver) {
 		if d > 0 {
@@ -318,6 +322,11 @@ type userIntensitySlowResult struct {
 	degraded   bool
 }
 
+type userIntensityFlight struct {
+	stage       atomic.Int32
+	degradeOnce sync.Once
+}
+
 // UserIntensityResolver resolves a user's historical scheduling intensity tier
 // with L1 bounded memory cache, L2 Redis cache, singleflight deduplication, and 80ms fail-open.
 type UserIntensityResolver struct {
@@ -335,6 +344,7 @@ type UserIntensityResolver struct {
 	policyMu        sync.RWMutex
 	cachedPolicy    UserIntensityPolicy
 	policyLoaded    bool
+	policyDegraded  bool
 	policyExpiresAt time.Time
 	policySF        singleflight.Group
 
@@ -342,7 +352,9 @@ type UserIntensityResolver struct {
 	l1Entries map[int64]*list.Element
 	l1Order   *list.List
 
-	sf singleflight.Group
+	flightsMu sync.Mutex
+	flights   map[string]*userIntensityFlight
+	sf        singleflight.Group
 
 	degradedCount    atomic.Int64
 	redisErrorCount  atomic.Int64
@@ -374,6 +386,7 @@ func NewUserIntensityResolver(
 		cachedPolicy:   DefaultUserIntensityPolicy(),
 		l1Entries:      make(map[int64]*list.Element),
 		l1Order:        list.New(),
+		flights:        make(map[string]*userIntensityFlight),
 	}
 	r.warnFn = defaultUserIntensityWarn
 	for _, opt := range opts {
@@ -421,15 +434,13 @@ func (r *UserIntensityResolver) ResolveSnapshot(ctx context.Context, userID int6
 		ctx = context.Background()
 	}
 
-	policy, policyTimedOut := r.loadPolicy(ctx, userID, now)
-	if policyTimedOut {
-		return UserIntensitySnapshot{
-			UserID:     userID,
-			Tier:       UserIntensityMedium,
-			Source:     "fallback",
-			Degraded:   true,
-			ResolvedAt: now,
-		}
+	// Single end-to-end wall-clock deadline shared across policy load + Redis + SQL.
+	resolveCtx, cancel := context.WithTimeout(ctx, r.resolveTimeout)
+	defer cancel()
+
+	policy, policyDegraded := r.loadPolicy(ctx, resolveCtx, userID, now)
+	if policyDegraded {
+		return fallbackSnapshot(userID, now)
 	}
 
 	if !policy.Enabled {
@@ -462,10 +473,56 @@ func (r *UserIntensityResolver) ResolveSnapshot(ctx context.Context, userID int6
 		}
 	}
 
-	return r.resolveSlowPath(ctx, userID, policy, now)
+	// Do not spawn detached I/O if the caller's context is already canceled/expired.
+	if ctx.Err() != nil {
+		return fallbackSnapshot(userID, now)
+	}
+
+	return r.resolveSlowPath(ctx, resolveCtx, userID, policy, now)
 }
 
-func (r *UserIntensityResolver) loadPolicy(ctx context.Context, userID int64, now time.Time) (UserIntensityPolicy, bool) {
+func fallbackSnapshot(userID int64, now time.Time) UserIntensitySnapshot {
+	return UserIntensitySnapshot{
+		UserID:     userID,
+		Tier:       UserIntensityMedium,
+		Source:     "fallback",
+		Degraded:   true,
+		ResolvedAt: now,
+	}
+}
+
+func (r *UserIntensityResolver) policyErrorBackoffTTL() time.Duration {
+	if r.policyCacheTTL < defaultUserIntensityPolicyErrBackoff {
+		return r.policyCacheTTL
+	}
+	return defaultUserIntensityPolicyErrBackoff
+}
+
+func (r *UserIntensityResolver) acquireFlight(key string, initialStage int32) *userIntensityFlight {
+	r.flightsMu.Lock()
+	defer r.flightsMu.Unlock()
+	if f, ok := r.flights[key]; ok {
+		return f
+	}
+	f := &userIntensityFlight{}
+	f.stage.Store(initialStage)
+	r.flights[key] = f
+	return f
+}
+
+func (r *UserIntensityResolver) releaseFlight(key string, f *userIntensityFlight) {
+	r.flightsMu.Lock()
+	if r.flights[key] == f {
+		delete(r.flights, key)
+	}
+	r.flightsMu.Unlock()
+}
+
+func (r *UserIntensityResolver) loadPolicy(
+	parentCtx, resolveCtx context.Context,
+	userID int64,
+	now time.Time,
+) (UserIntensityPolicy, bool) {
 	if r.settingReader == nil {
 		return DefaultUserIntensityPolicy(), false
 	}
@@ -473,63 +530,105 @@ func (r *UserIntensityResolver) loadPolicy(ctx context.Context, userID int64, no
 	r.policyMu.RLock()
 	if r.policyLoaded && now.Before(r.policyExpiresAt) {
 		p := r.cachedPolicy
+		degraded := r.policyDegraded
 		r.policyMu.RUnlock()
-		return p, false
+		return p, degraded
 	}
-	fallback := r.cachedPolicy
 	r.policyMu.RUnlock()
+
+	if parentCtx.Err() != nil {
+		return DefaultUserIntensityPolicy(), true
+	}
 
 	type policyResult struct {
 		policy   UserIntensityPolicy
-		timedOut bool
+		degraded bool
 	}
 
+	const policyFlightKey = "policy:" + SettingKeyToolGatewayUserIntensityPolicy
+	flight := r.acquireFlight(policyFlightKey, userIntensityStagePolicy)
+
 	ch := r.policySF.DoChan(SettingKeyToolGatewayUserIntensityPolicy, func() (any, error) {
-		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.resolveTimeout)
-		defer cancel()
+		// Double-check policy cache in case a preceding flight just populated it.
+		r.policyMu.RLock()
+		if r.policyLoaded && now.Before(r.policyExpiresAt) {
+			p := r.cachedPolicy
+			degraded := r.policyDegraded
+			r.policyMu.RUnlock()
+			r.releaseFlight(policyFlightKey, flight)
+			return policyResult{policy: p, degraded: degraded}, nil
+		}
+		r.policyMu.RUnlock()
+
+		// Isolate singleflight I/O from individual caller cancellation while enforcing hard resolveTimeout.
+		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(parentCtx), r.resolveTimeout)
+		stopForget := context.AfterFunc(workCtx, func() {
+			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+				r.policySF.Forget(SettingKeyToolGatewayUserIntensityPolicy)
+				r.releaseFlight(policyFlightKey, flight)
+			}
+		})
+		defer func() {
+			stopForget()
+			workCancel()
+			r.releaseFlight(policyFlightKey, flight)
+		}()
 
 		raw, err := r.settingReader.GetValue(workCtx, SettingKeyToolGatewayUserIntensityPolicy)
 		if err != nil {
 			if errors.Is(err, ErrSettingNotFound) {
 				def := DefaultUserIntensityPolicy()
-				r.storePolicy(def, now)
-				return policyResult{policy: def}, nil
+				if workCtx.Err() == nil {
+					r.storePolicy(def, false, now, r.policyCacheTTL)
+				}
+				return policyResult{policy: def, degraded: false}, nil
 			}
-			r.recordDegradation("policy_read", userID, err, false, true)
-			return policyResult{policy: fallback, timedOut: errors.Is(err, context.DeadlineExceeded)}, nil
+			r.recordFlightDegradation(flight, "policy_read", userID, err, false, true)
+			if workCtx.Err() == nil {
+				r.storePolicy(DefaultUserIntensityPolicy(), true, now, r.policyErrorBackoffTTL())
+			}
+			return policyResult{policy: DefaultUserIntensityPolicy(), degraded: true}, nil
+		}
+
+		if workCtx.Err() != nil {
+			r.recordFlightDegradation(flight, "policy_timeout", userID, workCtx.Err(), false, true)
+			return policyResult{policy: DefaultUserIntensityPolicy(), degraded: true}, nil
 		}
 
 		parsed, parseErr := ParseUserIntensityPolicy(raw)
 		if parseErr != nil {
-			r.recordDegradation("policy_parse", userID, parseErr, false, false)
-			r.storePolicy(parsed, now)
-			return policyResult{policy: parsed}, nil
+			r.recordFlightDegradation(flight, "policy_parse", userID, parseErr, false, false)
+			r.storePolicy(DefaultUserIntensityPolicy(), true, now, r.policyErrorBackoffTTL())
+			return policyResult{policy: DefaultUserIntensityPolicy(), degraded: true}, nil
 		}
 
-		r.storePolicy(parsed, now)
-		return policyResult{policy: parsed}, nil
+		r.storePolicy(parsed, false, now, r.policyCacheTTL)
+		return policyResult{policy: parsed, degraded: false}, nil
 	})
-
-	waitCtx, cancel := context.WithTimeout(ctx, r.resolveTimeout+userIntensityWaitGrace)
-	defer cancel()
 
 	select {
 	case res := <-ch:
 		if pr, ok := res.Val.(policyResult); ok {
-			return pr.policy, pr.timedOut
+			return pr.policy, pr.degraded
 		}
-		return fallback, false
-	case <-waitCtx.Done():
-		r.recordDegradation("policy_timeout", userID, waitCtx.Err(), false, true)
-		return fallback, true
+		return DefaultUserIntensityPolicy(), true
+	case <-resolveCtx.Done():
+		if parentCtx.Err() != nil && errors.Is(parentCtx.Err(), context.Canceled) {
+			return DefaultUserIntensityPolicy(), true
+		}
+		r.policySF.Forget(SettingKeyToolGatewayUserIntensityPolicy)
+		r.releaseFlight(policyFlightKey, flight)
+		r.recordFlightDegradation(flight, "policy_timeout", userID, context.DeadlineExceeded, false, true)
+		return DefaultUserIntensityPolicy(), true
 	}
 }
 
-func (r *UserIntensityResolver) storePolicy(p UserIntensityPolicy, now time.Time) {
+func (r *UserIntensityResolver) storePolicy(p UserIntensityPolicy, degraded bool, now time.Time, ttl time.Duration) {
 	r.policyMu.Lock()
 	r.cachedPolicy = p
 	r.policyLoaded = true
-	r.policyExpiresAt = now.Add(r.policyCacheTTL)
+	r.policyDegraded = degraded
+	r.policyExpiresAt = now.Add(ttl)
 	r.policyMu.Unlock()
 }
 
@@ -540,26 +639,61 @@ func (r *UserIntensityResolver) InvalidatePolicyCache() {
 	}
 	r.policyMu.Lock()
 	r.policyLoaded = false
+	r.policyDegraded = false
 	r.policyExpiresAt = time.Time{}
 	r.policyMu.Unlock()
 }
 
 func (r *UserIntensityResolver) resolveSlowPath(
-	ctx context.Context,
+	parentCtx, resolveCtx context.Context,
 	userID int64,
 	policy UserIntensityPolicy,
 	now time.Time,
 ) UserIntensitySnapshot {
 	key := strconv.FormatInt(userID, 10)
+	flightKey := "user:" + key
+	initialStage := userIntensityStageDB
+	if r.cache != nil {
+		initialStage = userIntensityStageRedis
+	}
+	flight := r.acquireFlight(flightKey, initialStage)
+
 	ch := r.sf.DoChan(key, func() (any, error) {
-		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.resolveTimeout)
-		defer cancel()
+		// Double-check L1 in case another flight just populated it.
+		if item, hit := r.getL1(userID, now); hit {
+			r.l1HitCount.Add(1)
+			r.releaseFlight(flightKey, flight)
+			return userIntensitySlowResult{
+				cost5h:     item.cost5h,
+				dailyAvg7d: item.dailyAvg7d,
+				source:     "l1",
+			}, nil
+		}
+
+		// Isolate singleflight I/O from individual caller cancellation while enforcing hard resolveTimeout.
+		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(parentCtx), r.resolveTimeout)
+		stopForget := context.AfterFunc(workCtx, func() {
+			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+				r.sf.Forget(key)
+				r.releaseFlight(flightKey, flight)
+			}
+		})
+		defer func() {
+			stopForget()
+			workCancel()
+			r.releaseFlight(flightKey, flight)
+		}()
 
 		// 1. Check L2 Redis cache.
 		if r.cache != nil {
+			flight.stage.Store(userIntensityStageRedis)
 			entry, hit, err := r.cache.GetUserIntensity(workCtx, userID)
 			if err != nil {
-				r.recordDegradation("redis_get", userID, err, true, false)
+				r.recordFlightDegradation(flight, "redis_get", userID, err, true, false)
+				return userIntensitySlowResult{degraded: true}, nil
+			}
+			if workCtx.Err() != nil {
+				r.recordFlightDegradation(flight, "redis_timeout", userID, workCtx.Err(), true, false)
 				return userIntensitySlowResult{degraded: true}, nil
 			}
 			if hit && entry != nil {
@@ -574,8 +708,9 @@ func (r *UserIntensityResolver) resolveSlowPath(
 		}
 
 		// 2. Query PostgreSQL usage_logs using (user_id, created_at) composite index.
+		flight.stage.Store(userIntensityStageDB)
 		if r.usageRepo == nil {
-			r.recordDegradation("db_unconfigured", userID, errors.New("usage repository is nil"), false, true)
+			r.recordFlightDegradation(flight, "db_unconfigured", userID, errors.New("usage repository is nil"), false, true)
 			return userIntensitySlowResult{degraded: true}, nil
 		}
 
@@ -583,7 +718,11 @@ func (r *UserIntensityResolver) resolveSlowPath(
 		since5h := now.Add(-5 * time.Hour)
 		costs, err := r.usageRepo.GetUserWindowCosts(workCtx, userID, since7d, since5h)
 		if err != nil {
-			r.recordDegradation("db_query", userID, err, false, true)
+			r.recordFlightDegradation(flight, "db_query", userID, err, false, true)
+			return userIntensitySlowResult{degraded: true}, nil
+		}
+		if workCtx.Err() != nil {
+			r.recordFlightDegradation(flight, "db_timeout", userID, workCtx.Err(), false, true)
 			return userIntensitySlowResult{degraded: true}, nil
 		}
 
@@ -613,20 +752,11 @@ func (r *UserIntensityResolver) resolveSlowPath(
 		}, nil
 	})
 
-	waitCtx, cancel := context.WithTimeout(ctx, r.resolveTimeout+userIntensityWaitGrace)
-	defer cancel()
-
 	select {
 	case res := <-ch:
 		slow, ok := res.Val.(userIntensitySlowResult)
 		if !ok || slow.degraded {
-			return UserIntensitySnapshot{
-				UserID:     userID,
-				Tier:       UserIntensityMedium,
-				Source:     "fallback",
-				Degraded:   true,
-				ResolvedAt: now,
-			}
+			return fallbackSnapshot(userID, now)
 		}
 		return UserIntensitySnapshot{
 			UserID:     userID,
@@ -636,15 +766,23 @@ func (r *UserIntensityResolver) resolveSlowPath(
 			Source:     slow.source,
 			ResolvedAt: now,
 		}
-	case <-waitCtx.Done():
-		r.recordDegradation("wait_timeout", userID, waitCtx.Err(), false, true)
-		return UserIntensitySnapshot{
-			UserID:     userID,
-			Tier:       UserIntensityMedium,
-			Source:     "fallback",
-			Degraded:   true,
-			ResolvedAt: now,
+	case <-resolveCtx.Done():
+		if parentCtx.Err() != nil && errors.Is(parentCtx.Err(), context.Canceled) {
+			return fallbackSnapshot(userID, now)
 		}
+		r.sf.Forget(key)
+		r.releaseFlight(flightKey, flight)
+		stage := flight.stage.Load()
+		isRedis := stage == userIntensityStageRedis
+		isDB := stage == userIntensityStageDB
+		reason := "wait_timeout"
+		if isRedis {
+			reason = "redis_timeout"
+		} else if isDB {
+			reason = "db_timeout"
+		}
+		r.recordFlightDegradation(flight, reason, userID, context.DeadlineExceeded, isRedis, isDB)
+		return fallbackSnapshot(userID, now)
 	}
 }
 
@@ -712,6 +850,22 @@ func (r *UserIntensityResolver) setL1(userID int64, cost5h, dailyAvg7d float64, 
 			delete(r.l1Entries, oldItem.userID)
 		}
 	}
+}
+
+func (r *UserIntensityResolver) recordFlightDegradation(
+	flight *userIntensityFlight,
+	reason string,
+	userID int64,
+	err error,
+	isRedis, isDB bool,
+) {
+	if flight == nil {
+		r.recordDegradation(reason, userID, err, isRedis, isDB)
+		return
+	}
+	flight.degradeOnce.Do(func() {
+		r.recordDegradation(reason, userID, err, isRedis, isDB)
+	})
 }
 
 func (r *UserIntensityResolver) recordDegradation(reason string, userID int64, err error, isRedis, isDB bool) {
