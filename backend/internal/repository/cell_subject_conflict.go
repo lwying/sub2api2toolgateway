@@ -55,6 +55,7 @@ type cellSubjectRow struct {
 	id                    int64
 	status                string
 	schedulable           bool
+	concurrency           int
 	pausedOnExpiry        bool
 	extra                 map[string]any
 	groups                pq.Int64Array
@@ -92,14 +93,14 @@ func distinctCellSubjectSlots(rows []*cellSubjectRow) int {
 	return len(seen)
 }
 
-func decodeCellSubjectRow(id int64, status string, schedulable, pausedOnExpiry bool, rawExtra []byte, groups pq.Int64Array) (*cellSubjectRow, error) {
+func decodeCellSubjectRow(id int64, status string, schedulable, pausedOnExpiry bool, rawExtra []byte, groups pq.Int64Array, concurrency int) (*cellSubjectRow, error) {
 	extra := map[string]any{}
 	if len(rawExtra) > 0 {
 		if err := decodeCellExtra(rawExtra, &extra); err != nil {
 			return nil, err
 		}
 	}
-	acc := &service.Account{Status: status, Schedulable: schedulable, Extra: extra}
+	acc := &service.Account{Status: status, Schedulable: schedulable, Concurrency: concurrency, Extra: extra}
 	identity := acc.GetExtraString("identity_state")
 	if identity == "" {
 		if health, ok := extra["upstream_health"].(map[string]any); ok {
@@ -110,6 +111,7 @@ func decodeCellSubjectRow(id int64, status string, schedulable, pausedOnExpiry b
 		id:                    id,
 		status:                status,
 		schedulable:           schedulable,
+		concurrency:           concurrency,
 		pausedOnExpiry:        pausedOnExpiry,
 		extra:                 extra,
 		groups:                groups,
@@ -189,7 +191,8 @@ func reconcileCellSubjectConflictsWithLocked(
 				a.schedulable,
 				a.extra,
 				(a.auto_pause_on_expired AND a.expires_at IS NOT NULL AND a.expires_at <= now()),
-				ARRAY(SELECT g.group_id FROM account_groups g WHERE g.account_id = a.id ORDER BY g.group_id)::text
+				ARRAY(SELECT g.group_id FROM account_groups g WHERE g.account_id = a.id ORDER BY g.group_id)::text,
+				a.concurrency
 			FROM accounts a
 			WHERE a.deleted_at IS NULL
 			  AND `+sqlCellMember+`
@@ -209,12 +212,13 @@ func reconcileCellSubjectConflictsWithLocked(
 				rawExtra       []byte
 				pausedOnExpiry bool
 				groups         pq.Int64Array
+				concurrency    int
 			)
-			if err := rows.Scan(&id, &status, &schedulable, &rawExtra, &pausedOnExpiry, &groups); err != nil {
+			if err := rows.Scan(&id, &status, &schedulable, &rawExtra, &pausedOnExpiry, &groups, &concurrency); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
-			row, err := decodeCellSubjectRow(id, status, schedulable, pausedOnExpiry, rawExtra, groups)
+			row, err := decodeCellSubjectRow(id, status, schedulable, pausedOnExpiry, rawExtra, groups, concurrency)
 			if err != nil {
 				_ = rows.Close()
 				return nil, err
@@ -246,7 +250,7 @@ func reconcileCellSubjectConflictsWithLocked(
 					"duplicate_subject_conflict_reason": service.CellDuplicateSubjectReason,
 					"duplicate_subject_conflict_at":     now.Format(time.RFC3339Nano),
 				}
-				_ = mergeCellProjection(r.id, r.extra, patch, "sub2api", "")
+				_ = mergeCellProjectionWithConcurrency(r.id, r.extra, r.concurrency, patch, "sub2api", "")
 				encoded, err := json.Marshal(r.extra)
 				if err != nil {
 					return nil, err
@@ -334,7 +338,7 @@ func updateCellClearDuplicateConflict(ctx context.Context, tx *sql.Tx, r *cellSu
 		"duplicate_subject_conflict_reason": nil,
 		"duplicate_subject_conflict_at":     nil,
 	}
-	_ = mergeCellProjection(r.id, r.extra, patch, "sub2api", "")
+	_ = mergeCellProjectionWithConcurrency(r.id, r.extra, r.concurrency, patch, "sub2api", "")
 	encoded, err := json.Marshal(r.extra)
 	if err != nil {
 		return err
@@ -684,7 +688,7 @@ func (r *accountRepository) SetCellSchedulable(parent context.Context, accountID
 		}
 
 		if curAcc.CellDuplicateSubjectConflict() || extra["duplicate_subject_conflict_reason"] != nil || extra["duplicate_subject_conflict_at"] != nil {
-			_ = mergeCellProjection(accountID, extra, map[string]any{
+			_ = mergeCellProjectionWithConcurrency(accountID, extra, concurrency, map[string]any{
 				"duplicate_subject_conflict":        nil,
 				"duplicate_subject_conflict_reason": nil,
 				"duplicate_subject_conflict_at":     nil,

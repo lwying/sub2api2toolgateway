@@ -439,7 +439,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	credJSON, _ := json.Marshal(cred)
 	effConcurrency := cellgateway.EffectiveSyncedCellConcurrency(c.Concurrency, c.MaxScopes, c.MaxMainSessions)
 	projConcurrency := effConcurrency
-	if projConcurrency <= 0 && matches > 0 && patch["quota_snapshot"] != nil &&
+	if projConcurrency <= 0 && matches > 0 && (patch["quota_snapshot"] != nil || extra["quota_snapshot"] != nil) &&
 		cellgateway.ExtraInt64(extra, "max_main_sessions") <= 0 &&
 		strings.EqualFold(strings.TrimSpace(effAuthMode), "login") {
 		_ = tx.QueryRowContext(ctx, `SELECT concurrency FROM accounts WHERE id=$1`, out.AccountID).Scan(&projConcurrency)

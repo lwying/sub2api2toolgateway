@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -46,9 +47,9 @@ func TestReconcileCellSubjectConflictsDualActiveBlocksBothAndLogsOpsWithoutEmail
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
 		WithArgs(hash).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups"}).
-			AddRow(int64(101), service.StatusActive, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"identity_state":"ready","subject_hash":"`+hash+`"}`), false, "{10}").
-			AddRow(int64(102), service.StatusActive, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","node_schedulable":true,"identity_state":"ready","subject_hash":"`+hash+`"}`), false, "{20}"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}).
+			AddRow(int64(101), service.StatusActive, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"identity_state":"ready","subject_hash":"`+hash+`"}`), false, "{10}", 2).
+			AddRow(int64(102), service.StatusActive, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","node_schedulable":true,"identity_state":"ready","subject_hash":"`+hash+`"}`), false, "{20}", 2))
 
 	// Both conflicting accounts must be marked schedulable=false and logged with duplicate_subject_fingerprint (zero plaintext email).
 	for _, accID := range []int64{101, 102} {
@@ -121,9 +122,9 @@ func TestReconcileCellSubjectConflictsMigrationExemption(t *testing.T) {
 				WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
 				WithArgs(hash).
-				WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups"}).
-					AddRow(int64(101), tc.oldStatus, tc.oldSched, []byte(tc.oldExtra), false, "{10}").
-					AddRow(int64(102), service.StatusActive, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","node_schedulable":true,"identity_state":"ready","subject_hash":"`+hash+`"}`), false, "{10}"))
+				WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}).
+					AddRow(int64(101), tc.oldStatus, tc.oldSched, []byte(tc.oldExtra), false, "{10}", 2).
+					AddRow(int64(102), service.StatusActive, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","node_schedulable":true,"identity_state":"ready","subject_hash":"`+hash+`"}`), false, "{10}", 2))
 			// Critically: NO UPDATE, NO INSERT INTO ops_error_logs expected!
 
 			result := &service.ToolGatewaySyncResult{
@@ -156,9 +157,9 @@ func TestReconcileCellSubjectConflictsAutoRecoveryAfterConflictResolved(t *testi
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
 		WithArgs(hash).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups"}).
-			AddRow(int64(101), service.StatusActive, false, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":false,"identity_state":"ready","duplicate_subject_conflict":true,"subject_hash":"`+hash+`"}`), false, "{10}").
-			AddRow(int64(102), service.StatusActive, false, []byte(`{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","node_schedulable":true,"identity_state":"ready","duplicate_subject_conflict":true,"subject_hash":"`+hash+`"}`), false, "{10}"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}).
+			AddRow(int64(101), service.StatusActive, false, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":false,"identity_state":"ready","duplicate_subject_conflict":true,"subject_hash":"`+hash+`"}`), false, "{10}", 2).
+			AddRow(int64(102), service.StatusActive, false, []byte(`{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","node_schedulable":true,"identity_state":"ready","duplicate_subject_conflict":true,"subject_hash":"`+hash+`"}`), false, "{10}", 2))
 
 	// 101 clears conflict marker without re-enabling (node_schedulable=false).
 	mock.ExpectExec("UPDATE accounts SET extra=\\$2::jsonb, updated_at=now\\(\\) WHERE id=\\$1").
@@ -532,6 +533,119 @@ func TestCellPinStoreAcceptSubScopePreservesParentFenceWhenJoiningHold(t *testin
 		defer rdb.Close()
 		store := &cellPinStore{db: db, redis: rdb}
 		require.NoError(t, store.Accept(t.Context(), post))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+type extraWithoutStickyOnlyMatcher struct{}
+
+func (extraWithoutStickyOnlyMatcher) Match(v driver.Value) bool {
+	var raw []byte
+	switch s := v.(type) {
+	case string:
+		raw = []byte(s)
+	case []byte:
+		raw = s
+	default:
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	active, _ := m["sticky_only_active"].(bool)
+	return !active
+}
+
+func TestTIST05_SubjectConflictAndSchedulablePreserveLegacyMax4Concurrency(t *testing.T) {
+	now := time.Now().UTC()
+	obs := now.Format(time.RFC3339Nano)
+	futureReset := now.Add(2 * time.Hour).Format(time.RFC3339Nano)
+	quotaJSON := `{"observed_at":"` + obs + `","windows":[{"kind":"five_hour","utilization":91.0,"freshness":"fresh","observed_at":"` + obs + `","resets_at":"` + futureReset + `"}]}`
+
+	t.Run("reconcileCellSubjectConflictsWithLocked dual-active and auto-recovery keep sticky_only_active false at 91%", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		hash := strings.Repeat("c", 64)
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+
+		extraA := `{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","subscription_type":"max","node_schedulable":true,"identity_state":"ready","subject_hash":"` + hash + `","quota_snapshot":` + quotaJSON + `}`
+		extraB := `{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","subscription_type":"max","node_schedulable":true,"identity_state":"ready","subject_hash":"` + hash + `","quota_snapshot":` + quotaJSON + `}`
+
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hash)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
+			WithArgs(hash).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}).
+				AddRow(int64(201), service.StatusActive, true, []byte(extraA), false, "{10}", 4).
+				AddRow(int64(202), service.StatusActive, true, []byte(extraB), false, "{10}", 4))
+		for _, accID := range []int64{201, 202} {
+			mock.ExpectExec("UPDATE accounts SET schedulable=false, extra=\\$2::jsonb, updated_at=now\\(\\) WHERE id=\\$1").
+				WithArgs(accID, extraWithoutStickyOnlyMatcher{}).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("INSERT INTO ops_error_logs").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		_, err = reconcileCellSubjectConflicts(t.Context(), tx, []string{hash}, nil)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("SetCellSchedulable clearing duplicate conflict and auto-recovering partner keeps sticky_only_active false at 91%", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		hash := strings.Repeat("e", 64)
+		extra201 := `{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","subscription_type":"max","node_schedulable":true,"duplicate_subject_conflict":true,"subject_hash":"` + hash + `","quota_snapshot":` + quotaJSON + `}`
+		extra202 := `{"tool_gateway_mode":true,"node_id":"node-b","cell_id":"cell-02","auth_mode":"login","subscription_type":"max","node_schedulable":true,"duplicate_subject_conflict":true,"subject_hash":"` + hash + `","quota_snapshot":` + quotaJSON + `}`
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT a\\.platform, a\\.type, a\\.extra FROM accounts a WHERE a\\.id = \\$1 AND a\\.deleted_at IS NULL$").
+			WithArgs(int64(201)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "type", "extra"}).AddRow("anthropic", "apikey", []byte(extra201)))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hash)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT\\s+a\\.name,.*FROM accounts a\\s+WHERE a\\.id = \\$1 AND a\\.deleted_at IS NULL\\s+FOR UPDATE").
+			WithArgs(int64(201)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"name", "platform", "type", "status", "schedulable", "concurrency", "priority",
+				"auto_pause_on_expired", "expires_at", "rate_limit_reset_at", "overload_until", "temp_unschedulable_until", "temp_unschedulable_reason",
+				"credentials", "extra", "groups",
+			}).AddRow(
+				"slot-a", "anthropic", "apikey", "active", false, 4, 0,
+				false, nil, nil, nil, nil, "",
+				[]byte(`{"base_url":"https://node-a.example","api_key":"k"}`), []byte(extra201), "{10}",
+			))
+		mock.ExpectExec("UPDATE accounts SET schedulable = \\$2, extra = \\$3::jsonb").
+			WithArgs(int64(201), false, extraWithoutStickyOnlyMatcher{}).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
+			WithArgs(hash).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}).
+				AddRow(int64(201), "active", false, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","subscription_type":"max","node_schedulable":true,"subject_hash":"`+hash+`","quota_snapshot":`+quotaJSON+`}`), false, "{10}", 4).
+				AddRow(int64(202), "active", false, []byte(extra202), false, "{20}", 4))
+		mock.ExpectExec("UPDATE accounts SET schedulable=true, extra=\\$2::jsonb, updated_at=now\\(\\) WHERE id=\\$1").
+			WithArgs(int64(202), extraWithoutStickyOnlyMatcher{}).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		repo := &accountRepository{sql: db}
+		acc, handled, err := repo.SetCellSchedulable(t.Context(), 201, false)
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.False(t, acc.Schedulable)
+		active, _ := acc.Extra["sticky_only_active"].(bool)
+		require.False(t, active)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

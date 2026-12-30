@@ -138,7 +138,7 @@ func TestApplyToolGatewaySyncLocksSubjectHashesBeforeGroupAndAccountForUpdateAnd
 	for _, h := range orderedHashes {
 		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
 			WithArgs(h).
-			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups"}))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}))
 	}
 	mock.ExpectCommit()
 
@@ -201,9 +201,9 @@ func TestSetCellSchedulableLocksSubjectHashBeforeForUpdateAndAutoRecoversSoleSur
 	// 5. Reconcile under the already-held advisory lock -> auto-recovers partner 102!
 	mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable").
 		WithArgs(hash).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups"}).
-			AddRow(int64(101), "active", false, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hash+`"}`), false, "{10}").
-			AddRow(int64(102), "active", false, []byte(extra102), false, "{20}"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}).
+			AddRow(int64(101), "active", false, []byte(`{"tool_gateway_mode":true,"node_id":"node-a","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hash+`"}`), false, "{10}", 2).
+			AddRow(int64(102), "active", false, []byte(extra102), false, "{20}", 2))
 	mock.ExpectExec("UPDATE accounts SET schedulable=true, extra=\\$2::jsonb, updated_at=now\\(\\) WHERE id=\\$1").
 		WithArgs(int64(102), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -256,9 +256,9 @@ func TestRefreshAccountStickyLatchesSetsPerGroupHysteresisWithMaxTTL(t *testing.
 		WithArgs(cellgateway.SettingKeyGroupStickyPolicies).
 		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(`{"10":{"enter_percent":80,"exit_percent":75}}`))
 	mock.ExpectQuery("SELECT a\\.id, a\\.extra, g\\.id").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "extra", "group_id", "desc"}).
-			AddRow(int64(55), []byte(extraJSON), int64(10), "").
-			AddRow(int64(55), []byte(extraJSON), int64(20), ""))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "extra", "group_id", "desc", "concurrency"}).
+			AddRow(int64(55), []byte(extraJSON), int64(10), "", 2).
+			AddRow(int64(55), []byte(extraJSON), int64(20), "", 2))
 
 	refreshAccountStickyLatches(t.Context(), db, rdb, 55)
 	require.NoError(t, mock.ExpectationsWereMet())

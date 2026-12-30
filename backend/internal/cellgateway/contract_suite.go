@@ -1021,6 +1021,36 @@ func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) Cell
 			t.Fatalf("legacy max Concurrency=4 at 91%% must admit new session under max_20x 93%% default, got %v", err)
 		}
 
+		// Push a SnapshotOnly note-only sync (QuotaSnapshot == nil, zero capacity fields) while
+		// existing quota_snapshot sits at 91.0% -> MUST preserve Concurrency=4 (max_20x 93%/88%)
+		// and MUST NOT corrupt sticky_only_active to true!
+		legacyNote := "note-only sync at 91%"
+		if _, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			SnapshotOnly:   true,
+			Cells: []NodeSyncCellInput{{
+				CellID:   "cell-legacy-max4",
+				Revision: 2,
+				Note:     &legacyNote,
+			}},
+		}, nil); err != nil {
+			t.Fatalf("SnapshotOnly note-only sync for legacy max4 failed: %v", err)
+		}
+		legacyAccAfterNote, err := h.Ledger.GetAccount(ctx, legacyID)
+		if err != nil {
+			t.Fatalf("GetAccount legacy max4 after note-only sync failed: %v", err)
+		}
+		if ExtraBool(legacyAccAfterNote.Extra, "sticky_only_active") {
+			t.Fatalf("legacy max Concurrency=4 at 91%% must NOT set sticky_only_active after SnapshotOnly note-only sync")
+		}
+		legacyLatchedAfterNote, err := h.Ledger.IsGroupStickyLatched(ctx, legacyID, gid)
+		if err != nil || legacyLatchedAfterNote {
+			t.Fatalf("legacy max Concurrency=4 at 91%% must remain unlatched after SnapshotOnly note-only sync, got %v err=%v", legacyLatchedAfterNote, err)
+		}
+
 		// Push 93.0% snapshot-only update (zero capacity fields!) -> must latch & reject new session!
 		obs93 := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
 		if _, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
@@ -1031,7 +1061,7 @@ func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) Cell
 			SnapshotOnly:   true,
 			Cells: []NodeSyncCellInput{{
 				CellID:   "cell-legacy-max4",
-				Revision: 2,
+				Revision: 3,
 				QuotaSnapshot: map[string]any{
 					"observed_at": obs93,
 					"windows": []any{
