@@ -2,8 +2,10 @@ package middleware
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -308,4 +310,155 @@ func TestLogger_AccessLogDroppedWhenLevelWarn(t *testing.T) {
 			t.Fatalf("access log should not be indexed when level=warn: %+v", event)
 		}
 	}
+}
+
+func TestLogger_AttachesRequestIDWithoutDuplicateJSONKeys(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("RequestLogger plus ClientRequestID plus Logger emits single request_id and no duplicate keys", func(t *testing.T) {
+		origStdout := os.Stdout
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		readDone := make(chan []byte, 1)
+		go func() {
+			b, _ := io.ReadAll(pr)
+			readDone <- b
+		}()
+		os.Stdout = pw
+		t.Cleanup(func() {
+			os.Stdout = origStdout
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+
+		if err := logger.Init(logger.InitOptions{
+			Level:       "info",
+			Format:      "json",
+			ServiceName: "sub2api",
+			Environment: "test",
+			Output: logger.OutputOptions{
+				ToStdout: true,
+				ToFile:   false,
+			},
+		}); err != nil {
+			t.Fatalf("init logger: %v", err)
+		}
+		sink := &testLogSink{}
+		logger.SetSink(sink)
+		t.Cleanup(func() {
+			logger.SetSink(nil)
+			os.Stdout = origStdout
+			_ = logger.Init(logger.InitOptions{
+				Level:       "info",
+				Format:      "json",
+				ServiceName: "sub2api",
+				Environment: "test",
+				Output:      logger.OutputOptions{ToStdout: false, ToFile: false},
+			})
+		})
+
+		r := gin.New()
+		r.Use(RequestLogger())
+		r.Use(Logger())
+		r.Use(ClientRequestID())
+		r.POST("/v1/messages", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		req.Header.Set(requestIDHeader, "rid-corr-999")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d", w.Code)
+		}
+		os.Stdout = origStdout
+		// Re-initialize logger before closing pw so the logger drops its reference to pw
+		// without calling Sync() (FlushFileBuffers) on a pipe.
+		if err := logger.Init(logger.InitOptions{
+			Level:       "info",
+			Format:      "json",
+			ServiceName: "sub2api",
+			Environment: "test",
+			Output:      logger.OutputOptions{ToStdout: false, ToFile: false},
+		}); err != nil {
+			t.Fatalf("reset logger: %v", err)
+		}
+		_ = pw.Close()
+		rawBytes := <-readDone
+
+		var found *logger.LogEvent
+		for _, ev := range sink.list() {
+			if ev != nil && ev.Message == "http request completed" {
+				found = ev
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("expected 'http request completed' event")
+		}
+		if got := found.Fields["request_id"]; got != "rid-corr-999" {
+			t.Fatalf("request_id=%v, want rid-corr-999", got)
+		}
+		if got := found.Fields["component"]; got != "http.access" {
+			t.Fatalf("component=%v, want http.access", got)
+		}
+		wantClientReqID := w.Header().Get(clientRequestIDHeader)
+		if got := found.Fields["client_request_id"]; got != wantClientReqID || wantClientReqID == "" {
+			t.Fatalf("client_request_id=%v, want %q", got, wantClientReqID)
+		}
+
+		var accessLine string
+		for _, line := range strings.Split(strings.TrimSpace(string(rawBytes)), "\n") {
+			if strings.Contains(line, `"http request completed"`) {
+				accessLine = line
+				break
+			}
+		}
+		if accessLine == "" {
+			t.Fatalf("access log JSON line not found in %q", string(rawBytes))
+		}
+		for _, key := range []string{`"component":`, `"request_id":`, `"client_request_id":`, `"path":`, `"method":`} {
+			if count := strings.Count(accessLine, key); count != 1 {
+				t.Fatalf("expected key %s exactly once in JSON access log, got %d in %s", key, count, accessLine)
+			}
+		}
+	})
+
+	t.Run("standalone Logger attaches ctxkey.RequestID when RequestLogger did not run", func(t *testing.T) {
+		sink := initMiddlewareTestLogger(t)
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			ctx := context.WithValue(c.Request.Context(), ctxkey.RequestID, "rid-standalone-77")
+			c.Request = c.Request.WithContext(ctx)
+			c.Next()
+		})
+		r.Use(Logger())
+		r.GET("/api/ping", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d", w.Code)
+		}
+
+		var found *logger.LogEvent
+		for _, ev := range sink.list() {
+			if ev != nil && ev.Message == "http request completed" {
+				found = ev
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("expected 'http request completed' event")
+		}
+		if got := found.Fields["request_id"]; got != "rid-standalone-77" {
+			t.Fatalf("request_id=%v, want rid-standalone-77", got)
+		}
+	})
 }

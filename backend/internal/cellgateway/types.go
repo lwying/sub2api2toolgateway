@@ -1106,6 +1106,12 @@ type SegmentRequest struct {
 	Hooks              SegmentHooks
 }
 
+const (
+	BillingSourceAGWBillable  = "agw_billable"
+	BillingSourceSSEFallback  = "sse_fallback"
+	BillingSourceZeroBillable = "zero_billable"
+)
+
 // BillingUsage carries observed Anthropic token usage for mandatory Cell billing.
 type BillingUsage struct {
 	InputTokens              int
@@ -1115,6 +1121,7 @@ type BillingUsage struct {
 	CacheCreation5mTokens    int
 	CacheCreation1hTokens    int
 	DurationMs               int64
+	FirstTokenMs             int `json:"first_token_ms,omitempty"`
 	Model                    string
 }
 
@@ -1141,9 +1148,16 @@ type BillingReceipt struct {
 	ServiceTier                   string
 	Stream                        bool
 	ClientDisconnect              bool
+	Elapsed                       time.Duration
 	Duration                      time.Duration
 	FirstTokenMs                  *int
 	Usage                         BillingUsage
+	RawUsage                      BillingUsage
+	BillingSource                 string
+	StopReason                    string
+	ToolWait                      bool
+	TurnTerminal                  bool
+	ZeroBillable                  bool
 	UpstreamHeaders               http.Header
 }
 

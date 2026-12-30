@@ -2228,7 +2228,7 @@ func setDefaults() {
 	viper.SetDefault("log.output.file_path", "")
 	viper.SetDefault("log.rotation.max_size_mb", 100)
 	viper.SetDefault("log.rotation.max_backups", 10)
-	viper.SetDefault("log.rotation.max_age_days", 7)
+	viper.SetDefault("log.rotation.max_age_days", 30)
 	viper.SetDefault("log.rotation.compress", true)
 	viper.SetDefault("log.rotation.local_time", true)
 	viper.SetDefault("log.sampling.enabled", false)

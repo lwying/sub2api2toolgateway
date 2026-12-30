@@ -73,6 +73,29 @@ func TestOpsSystemLogSink_ShouldIndex(t *testing.T) {
 			event: &logger.LogEvent{Level: "info", Component: "app"},
 			want:  false,
 		},
+		{
+			name:  "toolgateway billing component indexed at info without persist_access_logs",
+			event: &logger.LogEvent{Level: "info", Component: "toolgateway.billing"},
+			want:  true,
+		},
+		{
+			name: "toolgateway billing component from fields indexed at info",
+			event: &logger.LogEvent{
+				Level:     "info",
+				Component: "",
+				Fields:    map[string]any{"component": "  ToolGateway.Billing "},
+			},
+			want: true,
+		},
+		{
+			name: "toolgateway billing explicit skip still honored",
+			event: &logger.LogEvent{
+				Level:     "info",
+				Component: "toolgateway.billing",
+				Fields:    map[string]any{logger.OpsSystemLogSkipField: true},
+			},
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {

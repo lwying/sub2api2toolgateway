@@ -3047,3 +3047,10 @@ func TestGetServerShutdownHardTimeout(t *testing.T) {
 		require.Equal(t, 60*time.Second, GetServerShutdownHardTimeout())
 	})
 }
+
+func TestLoad_DefaultLogRotationMaxAgeDays(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 30, cfg.Log.Rotation.MaxAgeDays)
+}

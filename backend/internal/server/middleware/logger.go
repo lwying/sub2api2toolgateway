@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -34,19 +35,35 @@ func Logger() gin.HandlerFunc {
 		statusCode := c.Writer.Status()
 		clientIP := ip.GetClientIP(c)
 		protocol := c.Request.Proto
-		accountID, hasAccountID := c.Request.Context().Value(ctxkey.AccountID).(int64)
-		platform, _ := c.Request.Context().Value(ctxkey.Platform).(string)
-		model, _ := c.Request.Context().Value(ctxkey.Model).(string)
+		reqCtx := c.Request.Context()
+		requestID, _ := reqCtx.Value(ctxkey.RequestID).(string)
+		requestID = strings.TrimSpace(requestID)
+		if requestID == "" {
+			if hdrID, ok := normalizeCorrelationID(c.Writer.Header().Get(requestIDHeader)); ok {
+				requestID = hdrID
+			} else if hdrID, ok := normalizeCorrelationID(c.GetHeader(requestIDHeader)); ok {
+				requestID = hdrID
+			}
+		}
+		clientRequestID, _ := reqCtx.Value(ctxkey.ClientRequestID).(string)
+		clientRequestID = strings.TrimSpace(clientRequestID)
+		accountID, hasAccountID := reqCtx.Value(ctxkey.AccountID).(int64)
+		platform, _ := reqCtx.Value(ctxkey.Platform).(string)
+		model, _ := reqCtx.Value(ctxkey.Model).(string)
 		reason, rejected := GetIngressRejectReason(c)
 		if rejected {
 			recordIngressReject(c, reason)
 			allowed, droppedSummary := globalIngressRejectAccessSampler.allow(endTime)
 			if droppedSummary > 0 {
-				logger.FromContext(c.Request.Context()).Info("ingress rejection access logs dropped",
+				dropFields := []zap.Field{
 					zap.String("component", "http.access"),
 					zap.Uint64("dropped_count", droppedSummary),
 					zap.Bool(logger.OpsSystemLogSkipField, true),
-				)
+				}
+				if requestID != "" {
+					dropFields = append(dropFields, zap.String("request_id", requestID))
+				}
+				logger.L().Info("ingress rejection access logs dropped", dropFields...)
 			}
 			if !allowed {
 				return
@@ -61,6 +78,12 @@ func Logger() gin.HandlerFunc {
 			zap.String("protocol", protocol),
 			zap.String("method", method),
 			zap.String("path", path),
+		}
+		if requestID != "" {
+			fields = append(fields, zap.String("request_id", requestID))
+		}
+		if clientRequestID != "" {
+			fields = append(fields, zap.String("client_request_id", clientRequestID))
 		}
 		if rejected {
 			fields = append(fields,
@@ -78,7 +101,7 @@ func Logger() gin.HandlerFunc {
 			fields = append(fields, zap.String("model", model))
 		}
 
-		l := logger.FromContext(c.Request.Context()).With(fields...)
+		l := logger.L().With(fields...)
 		l.Info("http request completed", zap.Time("completed_at", endTime))
 
 		if len(c.Errors) > 0 {

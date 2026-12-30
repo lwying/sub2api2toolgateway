@@ -182,6 +182,9 @@ func (s *OpsSystemLogSink) shouldIndex(event *logger.LogEvent) bool {
 	if strings.Contains(component, "audit") {
 		return true
 	}
+	if strings.EqualFold(component, "toolgateway.billing") {
+		return true
+	}
 	return false
 }
 

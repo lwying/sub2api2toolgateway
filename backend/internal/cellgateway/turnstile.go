@@ -1061,6 +1061,8 @@ func (g *Gateway) executeMessagesOnLease(
 		if billable == nil || !billable.HasObservedTokens() {
 			return nil
 		}
+		elapsed := time.Since(start)
+		billedDuration := billingReceiptDuration(elapsed, *billable)
 		return &BillingReceipt{
 			AccountID:             account.ID,
 			SessionID:             post.Key.ID,
@@ -1071,8 +1073,13 @@ func (g *Gateway) executeMessagesOnLease(
 			ServiceTier:           requestedTier,
 			Stream:                req.Stream,
 			ClientDisconnect:      clientCanceled(),
-			Duration:              billingReceiptDuration(time.Since(start), *billable),
+			Elapsed:               elapsed,
+			Duration:              billedDuration,
+			FirstTokenMs:          billingReceiptFirstTokenMs(nil, billedDuration, *billable),
 			Usage:                 *billable,
+			BillingSource:         BillingSourceAGWBillable,
+			TurnTerminal:          turnTerminal != turnTerminalNone,
+			ZeroBillable:          false,
 			UpstreamHeaders:       billingHeaders.Clone(),
 		}
 	}
@@ -1222,6 +1229,8 @@ func (g *Gateway) executeMessagesOnLease(
 		if upstreamResponseModel == "" {
 			upstreamResponseModel = sinkOut.usage.Model
 		}
+		elapsed := time.Since(start)
+		billedDuration := billingReceiptDuration(elapsed, sinkOut.usage)
 		receipt = &BillingReceipt{
 			AccountID:                     account.ID,
 			SessionID:                     post.Key.ID,
@@ -1234,9 +1243,16 @@ func (g *Gateway) executeMessagesOnLease(
 			ServiceTier:                   requestedTier,
 			Stream:                        req.Stream,
 			ClientDisconnect:              sinkOut.clientDisconnect,
-			Duration:                      billingReceiptDuration(time.Since(start), sinkOut.usage),
-			FirstTokenMs:                  sinkOut.firstTokenMs,
+			Elapsed:                       elapsed,
+			Duration:                      billedDuration,
+			FirstTokenMs:                  billingReceiptFirstTokenMs(sinkOut.firstTokenMs, billedDuration, sinkOut.usage),
 			Usage:                         sinkOut.usage,
+			RawUsage:                      sinkOut.rawUsage,
+			BillingSource:                 sinkOut.billingSource,
+			StopReason:                    sinkOut.stopReason,
+			ToolWait:                      sinkOut.toolWait,
+			TurnTerminal:                  sinkOut.turnTerminal || sinkOut.agwTurnTerminal,
+			ZeroBillable:                  sinkOut.zeroBillable,
 			UpstreamHeaders:               billingHeaders,
 		}
 	}
@@ -1872,4 +1888,20 @@ func billingReceiptDuration(elapsed time.Duration, usage BillingUsage) time.Dura
 		}
 	}
 	return elapsed
+}
+
+// billingReceiptFirstTokenMs prefers AGW's upstream first_token_ms (clamped to
+// billedDuration) when AGW reports both positive first_token_ms and duration_ms
+// on a billable settlement row (such as deferred multi-hop atomic settlement).
+// When omitted or zero, or on zero-billable intermediate hops, the locally
+// measured firstTokenMs is preserved unchanged.
+func billingReceiptFirstTokenMs(localFirstTokenMs *int, billedDuration time.Duration, usage BillingUsage) *int {
+	if usage.FirstTokenMs > 0 && usage.DurationMs > 0 && usage.HasObservedTokens() {
+		ft := usage.FirstTokenMs
+		if billedMs := int(billedDuration.Milliseconds()); billedMs > 0 && ft > billedMs {
+			ft = billedMs
+		}
+		return &ft
+	}
+	return localFirstTokenMs
 }

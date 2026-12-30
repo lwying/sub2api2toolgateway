@@ -555,6 +555,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	clientModel := compositeClientModel(ctx, "")
 
 	var pendingEventLines []string
+	skipBlankAfterAGWComment := false
 	currentEventName := ""
 	currentEventIsError := false
 	currentEventHasErrorData := false
@@ -688,6 +689,15 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
+			if strings.HasPrefix(line, ": agw-") {
+				skipBlankAfterAGWComment = true
+				continue
+			}
+			if skipBlankAfterAGWComment && line == "" {
+				skipBlankAfterAGWComment = false
+				continue
+			}
+			skipBlankAfterAGWComment = false
 			if line == "" {
 				if currentEventIsError {
 					if failoverErr := finalizeInBandError(true); failoverErr != nil {

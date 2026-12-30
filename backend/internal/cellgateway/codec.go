@@ -579,6 +579,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		CacheReadInputTokens     *int   `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens *int   `json:"cache_creation_input_tokens"`
 		DurationMs               *int64 `json:"duration_ms"`
+		FirstTokenMs             *int64 `json:"first_token_ms,omitempty"`
 		Model                    string `json:"model"`
 		CacheCreation            *struct {
 			Ephemeral5mInputTokens *int `json:"ephemeral_5m_input_tokens"`
@@ -628,6 +629,17 @@ func ParseBillableUsage(raw string) *BillingUsage {
 	if wire.CacheCreationInputTokens == nil && (cw5m > 0 || cw1h > 0) {
 		cw = cw5m + cw1h
 	}
+	var firstTokenMs int
+	if wire.FirstTokenMs != nil && *wire.FirstTokenMs > 0 {
+		ft := *wire.FirstTokenMs
+		if ft > 1<<31-1 {
+			ft = 1<<31 - 1
+		}
+		if durationMs > 0 && ft > durationMs {
+			ft = durationMs
+		}
+		firstTokenMs = int(ft)
+	}
 	model := truncateResponseModel(wire.Model)
 	return &BillingUsage{
 		InputTokens:              *wire.InputTokens,
@@ -637,6 +649,7 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		CacheCreation5mTokens:    cw5m,
 		CacheCreation1hTokens:    cw1h,
 		DurationMs:               durationMs,
+		FirstTokenMs:             firstTokenMs,
 		Model:                    model,
 	}
 }
@@ -1143,6 +1156,10 @@ func newBoundedSSESplit(cfg *config.Config, maxLineSize int) bufio.SplitFunc {
 
 type segmentSinkOutcome struct {
 	usage                    BillingUsage
+	rawUsage                 BillingUsage
+	billingSource            string
+	stopReason               string
+	zeroBillable             bool
 	hasBillableUsage         bool
 	firstTokenMs             *int
 	clientDisconnect         bool
@@ -1205,18 +1222,30 @@ func (g *Gateway) relayNonStreamingResponse(
 
 	isMessage := jGetBytes(body, "type").String() == "message"
 	reason := jGetBytes(body, "stop_reason").String()
+	out.stopReason = reason
 	out.turnTerminal = isMessage && EndsTurn(reason)
 	out.toolWait = isMessage && reason == "tool_use"
 	out.compactionSettledParent = strings.EqualFold(strings.TrimSpace(resp.Header.Get(CompactionSettledParentHeader)), "true")
 
+	rawUsage := parseBodyUsage(body)
+	out.rawUsage = rawUsage
 	if billable := parseBillableUsageHeader(account, resp.Header); billable != nil {
 		out.usage = *billable
 		out.hasBillableUsage = true
+		if billable.HasObservedTokens() {
+			out.billingSource = BillingSourceAGWBillable
+			out.zeroBillable = false
+		} else {
+			out.billingSource = BillingSourceZeroBillable
+			out.zeroBillable = true
+		}
 	} else {
-		parsed := parseBodyUsage(body)
+		parsed := rawUsage
 		normalizeBillableUsage(account, &parsed)
 		out.usage = parsed
 		out.hasBillableUsage = true
+		out.billingSource = BillingSourceSSEFallback
+		out.zeroBillable = !parsed.HasObservedTokens()
 	}
 
 	if req.Hooks.OnResponsePayload != nil && resp.StatusCode == http.StatusOK {
@@ -1402,15 +1431,26 @@ func (g *Gateway) relayStreamingResponse(
 
 	finalizeOutcome := func() {
 		out.clientDisconnect = clientDisconnected
+		out.rawUsage = accUsage.BillingUsage
+		out.stopReason = cellReason
 		if agwBillable != nil {
 			out.usage = *agwBillable
 			out.hasBillableUsage = true
+			if agwBillable.HasObservedTokens() {
+				out.billingSource = BillingSourceAGWBillable
+				out.zeroBillable = false
+			} else {
+				out.billingSource = BillingSourceZeroBillable
+				out.zeroBillable = true
+			}
 			return
 		}
 		u := accUsage.BillingUsage
 		normalizeBillableUsage(account, &u)
 		out.usage = u
 		out.hasBillableUsage = u.HasObservedTokens()
+		out.billingSource = BillingSourceSSEFallback
+		out.zeroBillable = !u.HasObservedTokens()
 	}
 
 	for {
@@ -1611,9 +1651,7 @@ func (g *Gateway) relayStreamingResponse(
 					ms := int(time.Since(startTime).Milliseconds())
 					out.firstTokenMs = &ms
 				}
-				if agwBillable == nil {
-					parseSSEDataUsage(data, &accUsage)
-				}
+				parseSSEDataUsage(data, &accUsage)
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") {

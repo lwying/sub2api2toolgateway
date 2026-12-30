@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"go.uber.org/zap"
 )
 
 // CarryoverSettlementReceipt aliases the wire DTO shared with cellgateway.
@@ -113,6 +115,7 @@ func carryoverUsageTokens(r CarryoverSettlementReceipt) UsageTokens {
 }
 
 func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candidateGroupIDs []int64, accountID int64, r CarryoverSettlementReceipt) bool {
+	start := time.Now()
 	var observedAt time.Time
 	if r.ObservedAt != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, r.ObservedAt); err == nil {
@@ -294,5 +297,31 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candid
 	if applyRes != nil && applyRes.Applied && s.billingCacheService != nil && cmd.BalanceCost > 0 {
 		_ = s.billingCacheService.InvalidateUserBalance(ctx, attr.UserID)
 	}
+	logger.L().Named("toolgateway.billing").Info("toolgateway carryover billing settled",
+		zap.String("component", "toolgateway.billing"),
+		zap.Int64("account_id", accountID),
+		zap.Int64("user_id", attr.UserID),
+		zap.Int64("api_key_id", attr.APIKeyID),
+		zap.Int64("group_id", groupID),
+		zap.String("model", r.Model),
+		zap.Int("billed_input_tokens", tokens.InputTokens),
+		zap.Int("billed_output_tokens", tokens.OutputTokens),
+		zap.Int("billed_cache_read_tokens", tokens.CacheReadTokens),
+		zap.Int("billed_cache_creation_tokens", tokens.CacheCreationTokens),
+		zap.Int64("duration_ms", time.Since(start).Milliseconds()),
+		zap.String("session_id_prefix", redactCarryoverSessionIDPrefix(r.SessionID)),
+	)
 	return true
+}
+
+func redactCarryoverSessionIDPrefix(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > 8 {
+		return string(runes[:8])
+	}
+	return trimmed
 }

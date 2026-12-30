@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -339,6 +340,8 @@ func (h *GatewayHandler) submitCellBillingReceipt(
 	}
 	channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
 
+	emitToolGatewayBillingSettledLog(c, apiKey, subject, account, receipt, reqModel, sessionID)
+
 	// Strictly ForceCacheBilling: false on all Cell BillingReceipts (zero 90% failover discount leak),
 	// and unconditionally submitted via submitMandatoryUsageRecordTask even when err != nil.
 	detachedParent := context.WithoutCancel(c.Request.Context())
@@ -371,4 +374,90 @@ func (h *GatewayHandler) submitCellBillingReceipt(
 			).Error("gateway.record_usage_failed", zap.Error(err))
 		}
 	})
+}
+
+func redactSessionIDPrefix(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > 8 {
+		return string(runes[:8])
+	}
+	return trimmed
+}
+
+func emitToolGatewayBillingSettledLog(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	subject middleware.AuthSubject,
+	account *service.Account,
+	receipt *cellgateway.BillingReceipt,
+	reqModel string,
+	sessionID string,
+) {
+	if receipt == nil || apiKey == nil || account == nil {
+		return
+	}
+	requestID := ""
+	if c != nil && c.Request != nil {
+		requestID, _ = c.Request.Context().Value(ctxkey.RequestID).(string)
+		requestID = strings.TrimSpace(requestID)
+	}
+	if requestID == "" {
+		requestID = strings.TrimSpace(receipt.RequestID)
+	}
+	userID := apiKey.UserID
+	if userID <= 0 {
+		userID = subject.UserID
+	}
+	var groupID int64
+	if apiKey.GroupID != nil {
+		groupID = *apiKey.GroupID
+	}
+	model := strings.TrimSpace(receipt.Model)
+	if model == "" {
+		model = strings.TrimSpace(reqModel)
+	}
+	billingSource := receipt.BillingSource
+	if billingSource == "" {
+		if receipt.ZeroBillable {
+			billingSource = cellgateway.BillingSourceZeroBillable
+		} else {
+			billingSource = cellgateway.BillingSourceSSEFallback
+		}
+	}
+	firstTokenMs := 0
+	if receipt.FirstTokenMs != nil {
+		firstTokenMs = *receipt.FirstTokenMs
+	}
+
+	logger.L().Named("toolgateway.billing").Info("toolgateway billing settled",
+		zap.String("component", "toolgateway.billing"),
+		zap.String("request_id", requestID),
+		zap.Int64("account_id", account.ID),
+		zap.Int64("user_id", userID),
+		zap.Int64("api_key_id", apiKey.ID),
+		zap.Int64("group_id", groupID),
+		zap.String("model", model),
+		zap.Bool("stream", receipt.Stream),
+		zap.String("billing_source", billingSource),
+		zap.Int("raw_input_tokens", receipt.RawUsage.InputTokens),
+		zap.Int("raw_output_tokens", receipt.RawUsage.OutputTokens),
+		zap.Int("raw_cache_read_tokens", receipt.RawUsage.CacheReadInputTokens),
+		zap.Int("raw_cache_creation_tokens", receipt.RawUsage.CacheCreationInputTokens),
+		zap.Int("billed_input_tokens", receipt.Usage.InputTokens),
+		zap.Int("billed_output_tokens", receipt.Usage.OutputTokens),
+		zap.Int("billed_cache_read_tokens", receipt.Usage.CacheReadInputTokens),
+		zap.Int("billed_cache_creation_tokens", receipt.Usage.CacheCreationInputTokens),
+		zap.Int64("elapsed_ms", receipt.Elapsed.Milliseconds()),
+		zap.Int64("billed_duration_ms", receipt.Duration.Milliseconds()),
+		zap.Int("first_token_ms", firstTokenMs),
+		zap.String("stop_reason", receipt.StopReason),
+		zap.Bool("tool_wait", receipt.ToolWait),
+		zap.Bool("turn_terminal", receipt.TurnTerminal),
+		zap.Bool("zero_billable", receipt.ZeroBillable),
+		zap.String("session_id_prefix", redactSessionIDPrefix(sessionID)),
+	)
 }
