@@ -363,4 +363,39 @@ func TestFirstTokenMs_TurnstileMultiHopPreferenceAndLegacyParity(t *testing.T) {
 		require.Equal(t, 33, receipt.Usage.InputTokens)
 		require.Equal(t, 17, receipt.Usage.OutputTokens)
 	})
+
+	t.Run("intra-event agw-billable-usage preserves terminating blank line before message_stop", func(t *testing.T) {
+		gw := newGateway(t)
+		sse := strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_intra","model":"claude-opus-5-6","usage":{"input_tokens":15,"output_tokens":1}}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+			`: agw-billable-usage {"input_tokens":15,"output_tokens":20,"duration_ms":9000,"first_token_ms":750}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+		}, "\n")
+
+		w, handled, receipt, err := dispatch(t, gw, "sess-ft-intra", true, `{"model":"claude-opus-5-6","stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"go"}]}`, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     makeHeader("Content-Type", "text/event-stream", SegmentOutcomeHeader, "accepted"),
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		})
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.NotNil(t, receipt)
+		require.NotNil(t, receipt.FirstTokenMs)
+		require.Equal(t, 750, *receipt.FirstTokenMs)
+		got := w.Body.String()
+		require.NotContains(t, got, ": agw-")
+		require.Contains(t, got, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\nevent: message_stop\n")
+	})
 }

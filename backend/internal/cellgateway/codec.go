@@ -1512,42 +1512,42 @@ func (g *Gateway) relayStreamingResponse(
 				if parsed := normalizeBillableUsage(account, ParseBillableUsage(after)); parsed != nil {
 					agwBillable = parsed
 				}
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if after, hasPrefix := strings.CutPrefix(line, turnTerminalSSEPrefix); hasPrefix {
 				val := strings.TrimSpace(after)
 				out.agwTurnTerminal = val == TurnTerminalValueTrue || val == TurnTerminalValueStateCommitted
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if line == turnTerminalSSEBare {
 				out.agwTurnTerminal = false
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if after, hasPrefix := strings.CutPrefix(line, compactionSettledParentSSEPrefix); hasPrefix {
 				out.compactionSettledParent = strings.EqualFold(strings.TrimSpace(after), "true")
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if line == compactionSettledParentSSEBare {
 				out.compactionSettledParent = false
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if after, hasPrefix := strings.CutPrefix(line, runCancelTokenSSEPrefix); hasPrefix {
 				out.runCancelToken = strings.TrimSpace(after)
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if line == runCancelTokenSSEBare {
 				out.runCancelToken = ""
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if strings.HasPrefix(line, ": agw-") {
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent
 				continue
 			}
 			if skipBlankAfterAGWComment && line == "" {

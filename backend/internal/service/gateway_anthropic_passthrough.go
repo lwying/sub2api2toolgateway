@@ -690,7 +690,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 
 			line := ev.line
 			if strings.HasPrefix(line, ": agw-") {
-				skipBlankAfterAGWComment = true
+				skipBlankAfterAGWComment = !inPartialEvent && len(pendingEventLines) == 0
 				continue
 			}
 			if skipBlankAfterAGWComment && line == "" {
