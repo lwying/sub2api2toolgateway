@@ -350,18 +350,22 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	}
 	binding := cellExtraInt(extra, "account_binding_generation")
 	if c.AccountBindingGeneration > binding {
-		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "login_expires_at", "login_expires_supported", "identity_state"} {
+		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
 			if _, present := patch[key]; !present {
 				patch[key] = nil
 			}
 		}
 	} else {
 		if c.AccountBindingGeneration < binding {
-			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "login_expires_at", "login_expires_supported", "identity_state"} {
+			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
 				delete(patch, key)
 			}
 		}
+		hadQuotaSnap := patch["quota_snapshot"] != nil
 		dropOlderCellSnapshots(extra, patch, false)
+		if hadQuotaSnap && patch["quota_snapshot"] == nil && (c.SubscriptionTier == nil || cellgateway.NormalizeCellSubscriptionTier(*c.SubscriptionTier) == "") {
+			delete(patch, cellgateway.SubscriptionTierExtraKey)
+		}
 	}
 	// Reject non_residential_test login Cells in production groups (RC-05):
 	// persist non_residential_test in extra, force unschedulable with clear
@@ -442,11 +446,26 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	if matches == 0 {
 		out.Action = "created"
 		out.Name = c.Name
-		if blockedNonResProd {
+		var initialNotes *string
+		if c.Note != nil {
+			if sanitized := cellgateway.SanitizeCellNote(*c.Note); sanitized != "" {
+				initialNotes = &sanitized
+			}
+		}
+		switch {
+		case blockedNonResProd && initialNotes != nil:
+			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,notes,platform,type,status,credentials,extra,concurrency,schedulable)
+				VALUES ($1,$2,'anthropic','apikey','active',$3::jsonb,$4::jsonb,$5,false) RETURNING id`,
+				out.Name, *initialNotes, string(credJSON), string(extraJSON), max(1, effConcurrency)).Scan(&out.AccountID)
+		case blockedNonResProd:
 			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency,schedulable)
 				VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4,false) RETURNING id`,
 				out.Name, string(credJSON), string(extraJSON), max(1, effConcurrency)).Scan(&out.AccountID)
-		} else {
+		case initialNotes != nil:
+			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,notes,platform,type,status,credentials,extra,concurrency)
+				VALUES ($1,$2,'anthropic','apikey','active',$3::jsonb,$4::jsonb,$5) RETURNING id`,
+				out.Name, *initialNotes, string(credJSON), string(extraJSON), max(1, effConcurrency)).Scan(&out.AccountID)
+		default:
 			err = tx.QueryRowContext(ctx, `INSERT INTO accounts(name,platform,type,status,credentials,extra,concurrency)
 				VALUES ($1,'anthropic','apikey','active',$2::jsonb,$3::jsonb,$4) RETURNING id`,
 				out.Name, string(credJSON), string(extraJSON), max(1, effConcurrency)).Scan(&out.AccountID)
@@ -521,7 +540,7 @@ func cellExtraInt(extra map[string]any, key string) int64 {
 func staleCellSync(extra map[string]any, c service.ToolGatewaySyncCellInput) bool {
 	// A generation-less legacy heartbeat can report readiness, but cannot
 	// update identity or observations tied to a newer account binding.
-	hasBindingSnapshot := c.AuthMode != nil || c.SubscriptionType != nil || c.LoginExpiresAt != nil ||
+	hasBindingSnapshot := c.AuthMode != nil || c.SubscriptionType != nil || c.SubscriptionTier != nil || c.LoginExpiresAt != nil ||
 		c.LoginExpiresSupported != nil || c.SubjectHash != nil || c.IdentityState != nil ||
 		c.UpstreamHealth != nil || c.QuotaSnapshot != nil || c.ResetCredits != nil || c.ResetCreditsSummary != nil
 	enabled, reason := c.NodeSchedulable, c.Reason

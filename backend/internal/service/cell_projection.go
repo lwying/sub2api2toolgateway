@@ -18,6 +18,8 @@ func (c ToolGatewaySyncCellInput) toCellGateway() cellgateway.NodeSyncCellInput 
 		ObservedAt:               c.ObservedAt,
 		AuthMode:                 c.AuthMode,
 		SubscriptionType:         c.SubscriptionType,
+		SubscriptionTier:         c.SubscriptionTier,
+		Note:                     c.Note,
 		LoginExpiresAt:           c.LoginExpiresAt,
 		LoginExpiresSupported:    c.LoginExpiresSupported,
 		SubjectHash:              c.SubjectHash,
@@ -79,3 +81,62 @@ func CellLifecycleState(extra map[string]any) (state, reason string) {
 
 // CellManagedExtraKeys are written by node sync and the Cell gateway/control service.
 var CellManagedExtraKeys = append([]string(nil), cellgateway.ManagedExtraKeys...)
+
+// CellEffectiveMaxMainSessions returns extra["max_main_sessions"] when positive,
+// falling back to Account.Concurrency.
+func (a *Account) CellEffectiveMaxMainSessions() int {
+	if a == nil {
+		return 0
+	}
+	if maxMain := int(cellgateway.ExtraInt64(a.Extra, "max_main_sessions")); maxMain > 0 {
+		return maxMain
+	}
+	if a.Concurrency > 0 {
+		return a.Concurrency
+	}
+	return 0
+}
+
+// CellDetectedSubscriptionTier returns the validated node-detected subscription tier.
+func (a *Account) CellDetectedSubscriptionTier() string {
+	if a == nil {
+		return ""
+	}
+	return cellgateway.DetectedCellSubscriptionTier(a.Extra)
+}
+
+// CellAdminSubscriptionTier returns the validated admin override subscription tier.
+func (a *Account) CellAdminSubscriptionTier() string {
+	if a == nil {
+		return ""
+	}
+	return cellgateway.AdminOverrideCellSubscriptionTier(a.Extra)
+}
+
+// CellEffectiveSubscriptionTier computes the authoritative effective subscription tier.
+func (a *Account) CellEffectiveSubscriptionTier() string {
+	if a == nil {
+		return ""
+	}
+	return cellgateway.ResolveCellSubscriptionTier(a.Extra, a.CellEffectiveMaxMainSessions())
+}
+
+// CellNote returns the sanitized node-synced cell_note from extra.
+func (a *Account) CellNote() string {
+	if a == nil {
+		return ""
+	}
+	return cellgateway.SanitizeCellNote(a.GetExtraString(cellgateway.CellNoteExtraKey))
+}
+
+// ValidateAndNormalizeCellAdminSubscriptionTierFull validates extra["admin_subscription_tier"]
+// on full extra writes (CreateAccount / UpdateAccount).
+func ValidateAndNormalizeCellAdminSubscriptionTierFull(extra map[string]any) error {
+	return cellgateway.ValidateAndNormalizeAdminSubscriptionTierFull(extra)
+}
+
+// ValidateAndNormalizeCellAdminSubscriptionTierPatch validates updates["admin_subscription_tier"]
+// on incremental extra writes (UpdateAccountExtra / BulkUpdateAccounts).
+func ValidateAndNormalizeCellAdminSubscriptionTierPatch(updates map[string]any) error {
+	return cellgateway.ValidateAndNormalizeAdminSubscriptionTierPatch(updates)
+}

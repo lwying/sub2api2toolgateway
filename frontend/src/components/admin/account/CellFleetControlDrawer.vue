@@ -30,6 +30,60 @@
       <p v-if="errorMsg" data-testid="drawer-error" class="mb-3 rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-900/30 dark:text-red-300">{{ errorMsg }}</p>
       <p v-if="statusMsg" data-testid="drawer-status" class="mb-3 rounded bg-emerald-50 p-2 text-xs text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">{{ statusMsg }}</p>
 
+      <div class="mb-4 space-y-2 rounded border border-gray-200 bg-gray-50/60 p-3 text-xs dark:border-dark-600 dark:bg-dark-700/30" data-testid="drawer-cell-tier-note-section">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.toolGatewayCell.detectedTierLabel') }}: </span>
+            <strong data-testid="drawer-cell-detected-tier" class="text-gray-900 dark:text-white">{{ drawerDetectedTierLabel }}</strong>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.toolGatewayCell.effectiveTierLabel') }}:</span>
+            <span
+              data-testid="drawer-cell-effective-tier"
+              :class="['inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold', getCellSubscriptionTierPillClass(drawerEffectiveTier)]"
+            >
+              {{ formatCellTierPillLabel(drawerEffectiveTier) }}
+            </span>
+          </div>
+        </div>
+        <div>
+          <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.toolGatewayCell.syncedNoteLabel') }}: </span>
+          <span data-testid="drawer-cell-synced-note" class="break-words text-gray-800 dark:text-gray-200">
+            {{ drawerSyncedNote || t('admin.accounts.toolGatewayCell.syncedNoteEmpty') }}
+          </span>
+        </div>
+        <div class="flex flex-wrap items-end gap-2 pt-1">
+          <label class="flex-1 min-w-[180px]">
+            <span class="mb-1 block text-[11px] font-medium text-gray-600 dark:text-gray-300">
+              {{ t('admin.accounts.toolGatewayCell.adminTierOverrideLabel') }}
+            </span>
+            <select
+              v-model="selectedAdminTier"
+              data-testid="drawer-cell-admin-subscription-tier"
+              class="input py-1 text-xs"
+              :disabled="savingTier || drawerIsEnvMode"
+            >
+              <option value="">{{ t('admin.accounts.toolGatewayCell.adminTierAutoOption') }}</option>
+              <option value="pro">{{ t('admin.accounts.toolGatewayCell.adminTierProOption') }}</option>
+              <option value="max_5x">{{ t('admin.accounts.toolGatewayCell.adminTierMax5xOption') }}</option>
+              <option value="max_20x">{{ t('admin.accounts.toolGatewayCell.adminTierMax20xOption') }}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="btn-save-tier-override"
+            :disabled="savingTier || drawerIsEnvMode"
+            @click="saveAdminTierOverride"
+          >
+            {{ t('admin.accounts.toolGatewayCell.saveTierOverride') }}
+          </button>
+        </div>
+        <p v-if="drawerIsEnvMode" class="text-[11px] text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.toolGatewayCell.tierEnvHint') }}
+        </p>
+      </div>
+
       <div v-if="loading && !detail" class="py-6 text-center text-sm text-gray-500">{{ t('common.loading') }}</div>
 
       <div v-else-if="detail" class="space-y-4">
@@ -195,6 +249,7 @@ import {
   resetCellLedger,
   setCellSelfHealPolicy,
   stopCellRun,
+  updateCellAccountExtra,
   type CellHealthDetail,
   type SelfHealPolicy,
   type StopRunPayload,
@@ -205,6 +260,16 @@ import {
   formatDurationMs,
   sanitizeDisplayMessage,
 } from '@/utils/cellControlHelpers'
+import {
+  formatCellSubscriptionTierLabel,
+  formatCellTierPillLabel,
+  getCellSubscriptionTierPillClass,
+  resolveCellAdminTier,
+  resolveCellDetectedTier,
+  resolveCellEffectiveTier,
+  resolveCellSyncedNote,
+  type CellOverrideSubscriptionTier,
+} from '@/utils/toolGatewayAccount'
 import CellStopRunSection from './CellStopRunSection.vue'
 import CellSelfHealPolicySection from './CellSelfHealPolicySection.vue'
 
@@ -215,6 +280,9 @@ const { t } = useI18n()
 const loading = ref(false)
 const refreshing = ref(false)
 const busy = ref(false)
+const savingTier = ref(false)
+const selectedAdminTier = ref<CellOverrideSubscriptionTier>('')
+const savedAdminTier = ref<CellOverrideSubscriptionTier>('')
 const detail = ref<CellHealthDetail | null>(null)
 const errorMsg = ref('')
 const statusMsg = ref('')
@@ -227,6 +295,36 @@ const stopSuccessSeq = ref(0)
 
 let loadSeq = 0
 let followUpTimer: ReturnType<typeof setTimeout> | null = null
+
+const drawerIsEnvMode = computed(() => {
+  const acc = props.account
+  if (!acc) return false
+  const mode = String(acc.cell_auth_mode ?? (acc.extra as Record<string, unknown> | undefined)?.auth_mode ?? '').trim().toLowerCase()
+  return mode === 'env'
+})
+
+const drawerDetectedTierLabel = computed(() => {
+  const detected = resolveCellDetectedTier(props.account)
+  return detected ? formatCellSubscriptionTierLabel(detected) : t('admin.accounts.toolGatewayCell.tierUnknown')
+})
+
+const drawerEffectiveTier = computed(() => {
+  const acc = props.account
+  if (!acc) return 'pro'
+  if (drawerIsEnvMode.value) return 'env'
+  if (savedAdminTier.value) return savedAdminTier.value
+  return resolveCellEffectiveTier({
+    ...acc,
+    admin_subscription_tier: undefined,
+    effective_subscription_tier: undefined,
+    extra: {
+      ...(acc.extra as Record<string, unknown> | undefined),
+      admin_subscription_tier: undefined,
+    },
+  })
+})
+
+const drawerSyncedNote = computed(() => resolveCellSyncedNote(props.account))
 
 const hasLivePolicy = computed(
   () => detail.value?.source === 'live' && Boolean(detail.value.effective_self_heal_policy?.policy)
@@ -309,6 +407,9 @@ function resetFormState() {
   detail.value = null
   errorMsg.value = ''
   statusMsg.value = ''
+  const initialAdminTier = resolveCellAdminTier(props.account)
+  selectedAdminTier.value = initialAdminTier
+  savedAdminTier.value = initialAdminTier
   confirmResetLedger.value = false
   forceResetLedger.value = false
   policySource.value = 'default'
@@ -502,5 +603,31 @@ function resetPolicyToDefault() {
     },
     { requireLivePolicy: true }
   )
+}
+
+async function saveAdminTierOverride() {
+  const acc = props.account
+  if (!acc || drawerIsEnvMode.value) return
+  savingTier.value = true
+  errorMsg.value = ''
+  statusMsg.value = ''
+  try {
+    const nextExtra: Record<string, unknown> = {
+      ...((acc.extra as Record<string, unknown> | undefined) || {}),
+    }
+    if (selectedAdminTier.value) {
+      nextExtra.admin_subscription_tier = selectedAdminTier.value
+    } else {
+      delete nextExtra.admin_subscription_tier
+    }
+    await updateCellAccountExtra(acc.id, nextExtra)
+    savedAdminTier.value = selectedAdminTier.value
+    statusMsg.value = t('admin.accounts.toolGatewayCell.tierOverrideSaved')
+    emit('updated')
+  } catch (err) {
+    errorMsg.value = extractApiErrorMessage(err, t('admin.accounts.toolGatewayCell.tierOverrideFailed'))
+  } finally {
+    savingTier.value = false
+  }
 }
 </script>

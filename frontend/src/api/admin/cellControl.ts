@@ -209,3 +209,8 @@ export async function batchCellControl(payload: {
   })
   return data
 }
+
+export async function updateCellAccountExtra(id: number, extra: Record<string, unknown>) {
+  const { data } = await apiClient.put(`/admin/accounts/${id}`, { extra })
+  return data
+}

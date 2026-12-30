@@ -224,6 +224,7 @@ func (p CellPost) CanCheckCooldownException() bool {
 type CellAccount struct {
 	ID                      int64
 	Name                    string
+	Notes                   *string
 	Platform                string
 	Type                    string
 	Status                  string
@@ -739,6 +740,8 @@ type NodeSyncCellInput struct {
 	ObservedAt               string         `json:"observed_at,omitempty"`
 	AuthMode                 *string        `json:"auth_mode,omitempty"`
 	SubscriptionType         *string        `json:"subscription_type,omitempty"`
+	SubscriptionTier         *string        `json:"subscription_tier,omitempty"`
+	Note                     *string        `json:"note,omitempty"`
 	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
 	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
 	SubjectHash              *string        `json:"subject_hash,omitempty"`
@@ -900,6 +903,28 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	} {
 		if value != nil {
 			patch[key] = PublicSnapshot(key, value)
+		}
+	}
+	if c.SubscriptionTier != nil {
+		if tier := NormalizeCellSubscriptionTier(*c.SubscriptionTier); tier != "" {
+			patch[SubscriptionTierExtraKey] = tier
+		}
+	}
+	if _, hasTier := patch[SubscriptionTierExtraKey]; !hasTier {
+		if snap, ok := patch["quota_snapshot"].(map[string]any); ok && snap != nil {
+			if rawTier, ok := snap[SubscriptionTierExtraKey].(string); ok {
+				if tier := NormalizeCellSubscriptionTier(rawTier); tier != "" {
+					patch[SubscriptionTierExtraKey] = tier
+				}
+			}
+		}
+	}
+	if c.Note != nil {
+		sanitized := SanitizeCellNote(*c.Note)
+		if sanitized == "" {
+			patch[CellNoteExtraKey] = nil
+		} else {
+			patch[CellNoteExtraKey] = sanitized
 		}
 	}
 	if c.AllRolesRunning != nil {

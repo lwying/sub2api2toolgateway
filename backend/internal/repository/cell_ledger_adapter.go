@@ -627,6 +627,8 @@ func toServiceSyncInput(b *cellgateway.NodeSyncBatch) *service.ToolGatewaySyncIn
 			ObservedAt:               c.ObservedAt,
 			AuthMode:                 c.AuthMode,
 			SubscriptionType:         c.SubscriptionType,
+			SubscriptionTier:         c.SubscriptionTier,
+			Note:                     c.Note,
 			LoginExpiresAt:           c.LoginExpiresAt,
 			LoginExpiresSupported:    c.LoginExpiresSupported,
 			SubjectHash:              c.SubjectHash,

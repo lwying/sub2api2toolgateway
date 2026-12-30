@@ -1569,18 +1569,22 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 
 	binding := ExtraInt64(extra, "account_binding_generation")
 	if c.AccountBindingGeneration > binding {
-		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "login_expires_at", "login_expires_supported", "identity_state"} {
+		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
 			if _, present := patch[key]; !present {
 				patch[key] = nil
 			}
 		}
 	} else {
 		if c.AccountBindingGeneration < binding {
-			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "login_expires_at", "login_expires_supported", "identity_state"} {
+			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
 				delete(patch, key)
 			}
 		}
+		hadQuotaSnap := patch["quota_snapshot"] != nil
 		dropOlderSnapshots(extra, patch, false)
+		if hadQuotaSnap && patch["quota_snapshot"] == nil && (c.SubscriptionTier == nil || NormalizeCellSubscriptionTier(*c.SubscriptionTier) == "") {
+			delete(patch, SubscriptionTierExtraKey)
+		}
 	}
 
 	effNonResTest := ExtraBool(extra, "non_residential_test")
@@ -1643,9 +1647,16 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		if tr != nil {
 			tr.AccountID = out.AccountID
 		}
+		var initialNotes *string
+		if c.Note != nil {
+			if sanitized := SanitizeCellNote(*c.Note); sanitized != "" {
+				initialNotes = &sanitized
+			}
+		}
 		newAcc := &CellAccount{
 			ID:          out.AccountID,
 			Name:        out.Name,
+			Notes:       initialNotes,
 			Platform:    domain.PlatformAnthropic,
 			Type:        AccountTypeAPIKey,
 			Status:      StatusActive,
@@ -2005,7 +2016,7 @@ func strFromMap(m map[string]any, key string) string {
 }
 
 func isStaleSync(extra map[string]any, c NodeSyncCellInput) bool {
-	hasBindingSnapshot := c.AuthMode != nil || c.SubscriptionType != nil || c.LoginExpiresAt != nil ||
+	hasBindingSnapshot := c.AuthMode != nil || c.SubscriptionType != nil || c.SubscriptionTier != nil || c.LoginExpiresAt != nil ||
 		c.LoginExpiresSupported != nil || c.SubjectHash != nil || c.IdentityState != nil ||
 		c.UpstreamHealth != nil || c.QuotaSnapshot != nil || c.ResetCredits != nil || c.ResetCreditsSummary != nil
 	enabled, reason := c.NodeSchedulable, c.Reason

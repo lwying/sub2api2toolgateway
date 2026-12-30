@@ -1165,7 +1165,7 @@ func PublicSnapshot(kind string, raw map[string]any) map[string]any {
 	case "upstream_health":
 		fields = []string{"state", "sticky_only", "until", "reason_code", "identity_state", "consecutive_529", "consecutive_5xx", "updated_at"}
 	case "quota_snapshot":
-		fields = []string{"subscription_type", "account_binding_generation", "login_expires_at", "login_expires_supported", "cli_usage_supported", "observed_at"}
+		fields = []string{"subscription_type", "subscription_tier", "account_binding_generation", "login_expires_at", "login_expires_supported", "cli_usage_supported", "observed_at"}
 	case "reset_credits":
 		fields = []string{"enabled", "state", "held_count", "available_count", "cooldown_until", "weekly_resets_at", "fetched_at", "degraded_reason"}
 	}
@@ -1182,6 +1182,13 @@ func PublicSnapshot(kind string, raw map[string]any) map[string]any {
 			out["model_cooldowns"] = safe
 		}
 	case "quota_snapshot":
+		if rawTier, ok := out[SubscriptionTierExtraKey].(string); ok {
+			if tier := NormalizeCellSubscriptionTier(rawTier); tier != "" {
+				out[SubscriptionTierExtraKey] = tier
+			} else {
+				delete(out, SubscriptionTierExtraKey)
+			}
+		}
 		projectRows(out, raw, "windows", []string{"kind", "scope", "utilization", "status", "resets_at", "observed_at", "freshness", "source"})
 		if capMap, ok := raw["capability"].(map[string]any); ok {
 			out["capability"] = ScalarFields(capMap, []string{"cli_usage_supported", "login_expires_supported"})
@@ -1238,7 +1245,7 @@ func projectRows(out, raw map[string]any, key string, fields []string) {
 // ManagedExtraKeys lists all system/node-managed keys in accounts.extra (including node_sticky_only_*).
 var ManagedExtraKeys = []string{
 	"node_schedulable", "node_reason", "sync_reason", "config_generation", "account_binding_generation",
-	"revision", "observed_at", "auth_mode", "subscription_type", "login_expires_at", "login_expires_supported",
+	"revision", "observed_at", "auth_mode", "subscription_type", "subscription_tier", "cell_note", "login_expires_at", "login_expires_supported",
 	"subject_hash", "identity_state", "upstream_health", "quota_snapshot", "reset_credits",
 	"route_auth_failed", "route_auth_failed_at", "state_transitions",
 	"non_residential_test", "non_residential_test_blocked",

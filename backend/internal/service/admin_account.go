@@ -619,6 +619,9 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	if err := ValidateCellStickyExtraUpdates(accountExtra); err != nil {
 		return nil, err
 	}
+	if err := ValidateAndNormalizeCellAdminSubscriptionTierFull(accountExtra); err != nil {
+		return nil, err
+	}
 	cellgateway.StampAdminStickyOverrideFull(accountExtra)
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
@@ -840,6 +843,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 		if err := ValidateCellStickyExtraUpdates(normalizedExtra); err != nil {
+			return nil, err
+		}
+		if err := ValidateAndNormalizeCellAdminSubscriptionTierFull(normalizedExtra); err != nil {
 			return nil, err
 		}
 	}
@@ -1265,6 +1271,9 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := ValidateCellStickyExtraUpdates(updates); err != nil {
 		return err
 	}
+	if err := ValidateAndNormalizeCellAdminSubscriptionTierPatch(updates); err != nil {
+		return err
+	}
 	var loadedAccount *Account
 	loadAccount := func() (*Account, error) {
 		if loadedAccount != nil {
@@ -1359,6 +1368,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	delete(input.Extra, cellgateway.StickyOverrideSourceExtraKey)
 	if err := ValidateCellStickyExtraUpdates(input.Extra); err != nil {
+		return nil, err
+	}
+	if err := ValidateAndNormalizeCellAdminSubscriptionTierPatch(input.Extra); err != nil {
 		return nil, err
 	}
 	bulkTouchesSticky := touchesAdminStickyKeys(input.Extra)

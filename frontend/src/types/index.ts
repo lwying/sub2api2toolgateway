@@ -1365,6 +1365,10 @@ export interface Account {
   cell_admitted?: boolean
   cell_auth_mode?: 'login' | 'env' | string
   subscription_type?: string
+  subscription_tier?: 'pro' | 'max_5x' | 'max_20x' | string
+  effective_subscription_tier?: 'pro' | 'max_5x' | 'max_20x' | 'env' | string
+  admin_subscription_tier?: 'pro' | 'max_5x' | 'max_20x' | string
+  cell_note?: string
   login_expires_at?: string | null
   identity_state?: 'ready' | 'signed_out' | 'identity_changed' | 'duplicate_subject' | 'unknown' | string
   route_auth_failed?: boolean
@@ -1395,6 +1399,7 @@ export interface Account {
     subject_hash?: string
     account_binding_generation?: number
     subscription_type?: string
+    subscription_tier?: string
     login_expires_at?: string | null
     login_expires_supported?: boolean
     cli_usage_supported?: boolean

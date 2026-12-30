@@ -286,10 +286,10 @@ func TestToolGatewaySyncMaxMainSessionsPostgres(t *testing.T) {
 	node := uuid.NewString()
 	batch := service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: "https://" + node + ".example", TargetGroupID: group.ID}
 	for _, step := range []struct {
-		name, key, storedLimit string
-		snapshotOnly           bool
+		name, key, storedLimit  string
+		snapshotOnly            bool
 		inConcur, scopes, limit int
-		wantConcur             int
+		wantConcur              int
 	}{
 		{"create", "fixture", "2", false, 8, 12, 2, 2},
 		{"full update", "fixture", "3", false, 8, 12, 3, 3},
@@ -436,4 +436,157 @@ func TestToolGatewaySyncHTTPImportPostgres(t *testing.T) {
 			require.Positive(t, reply.Data.Updated)
 		}
 	}
+}
+
+func TestToolGatewaySyncTierAndNonOverwritingNotePostgres(t *testing.T) {
+	ctx := t.Context()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
+
+	g := mustCreateGroup(t, integrationEntClient, &service.Group{Name: uuid.NewString(), RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, g.ID)
+
+	cfg := &config.Config{Totp: config.TotpConfig{EncryptionKeyConfigured: true, EncryptionKey: strings.Repeat("34", 32)}}
+	repo := NewAdminAccountRepository(integrationEntClient, integrationDB, nil)
+	groups := NewAdminGroupRepository(integrationEntClient, integrationDB)
+	cellGw := service.ProvideCellGateway(cfg, NewCellLedgerAdapter(integrationEntClient, integrationDB, integrationRedis, nil), nil)
+	svc := service.ProvideAdminService(cfg, nil, groups, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, integrationEntClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cellGw, nil, nil)
+	h := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	nodeID := "node-" + uuid.NewString()[:8]
+	origin := "https://" + nodeID + ".example"
+	postSync := func(payload map[string]any) service.ToolGatewaySyncResult {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/api/v1/admin/tool-gateway/cells/sync", bytes.NewReader(raw))
+		h.SyncToolGatewayCells(c)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		var reply struct {
+			Code int
+			Data service.ToolGatewaySyncResult
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+		require.Zero(t, reply.Code)
+		return reply.Data
+	}
+
+	// 1. Brand-new create (matches == 0) with subscription_tier=max_20x and note -> initializes accounts.notes AND extra.cell_note
+	res1 := postSync(map[string]any{
+		"schema_version":   1,
+		"node_id":          nodeID,
+		"ingress_base_url": origin,
+		"target_group_id":  g.ID,
+		"cells": []map[string]any{{
+			"cell_id":                    "cell-01",
+			"name":                       nodeID + "/cell-01",
+			"api_key":                    "fixture-tier-key-1",
+			"concurrency":                4,
+			"max_scopes":                 16,
+			"max_main_sessions":          4,
+			"account_binding_generation": 1,
+			"revision":                   1,
+			"auth_mode":                  "login",
+			"subscription_type":          "max",
+			"subscription_tier":          "max_20x",
+			"note":                       "初始节点备注\r\n批次1",
+			"schedulable":                true,
+			"node_schedulable":           true,
+		}},
+	})
+	require.Equal(t, 1, res1.Created)
+	accID := res1.Items[0].AccountID
+	cleanup.accountIDs = append(cleanup.accountIDs, accID)
+
+	acc, err := repo.GetByID(ctx, accID)
+	require.NoError(t, err)
+	require.NotNil(t, acc.Notes)
+	require.Equal(t, "初始节点备注 批次1", *acc.Notes)
+	require.Equal(t, "初始节点备注 批次1", acc.CellNote())
+	require.Equal(t, "max_20x", acc.CellDetectedSubscriptionTier())
+	require.Equal(t, "max_20x", acc.CellEffectiveSubscriptionTier())
+
+	// 2. Admin manually edits accounts.notes AND sets admin_subscription_tier=max_5x via UpdateAccount
+	manualNote := "商务手工备注"
+	updatedAcc, err := svc.UpdateAccount(ctx, accID, &service.UpdateAccountInput{
+		Name:  nodeID + "/cell-01-renamed",
+		Notes: &manualNote,
+		Extra: map[string]any{
+			"tool_gateway_mode":       true,
+			"cell_id":                 "cell-01",
+			"admin_subscription_tier": "max_5x",
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updatedAcc.Notes)
+	require.Equal(t, "商务手工备注", *updatedAcc.Notes)
+	require.Equal(t, "初始节点备注 批次1", updatedAcc.CellNote(), "UpdateAccount must not wipe managed cell_note")
+	require.Equal(t, "max_20x", updatedAcc.CellDetectedSubscriptionTier(), "UpdateAccount must not wipe managed subscription_tier")
+	require.Equal(t, "max_5x", updatedAcc.CellAdminSubscriptionTier())
+	require.Equal(t, "max_5x", updatedAcc.CellEffectiveSubscriptionTier())
+
+	// 3. Second sync with new note -> updates extra.cell_note, NEVER overwrites accounts.notes (OQ-3)
+	res2 := postSync(map[string]any{
+		"schema_version":   1,
+		"node_id":          nodeID,
+		"ingress_base_url": origin,
+		"target_group_id":  g.ID,
+		"snapshot_only":    true,
+		"cells": []map[string]any{{
+			"cell_id":                    "cell-01",
+			"account_binding_generation": 1,
+			"revision":                   2,
+			"note":                       "节点改名备注",
+		}},
+	})
+	require.Equal(t, 1, res2.Updated)
+	acc, err = repo.GetByID(ctx, accID)
+	require.NoError(t, err)
+	require.NotNil(t, acc.Notes)
+	require.Equal(t, "商务手工备注", *acc.Notes, "existing accounts.notes must NEVER be overwritten by sync")
+	require.Equal(t, "节点改名备注", acc.CellNote())
+	require.Equal(t, "max_5x", acc.CellEffectiveSubscriptionTier(), "admin_subscription_tier override must survive sync")
+
+	// 4. SnapshotOnly sync omitting note (nil) -> preserves extra.cell_note and accounts.notes
+	postSync(map[string]any{
+		"schema_version":   1,
+		"node_id":          nodeID,
+		"ingress_base_url": origin,
+		"target_group_id":  g.ID,
+		"snapshot_only":    true,
+		"cells": []map[string]any{{
+			"cell_id":                    "cell-01",
+			"account_binding_generation": 1,
+			"revision":                   3,
+			"node_schedulable":           true,
+		}},
+	})
+	acc, err = repo.GetByID(ctx, accID)
+	require.NoError(t, err)
+	require.Equal(t, "节点改名备注", acc.CellNote(), "omitted note (nil) must preserve extra.cell_note")
+	require.Equal(t, "商务手工备注", *acc.Notes)
+
+	// 5. Explicit note="" & AccountBindingGeneration advance without new tier -> removes cell_note & stale subscription_tier, keeps accounts.notes
+	postSync(map[string]any{
+		"schema_version":   1,
+		"node_id":          nodeID,
+		"ingress_base_url": origin,
+		"target_group_id":  g.ID,
+		"snapshot_only":    true,
+		"cells": []map[string]any{{
+			"cell_id":                    "cell-01",
+			"account_binding_generation": 2,
+			"revision":                   4,
+			"subscription_type":          "pro",
+			"note":                       "",
+		}},
+	})
+	acc, err = repo.GetByID(ctx, accID)
+	require.NoError(t, err)
+	require.Empty(t, acc.CellNote(), "explicit empty note must delete extra.cell_note")
+	_, hasTier := acc.Extra["subscription_tier"]
+	require.False(t, hasTier, "advancing account_binding_generation without new tier must clear stale subscription_tier")
+	require.Equal(t, "商务手工备注", *acc.Notes, "clearing cell_note must never touch accounts.notes")
 }

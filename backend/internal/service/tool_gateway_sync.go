@@ -21,6 +21,8 @@ type ToolGatewaySyncCellInput struct {
 	ObservedAt               string         `json:"observed_at,omitempty"`
 	AuthMode                 *string        `json:"auth_mode,omitempty"`
 	SubscriptionType         *string        `json:"subscription_type,omitempty"`
+	SubscriptionTier         *string        `json:"subscription_tier,omitempty"`
+	Note                     *string        `json:"note,omitempty"`
 	LoginExpiresAt           *string        `json:"login_expires_at,omitempty"`
 	LoginExpiresSupported    *bool          `json:"login_expires_supported,omitempty"`
 	SubjectHash              *string        `json:"subject_hash,omitempty"`

@@ -302,6 +302,8 @@ func TestASHT03ManagedExtraKeysCoverAllTelemetryFields(t *testing.T) {
 		"last_auto_heal_at",
 		"last_auto_heal_error",
 		"node_control_capabilities",
+		SubscriptionTierExtraKey,
+		CellNoteExtraKey,
 	}
 	present := make(map[string]bool, len(ManagedExtraKeys))
 	for _, k := range ManagedExtraKeys {
@@ -310,6 +312,7 @@ func TestASHT03ManagedExtraKeysCoverAllTelemetryFields(t *testing.T) {
 	for _, k := range want {
 		require.True(t, present[k], "ManagedExtraKeys missing %q", k)
 	}
+	require.False(t, present[AdminSubscriptionTierExtraKey], "ManagedExtraKeys MUST NOT include %q", AdminSubscriptionTierExtraKey)
 }
 
 func TestASHT07HealthDetailNormalizesNilSelfHealAndStampsObservedAtAndFallbackReason(t *testing.T) {

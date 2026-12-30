@@ -292,6 +292,14 @@
               >
                 {{ accountDisplayEmail(row) }}
               </span>
+              <span
+                v-if="getAccountNoteSubtitle(row)"
+                data-testid="account-note-subtitle"
+                class="text-xs text-gray-500 dark:text-gray-400 truncate max-w-[220px]"
+                :title="getAccountNoteTooltip(row)"
+              >
+                {{ getAccountNoteSubtitle(row) }}
+              </span>
             </div>
           </template>
           <template #cell-notes="{ value }">
@@ -311,6 +319,20 @@
                   :class="['inline-block rounded px-1.5 py-0.5 text-[10px] font-medium', getAntigravityTierClass(row)]"
                 >
                   {{ getAntigravityTierLabel(row) }}
+                </span>
+                <span
+                  v-if="getCellTierBadgeMeta(row)"
+                  data-testid="cell-subscription-tier-badge"
+                  :data-tier="getCellTierBadgeMeta(row)?.tier"
+                  :data-override="getCellTierBadgeMeta(row)?.isOverride ? 'true' : 'false'"
+                  :title="getCellTierBadgeMeta(row)?.title"
+                  :class="[
+                    'inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-semibold',
+                    getCellTierBadgeMeta(row)?.className
+                  ]"
+                >
+                  {{ getCellTierBadgeMeta(row)?.label }}
+                  <span v-if="getCellTierBadgeMeta(row)?.isOverride" aria-hidden="true">*</span>
                 </span>
               </div>
               <div
@@ -588,7 +610,18 @@ import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
-import { isToolGatewayAccount, isToolGatewayPendingAdmission } from '@/utils/toolGatewayAccount'
+import {
+  formatCellSubscriptionTierLabel,
+  formatCellTierPillLabel,
+  getCellSubscriptionTierPillClass,
+  isToolGatewayAccount,
+  isToolGatewayPendingAdmission,
+  resolveAccountSubtitleNote,
+  resolveCellAdminTier,
+  resolveCellDetectedTier,
+  resolveCellEffectiveTier,
+  type CellSubscriptionTier
+} from '@/utils/toolGatewayAccount'
 import {
   CELL_FAULT_CATEGORIES,
   getCellFaultCategories,
@@ -1946,6 +1979,50 @@ function getAntigravityTierLabel(row: any): string | null {
 // 供名称单元格 v-if/标题/文本三处共用,避免同一回退链在模板里重复三次。
 function accountDisplayEmail(row: any): string {
   return row.extra?.email_address || row.extra?.email || row.credentials?.email || row.parent_email || ''
+}
+
+function getAccountNoteSubtitle(row: any): string {
+  return resolveAccountSubtitleNote(row).text
+}
+
+function getAccountNoteTooltip(row: any): string {
+  const info = resolveAccountSubtitleNote(row)
+  if (!info.text) return ''
+  if (info.hasDistinctBoth) {
+    return `${t('admin.accounts.toolGatewayCell.localNoteLabel')}: ${info.localNote}\n${t('admin.accounts.toolGatewayCell.nodeNoteLabel')}: ${info.cellNote}`
+  }
+  return info.text
+}
+
+function getCellTierBadgeMeta(row: any): {
+  tier: CellSubscriptionTier
+  label: string
+  className: string
+  isOverride: boolean
+  title: string
+} | null {
+  if (!isToolGatewayAccount(row)) return null
+  const tier = resolveCellEffectiveTier(row)
+  const adminOverride = resolveCellAdminTier(row)
+  const isOverride = Boolean(adminOverride) && tier !== 'env'
+  const label = formatCellTierPillLabel(tier)
+  let title = label
+  if (isOverride) {
+    const detected = resolveCellDetectedTier(row)
+    title = t('admin.accounts.toolGatewayCell.tierOverrideBadgeTitle', {
+      effective: formatCellSubscriptionTierLabel(tier),
+      detected: detected
+        ? formatCellSubscriptionTierLabel(detected)
+        : t('admin.accounts.toolGatewayCell.tierUnknown')
+    })
+  }
+  return {
+    tier,
+    label,
+    className: getCellSubscriptionTierPillClass(tier),
+    isOverride,
+    title
+  }
 }
 
 function accountHomepageUrl(row: Account): string {

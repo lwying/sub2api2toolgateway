@@ -327,8 +327,10 @@ func TestToServiceSyncInputPreservesAll13ASHT03TelemetryFields(t *testing.T) {
 		TargetGroupID:  7,
 		SnapshotOnly:   true,
 		Cells: []cellgateway.NodeSyncCellInput{{
-			CellID:          "cell-01",
-			NodeSchedulable: &nodeSched,
+			CellID:           "cell-01",
+			SubscriptionTier: new("max_20x"),
+			Note:             new("美区主力20x-01"),
+			NodeSchedulable:  &nodeSched,
 			CellHealthTelemetry: cellgateway.CellHealthTelemetry{
 				AllRolesRunning:         &allRoles,
 				NeedsRecover:            &needsRecover,
@@ -351,6 +353,10 @@ func TestToServiceSyncInputPreservesAll13ASHT03TelemetryFields(t *testing.T) {
 	require.NotNil(t, svcBatch)
 	require.Len(t, svcBatch.Cells, 1)
 	c := svcBatch.Cells[0]
+	require.NotNil(t, c.SubscriptionTier)
+	require.Equal(t, "max_20x", *c.SubscriptionTier)
+	require.NotNil(t, c.Note)
+	require.Equal(t, "美区主力20x-01", *c.Note)
 	require.NotNil(t, c.AllRolesRunning)
 	require.False(t, *c.AllRolesRunning)
 	require.NotNil(t, c.NeedsRecover)

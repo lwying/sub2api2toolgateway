@@ -2495,6 +2495,51 @@
       </section>
 
       <ToolGatewayFields v-if="account?.platform === 'anthropic' && account?.type === 'apikey'" v-model:enabled="toolGatewayEnabled" v-model:cell="cellId" />
+      <!-- ToolGateway Cell Subscription Tier & Node Note -->
+      <div
+        v-if="account?.platform === 'anthropic' && account?.type === 'apikey' && toolGatewayEnabled"
+        class="space-y-3 rounded-lg border border-gray-200 bg-gray-50/60 p-3 dark:border-dark-600 dark:bg-dark-700/30"
+        data-testid="edit-cell-tier-note-section"
+      >
+        <div class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+          <div>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.toolGatewayCell.detectedTierLabel') }}: </span>
+            <strong data-testid="edit-cell-detected-tier" class="text-gray-900 dark:text-white">{{ editCellDetectedTierLabel }}</strong>
+          </div>
+          <div>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.toolGatewayCell.effectiveTierLabel') }}: </span>
+            <span
+              data-testid="edit-cell-effective-tier"
+              :class="['inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold', getCellSubscriptionTierPillClass(editCellEffectiveTier)]"
+            >
+              {{ formatCellTierPillLabel(editCellEffectiveTier) }}
+            </span>
+          </div>
+        </div>
+        <div class="text-xs">
+          <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.toolGatewayCell.syncedNoteLabel') }}: </span>
+          <span data-testid="edit-cell-synced-note" class="break-words text-gray-800 dark:text-gray-200">
+            {{ editCellSyncedNote || t('admin.accounts.toolGatewayCell.syncedNoteEmpty') }}
+          </span>
+        </div>
+        <div>
+          <label class="input-label text-xs">{{ t('admin.accounts.toolGatewayCell.adminTierOverrideLabel') }}</label>
+          <select
+            v-model="cellAdminSubscriptionTier"
+            data-testid="edit-cell-admin-subscription-tier"
+            class="input"
+            :disabled="editCellIsEnvMode"
+          >
+            <option value="">{{ t('admin.accounts.toolGatewayCell.adminTierAutoOption') }}</option>
+            <option value="pro">{{ t('admin.accounts.toolGatewayCell.adminTierProOption') }}</option>
+            <option value="max_5x">{{ t('admin.accounts.toolGatewayCell.adminTierMax5xOption') }}</option>
+            <option value="max_20x">{{ t('admin.accounts.toolGatewayCell.adminTierMax20xOption') }}</option>
+          </select>
+          <p class="input-hint">
+            {{ editCellIsEnvMode ? t('admin.accounts.toolGatewayCell.tierEnvHint') : t('admin.accounts.toolGatewayCell.adminTierOverrideHint') }}
+          </p>
+        </div>
+      </div>
       <!-- Anthropic API Key 自动透传开关 -->
       <div
         v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
@@ -3610,6 +3655,16 @@
 
 <script setup lang="ts">
 import ToolGatewayFields, { resolveToolGatewayCellId } from './ToolGatewayFields.vue'
+import {
+  formatCellSubscriptionTierLabel,
+  formatCellTierPillLabel,
+  getCellSubscriptionTierPillClass,
+  resolveCellAdminTier,
+  resolveCellDetectedTier,
+  resolveCellEffectiveTier,
+  resolveCellSyncedNote,
+  type CellOverrideSubscriptionTier
+} from '@/utils/toolGatewayAccount'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -4462,6 +4517,33 @@ watch(toolGatewayEnabled, (enabled) => {
   }
 })
 const cellId = ref('')
+const cellAdminSubscriptionTier = ref<CellOverrideSubscriptionTier>('')
+const editCellIsEnvMode = computed(() => {
+  const acc = props.account
+  if (!acc) return false
+  const mode = String(acc.cell_auth_mode ?? (acc.extra as Record<string, unknown> | undefined)?.auth_mode ?? '').trim().toLowerCase()
+  return mode === 'env'
+})
+const editCellDetectedTierLabel = computed(() => {
+  const detected = resolveCellDetectedTier(props.account)
+  return detected ? formatCellSubscriptionTierLabel(detected) : t('admin.accounts.toolGatewayCell.tierUnknown')
+})
+const editCellEffectiveTier = computed(() => {
+  const acc = props.account
+  if (!acc) return 'pro'
+  if (editCellIsEnvMode.value) return 'env'
+  if (cellAdminSubscriptionTier.value) return cellAdminSubscriptionTier.value
+  return resolveCellEffectiveTier({
+    ...acc,
+    admin_subscription_tier: undefined,
+    effective_subscription_tier: undefined,
+    extra: {
+      ...(acc.extra as Record<string, unknown> | undefined),
+      admin_subscription_tier: undefined
+    }
+  })
+})
+const editCellSyncedNote = computed(() => resolveCellSyncedNote(props.account))
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
@@ -5150,6 +5232,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     toolGatewayEnabled.value = extra?.tool_gateway_mode === true
     cellId.value = typeof extra?.cell_id === 'string' ? extra.cell_id : ''
+    cellAdminSubscriptionTier.value = resolveCellAdminTier(newAccount)
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
     anthropicAPIKeyAuthScheme.value = extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
       ? 'authorization_bearer'
@@ -6672,9 +6755,15 @@ const handleSubmit = async () => {
       if (toolGatewayEnabled.value) {
         newExtra.tool_gateway_mode = true
         newExtra.cell_id = resolveToolGatewayCellId(cellId.value, form.name || String(props.account.id))
+        if (cellAdminSubscriptionTier.value) {
+          newExtra.admin_subscription_tier = cellAdminSubscriptionTier.value
+        } else {
+          delete newExtra.admin_subscription_tier
+        }
       } else if (newExtra.tool_gateway_mode === true) {
         delete newExtra.tool_gateway_mode
         delete newExtra.cell_id
+        delete newExtra.admin_subscription_tier
       }
       if (anthropicPassthroughEnabled.value) {
         newExtra.anthropic_passthrough = true
