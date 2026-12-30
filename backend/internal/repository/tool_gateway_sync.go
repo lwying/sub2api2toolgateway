@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/lib/pq"
 	"maps"
 	"sort"
@@ -219,7 +220,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 		b.StickyOnlyExitPercent,
 	)
 	conflict := func() error {
-		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", "conflicting Cell identity or group; reconcile before registration")
+		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", fmt.Sprintf("conflicting Cell identity for %s; reconcile before registration", c.CellID))
 	}
 	// Look up ONLY the two candidate keys. The second branch includes legacy manual Cells.
 	var reserved bool
@@ -229,20 +230,20 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	if reserved {
 		return out, nil, conflict()
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.name,coalesce(a.extra->>'node_id',''),coalesce(a.credentials->>'base_url',''),tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($4),a.schedulable,a.extra,ARRAY(SELECT old.group_id FROM account_groups old WHERE old.account_id=a.id ORDER BY old.group_id)::text,coalesce(a.credentials->>'cell_target_digest',''),a.credentials ? 'cell_key_ciphertext',coalesce(a.credentials->>'cell_key_sha256',encode(sha256(convert_to(a.credentials->>'api_key','UTF8')),'hex'),''),EXISTS(SELECT 1 FROM account_groups g WHERE g.account_id=a.id AND g.group_id=$3),
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.name,coalesce(a.extra->>'node_id',''),coalesce(a.credentials->>'base_url',''),tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3),a.schedulable,a.extra,ARRAY(SELECT old.group_id FROM account_groups old JOIN groups og ON og.id=old.group_id AND og.deleted_at IS NULL WHERE old.account_id=a.id ORDER BY old.group_id)::text,coalesce(a.credentials->>'cell_target_digest',''),a.credentials ? 'cell_key_ciphertext',coalesce(a.credentials->>'cell_key_sha256',encode(sha256(convert_to(a.credentials->>'api_key','UTF8')),'hex'),''),
 		(a.auto_pause_on_expired AND a.expires_at IS NOT NULL AND a.expires_at <= now())
-		FROM accounts a WHERE a.deleted_at IS NULL AND `+sqlCellMember+` AND a.extra->>'cell_id'=$1 AND (a.extra->>'node_id'=$2 OR tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($4)) ORDER BY a.id FOR UPDATE OF a`, c.CellID, b.NodeID, b.TargetGroupID, b.IngressBaseURL)
+		FROM accounts a WHERE a.deleted_at IS NULL AND `+sqlCellMember+` AND a.extra->>'cell_id'=$1 AND (a.extra->>'node_id'=$2 OR tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3)) ORDER BY a.id FOR UPDATE OF a`, c.CellID, b.NodeID, b.IngressBaseURL)
 	if err != nil {
 		return out, nil, err
 	}
 	var node, origin, digest string
 	var oldGroups pq.Int64Array
-	var sealed, member, sameOrigin, adminSchedulable, pausedOnExpiry bool
+	var sealed, sameOrigin, adminSchedulable, pausedOnExpiry bool
 	var rawExtra []byte
 	matches := 0
 	for rows.Next() {
 		matches++
-		if err = rows.Scan(&out.AccountID, &out.Name, &node, &origin, &sameOrigin, &adminSchedulable, &rawExtra, &oldGroups, &digest, &sealed, &out.KeySHA256, &member, &pausedOnExpiry); err != nil {
+		if err = rows.Scan(&out.AccountID, &out.Name, &node, &origin, &sameOrigin, &adminSchedulable, &rawExtra, &oldGroups, &digest, &sealed, &out.KeySHA256, &pausedOnExpiry); err != nil {
 			_ = rows.Close()
 			return out, nil, err
 		}
@@ -261,8 +262,12 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 		out.Action = "skipped_unregistered"
 		return out, nil, nil
 	}
-	if c.APIKey == "" && !member {
-		return out, nil, conflict()
+	bindTargetGroup := c.APIKey != "" && (matches == 0 || (node == "" && len(oldGroups) == 0))
+	var effectiveGroups []int64
+	if bindTargetGroup {
+		effectiveGroups = []int64{b.TargetGroupID}
+	} else {
+		effectiveGroups = append([]int64(nil), oldGroups...)
 	}
 	extra := map[string]any{}
 	if matches > 0 {
@@ -292,6 +297,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 		}
 		return out, nil, nil
 	}
+	out.GroupIDs = effectiveGroups
 	patch := c.Projection()
 	forcedSched, hasForcedSched := patch["node_schedulable"].(bool)
 	if hasForcedSched {
@@ -368,7 +374,36 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	if v, ok := patch["auth_mode"].(string); ok {
 		effAuthMode = v
 	}
-	blockedNonResProd := isProdGroup && effNonResTest && effAuthMode != "env"
+	blockedNonResProd := false
+	if effNonResTest && effAuthMode != "env" {
+		if bindTargetGroup || (len(effectiveGroups) == 1 && effectiveGroups[0] == b.TargetGroupID) {
+			blockedNonResProd = isProdGroup
+		} else if len(effectiveGroups) > 0 {
+			gRows, gErr := tx.QueryContext(ctx, `SELECT g.name, COALESCE(g.description, '')
+				FROM groups g
+				JOIN account_groups ag ON ag.group_id = g.id
+				WHERE ag.account_id = $1 AND g.deleted_at IS NULL`, out.AccountID)
+			if gErr != nil {
+				return out, nil, gErr
+			}
+			for gRows.Next() {
+				var gName, gDesc string
+				if scanErr := gRows.Scan(&gName, &gDesc); scanErr != nil {
+					_ = gRows.Close()
+					return out, nil, scanErr
+				}
+				if service.IsToolGatewayProductionGroup(gName, gDesc) {
+					blockedNonResProd = true
+					break
+				}
+			}
+			if rowsErr := gRows.Err(); rowsErr != nil {
+				_ = gRows.Close()
+				return out, nil, rowsErr
+			}
+			_ = gRows.Close()
+		}
+	}
 	if blockedNonResProd {
 		patch["non_residential_test_blocked"] = true
 		patch["node_reason"] = service.CellNonResidentialTestProdReason
@@ -428,11 +463,8 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 			schedulable=$7,updated_at=now()
 			WHERE id=$1`, out.AccountID, out.Name, string(credJSON), string(extraJSON), out.CredentialUpdated, effConcurrency, adminSchedulable, clearControl)
 	}
-	if err == nil && c.APIKey != "" {
-		_, err = tx.ExecContext(ctx, `DELETE FROM account_groups WHERE account_id=$1 AND group_id<>$2`, out.AccountID, b.TargetGroupID)
-		if err == nil {
-			_, err = tx.ExecContext(ctx, `INSERT INTO account_groups(account_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, out.AccountID, b.TargetGroupID)
-		}
+	if err == nil && bindTargetGroup {
+		_, err = tx.ExecContext(ctx, `INSERT INTO account_groups(account_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, out.AccountID, b.TargetGroupID)
 	}
 	if err == nil && !blockedNonResProd && matches == 0 && !b.SnapshotOnly && c.APIKey != "" && c.FreshEmptyVolume && len(targetDigestBytes) == 32 {
 		var res sql.Result
@@ -463,7 +495,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 		}
 		return out, nil, err
 	}
-	err = enqueueSchedulerOutbox(ctx, tx, service.SchedulerOutboxEventAccountChanged, &out.AccountID, nil, buildSchedulerGroupPayload(append(oldGroups, b.TargetGroupID)))
+	err = enqueueSchedulerOutbox(ctx, tx, service.SchedulerOutboxEventAccountChanged, &out.AccountID, nil, buildSchedulerGroupPayload(effectiveGroups))
 	var hashes []string
 	if oldSubjectHash != "" {
 		hashes = append(hashes, oldSubjectHash)

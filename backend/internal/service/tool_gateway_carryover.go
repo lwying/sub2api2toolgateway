@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
@@ -35,7 +36,7 @@ type ToolGatewayCarryoverAttribution struct {
 // ToolGatewayCarryoverAttributionRepo resolves server-authoritative attribution
 // for out-of-band carryover settlement receipts without widening UsageLogRepository.
 type ToolGatewayCarryoverAttributionRepo interface {
-	ResolveCarryoverAttribution(ctx context.Context, groupID, accountID int64, sessionID string, observedAt time.Time) (*ToolGatewayCarryoverAttribution, error)
+	ResolveCarryoverAttribution(ctx context.Context, groupIDs []int64, accountID int64, sessionID string, observedAt time.Time) (*ToolGatewayCarryoverAttribution, error)
 }
 
 // carryoverUsageLogRequestID maps carryover_id (up to 255 chars, stored verbatim
@@ -77,12 +78,26 @@ func (s *adminServiceImpl) settleCarryoverReceipts(ctx context.Context, batch *c
 		if item.AccountID <= 0 || item.Stale || item.Action == "skipped_unregistered" {
 			continue
 		}
+		candidateGroups := CarryoverCandidateGroupIDs(item.GroupIDs)
 		for _, r := range receipts {
-			if s.settleOneCarryoverReceipt(ctx, batch.TargetGroupID, item.AccountID, r) {
+			if s.settleOneCarryoverReceipt(ctx, candidateGroups, item.AccountID, r) {
 				item.SettledCarryoverIDs = append(item.SettledCarryoverIDs, r.CarryoverID)
 			}
 		}
 	}
+}
+
+// CarryoverCandidateGroupIDs returns unique positive group IDs in deterministic
+// ascending order (nil when no active bound groups exist).
+func CarryoverCandidateGroupIDs(groupIDs []int64) []int64 {
+	var out []int64
+	for _, gid := range groupIDs {
+		if gid > 0 && !slices.Contains(out, gid) {
+			out = append(out, gid)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // carryoverUsageTokens maps the wire receipt's 6 token counters into UsageTokens.
@@ -97,14 +112,14 @@ func carryoverUsageTokens(r CarryoverSettlementReceipt) UsageTokens {
 	}
 }
 
-func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, targetGroupID, accountID int64, r CarryoverSettlementReceipt) bool {
+func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candidateGroupIDs []int64, accountID int64, r CarryoverSettlementReceipt) bool {
 	var observedAt time.Time
 	if r.ObservedAt != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, r.ObservedAt); err == nil {
 			observedAt = parsed.UTC()
 		}
 	}
-	attr, err := s.carryoverAttrRepo.ResolveCarryoverAttribution(ctx, targetGroupID, accountID, r.SessionID, observedAt)
+	attr, err := s.carryoverAttrRepo.ResolveCarryoverAttribution(ctx, candidateGroupIDs, accountID, r.SessionID, observedAt)
 	if err != nil {
 		if errors.Is(err, ErrCarryoverAttributionNotFound) {
 			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: attribution not found carryover_id=%s account_id=%d", r.CarryoverID, accountID)
@@ -115,8 +130,8 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 	}
 
 	groupID := attr.GroupID
-	if groupID <= 0 {
-		groupID = targetGroupID
+	if groupID <= 0 && len(candidateGroupIDs) == 1 && candidateGroupIDs[0] > 0 {
+		groupID = candidateGroupIDs[0]
 	}
 	var group *Group
 	if s.groupRepo != nil && groupID > 0 {
@@ -237,13 +252,12 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, target
 		if cost.BillingMode != "" {
 			billingMode = cost.BillingMode
 		}
-		grpID := groupID
 		arm := accountRateMultiplier
 		logEntry := &UsageLog{
 			UserID:                    attr.UserID,
 			APIKeyID:                  attr.APIKeyID,
 			AccountID:                 accountID,
-			GroupID:                   &grpID,
+			GroupID:                   gidPtr,
 			SubscriptionID:            attr.SubscriptionID,
 			RequestID:                 carryoverUsageLogRequestID(r.CarryoverID),
 			UpstreamRequestID:         &upReqID,

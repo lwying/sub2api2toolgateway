@@ -127,7 +127,7 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 			OutputTokens: 1000,
 			ObservedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
-		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, receipt))
 		require.Len(t, usageRepo.logs, 1)
 		// Group card: 1000*1e-6 + 1000*5e-5 = 0.051 (catalog default would be 0.002 + 0.01 = 0.012).
 		require.InDelta(t, 0.051, usageRepo.logs[0].ActualCost, 1e-9)
@@ -141,7 +141,7 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 			OutputTokens: 1_000,
 			ObservedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
-		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, haikuReceipt))
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, haikuReceipt))
 		require.Len(t, usageRepo.logs, 2)
 		require.False(t, usageRepo.logs[1].LongContextBillingApplied)
 		require.InDelta(t, 100_001*1e-7+1_000*5e-7, usageRepo.logs[1].ActualCost, 1e-10)
@@ -181,7 +181,7 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 			OutputTokens: 1000,
 			ObservedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
-		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, receipt))
 		require.Len(t, billingRepo.cmds, 1)
 		require.True(t, billingRepo.cmds[0].AccountQuotaHasDailyLimit)
 		require.True(t, billingRepo.cmds[0].AccountQuotaHasWeeklyLimit)
@@ -189,7 +189,7 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 
 		svc.accountRepo = pbcT02AccountRepoStub{account: acctWithoutLimits}
 		receipt.CarryoverID = "agw-carry:cell-01:quota:2"
-		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 100, receipt))
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 100, receipt))
 		require.Len(t, billingRepo.cmds, 2)
 		require.False(t, billingRepo.cmds[1].AccountQuotaHasDailyLimit)
 		require.False(t, billingRepo.cmds[1].AccountQuotaHasWeeklyLimit)
@@ -233,7 +233,7 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 			OutputTokens: 1000,
 			ObservedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
-		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, receipt))
 		require.Len(t, usageRepo.logs, 1)
 		// Channel card: 1000*3e-6 + 1000*4e-5 = 0.043.
 		require.InDelta(t, 0.043, usageRepo.logs[0].ActualCost, 1e-9)
@@ -270,7 +270,7 @@ func TestPBCT02_CarryoverUsesGroupChannelPricingAndAccountQuotaFlags(t *testing.
 			OutputTokens: 1000,
 			ObservedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
-		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+		require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, receipt))
 		require.Len(t, usageRepo.logs, 1)
 		require.InDelta(t, 0.075, usageRepo.logs[0].ActualCost, 1e-9)
 		require.NotNil(t, usageRepo.logs[0].BillingMode)

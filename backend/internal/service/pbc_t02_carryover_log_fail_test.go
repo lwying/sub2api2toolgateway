@@ -16,7 +16,7 @@ type pbcT02AttrStub struct {
 	attr *ToolGatewayCarryoverAttribution
 }
 
-func (a pbcT02AttrStub) ResolveCarryoverAttribution(context.Context, int64, int64, string, time.Time) (*ToolGatewayCarryoverAttribution, error) {
+func (a pbcT02AttrStub) ResolveCarryoverAttribution(context.Context, []int64, int64, string, time.Time) (*ToolGatewayCarryoverAttribution, error) {
 	return a.attr, nil
 }
 
@@ -76,9 +76,9 @@ func TestPBCT02_UsageLogCreateFailureDoesNotConfirmCarryover(t *testing.T) {
 	}
 
 	// First attempt: Apply succeeds, usage_logs.Create fails -> MUST return false so Cell retries.
-	require.False(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+	require.False(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, receipt))
 	// Second attempt: Apply is idempotent (Applied=false), usage_logs.Create succeeds -> confirmed true.
-	require.True(t, svc.settleOneCarryoverReceipt(context.Background(), 30, 99, receipt))
+	require.True(t, svc.settleOneCarryoverReceipt(context.Background(), []int64{30}, 99, receipt))
 	require.Equal(t, 2, billingRepo.calls)
 	require.Equal(t, 2, usageRepo.calls)
 }

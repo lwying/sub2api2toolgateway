@@ -49,14 +49,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(44), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(701)))
-		mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(701), int64(44)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(701), int64(44)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO tool_gateway_cell_admissions\\(account_id, target_digest\\) VALUES \\(\\$1, \\$2\\) ON CONFLICT DO NOTHING").
@@ -93,14 +91,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(44), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(702)))
-		mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(702), int64(44)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(702), int64(44)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO tool_gateway_cell_admissions\\(account_id, target_digest\\) VALUES \\(\\$1, \\$2\\) ON CONFLICT DO NOTHING").
@@ -135,14 +131,12 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(44), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(703)))
-		mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(703), int64(44)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(703), int64(44)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		// Critically: NO INSERT INTO tool_gateway_cell_admissions expected!
@@ -175,19 +169,16 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(44), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}).AddRow(
-				int64(88), "node-1/cell-01", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-1","cell_id":"cell-01"}`), "{44}", expectedDigestHex, true, "old-key-hash", true, false,
+				int64(88), "node-1/cell-01", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"node-1","cell_id":"cell-01"}`), "{44}", expectedDigestHex, true, "old-key-hash", false,
 			))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").
 			WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(88), int64(44)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(88), int64(44)).
-			WillReturnResult(sqlmock.NewResult(0, 1))
-		// Critically: NO INSERT INTO tool_gateway_cell_admissions expected!
+		// Existing managed Cell preserves its sub2api group binding on key rotation
+		// and NEVER auto-admits!
 		mock.ExpectExec("INSERT INTO scheduler_outbox").
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -218,9 +209,9 @@ func TestApplySyncCellFreshEmptyVolumeAutoAdmission(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(44), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}))
 
 		b := &service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: origin, TargetGroupID: 44, SnapshotOnly: true}

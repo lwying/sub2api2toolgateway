@@ -124,10 +124,63 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	var admitted bool
 	require.NoError(t, integrationDB.QueryRowContext(ctx, `select exists(select 1 from tool_gateway_cell_admissions where account_id=$1 and target_digest=$2)`, id, raw).Scan(&admitted))
 	require.False(t, admitted)
-	stale := status
-	stale.TargetGroupID = other.ID
-	_, err = r.ApplyToolGatewaySync(ctx, &stale, nil)
-	require.Error(t, err)
+	// Per-cell group ownership: syncing an existing Cell under a different default
+	// TargetGroupID succeeds without 409 and preserves its sub2api group binding.
+	otherGroupSync := status
+	otherGroupSync.TargetGroupID = other.ID
+	_, err = r.ApplyToolGatewaySync(ctx, &otherGroupSync, nil)
+	require.NoError(t, err)
+	var keptOriginalGroup bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select array(select group_id from account_groups where account_id=$1 order by group_id) = ARRAY[$2::bigint]`, id, group.ID).Scan(&keptOriginalGroup))
+	require.True(t, keptOriginalGroup)
+	// Key rotation under a different TargetGroupID also preserves existing group binding.
+	rotOtherGroup := rot
+	rotOtherGroup.TargetGroupID = other.ID
+	_, err = r.ApplyToolGatewaySync(ctx, &rotOtherGroup, enc)
+	require.NoError(t, err)
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select array(select group_id from account_groups where account_id=$1 order by group_id) = ARRAY[$2::bigint]`, id, group.ID).Scan(&keptOriginalGroup))
+	require.True(t, keptOriginalGroup)
+	// Multi-group binding is preserved across keyless and keyed syncs.
+	_, err = integrationDB.ExecContext(ctx, `insert into account_groups(account_id,group_id)values($1,$2) on conflict do nothing`, id, other.ID)
+	require.NoError(t, err)
+	_, err = r.ApplyToolGatewaySync(ctx, &rotOtherGroup, enc)
+	require.NoError(t, err)
+	var multiCount int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select count(*) from account_groups where account_id=$1`, id).Scan(&multiCount))
+	require.Equal(t, 2, multiCount)
+	_, err = integrationDB.ExecContext(ctx, `delete from account_groups where account_id=$1 and group_id=$2`, id, other.ID)
+	require.NoError(t, err)
+	// Actual-group RC-05 check on real PostgreSQL: non_residential_test cell created in prod
+	// group is blocked, then unblocks after admin moves it to a non-prod test group even when
+	// sync batch still uses prod TargetGroupID.
+	nonProdGroup := mustCreateGroup(t, integrationEntClient, &service.Group{Name: "tg-staging-test-" + uuid.NewString()[:8], Description: "non-prod", RateMultiplier: 1})
+	cleanup.groupIDs = append(cleanup.groupIDs, nonProdGroup.ID)
+	nonResFlag := true
+	loginAuth := "login"
+	nonResBatch := batch
+	nonResBatch.Cells = []service.ToolGatewaySyncCellInput{{
+		CellID: "c-nonres", Name: "nonres", APIKey: "fixture-nonres",
+		AuthMode: &loginAuth, NonResidentialTest: &nonResFlag, Schedulable: &ready,
+	}}
+	nonResRes, err := r.ApplyToolGatewaySync(ctx, &nonResBatch, enc)
+	require.NoError(t, err)
+	nonResID := nonResRes.Items[0].AccountID
+	var nonResBlocked bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select coalesce((extra->>'non_residential_test_blocked')::boolean,false) from accounts where id=$1`, nonResID).Scan(&nonResBlocked))
+	require.True(t, nonResBlocked)
+	_, err = integrationDB.ExecContext(ctx, `delete from account_groups where account_id=$1`, nonResID)
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, `insert into account_groups(account_id,group_id)values($1,$2)`, nonResID, nonProdGroup.ID)
+	require.NoError(t, err)
+	nonResStatus := batch
+	nonResStatus.SnapshotOnly = true
+	nonResStatus.Cells = []service.ToolGatewaySyncCellInput{{
+		CellID: "c-nonres", AuthMode: &loginAuth, NonResidentialTest: &nonResFlag, NodeSchedulable: &ready,
+	}}
+	_, err = r.ApplyToolGatewaySync(ctx, &nonResStatus, nil)
+	require.NoError(t, err)
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `select coalesce((extra->>'non_residential_test_blocked')::boolean,false) from accounts where id=$1`, nonResID).Scan(&nonResBlocked))
+	require.False(t, nonResBlocked)
 	alias := batch
 	alias.NodeID += "-other"
 	_, err = r.ApplyToolGatewaySync(ctx, &alias, enc)
@@ -180,7 +233,7 @@ func TestToolGatewaySyncPostgres(t *testing.T) {
 	cleanup.accountIDs = append(cleanup.accountIDs, ordinary.ID)
 	_, err = integrationDB.ExecContext(ctx, `insert into account_groups(account_id,group_id)values($1,$2)`, ordinary.ID, other.ID)
 	require.NoError(t, err)
-	_, err = r.ApplyToolGatewaySync(context.Background(), &stale, nil)
+	_, err = r.ApplyToolGatewaySync(context.Background(), &otherGroupSync, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "MIXED_GROUP")
 

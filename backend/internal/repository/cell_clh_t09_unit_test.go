@@ -259,15 +259,13 @@ func TestApplySyncCellNonResidentialTestInProdVsTestGroup(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(44), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts\\(name,platform,type,status,credentials,extra,concurrency,schedulable\\)").
 			WithArgs("node-1/cell-test-01", sqlmock.AnyArg(), sqlmock.AnyArg(), 2).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(801)))
-		mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(801), int64(44)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(801), int64(44)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		// No INSERT INTO tool_gateway_cell_admissions!
@@ -308,14 +306,12 @@ func TestApplySyncCellNonResidentialTestInProdVsTestGroup(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, int64(45), origin).
+		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts\\(name,platform,type,status,credentials,extra,concurrency\\)").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(802)))
-		mock.ExpectExec("DELETE FROM account_groups").WithArgs(int64(802), int64(45)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO account_groups").WithArgs(int64(802), int64(45)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO tool_gateway_cell_admissions\\(account_id, target_digest\\) VALUES \\(\\$1, \\$2\\) ON CONFLICT DO NOTHING").

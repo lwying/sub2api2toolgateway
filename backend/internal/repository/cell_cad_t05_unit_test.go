@@ -80,13 +80,13 @@ func TestApplyToolGatewaySyncLocksSubjectHashesBeforeGroupAndAccountForUpdateAnd
 		WithArgs(node, cellID).
 		WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
 	mock.ExpectQuery("SELECT a\\.id,a\\.name").
-		WithArgs(cellID, node, int64(44), origin).
+		WithArgs(cellID, node, origin).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+			"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 		}).AddRow(
 			int64(101), "node-1/cell-01", node, origin, true, true,
 			[]byte(`{"tool_gateway_mode":true,"node_id":"node-1","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashC+`"}`),
-			"{44}", "digest", true, "hash", true, false,
+			"{44}", "digest", true, "hash", false,
 		))
 	mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -112,13 +112,13 @@ func TestApplyToolGatewaySyncLocksSubjectHashesBeforeGroupAndAccountForUpdateAnd
 		WithArgs(node, cellID).
 		WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
 	mock.ExpectQuery("SELECT a\\.id,a\\.name").
-		WithArgs(cellID, node, int64(44), origin).
+		WithArgs(cellID, node, origin).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+			"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 		}).AddRow(
 			int64(101), "node-1/cell-01", node, origin, true, true,
 			[]byte(`{"tool_gateway_mode":true,"node_id":"node-1","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashC+`"}`),
-			"{44}", "digest", true, "hash", true, false,
+			"{44}", "digest", true, "hash", false,
 		))
 	mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -322,13 +322,13 @@ func TestApplyToolGatewaySyncFailsClosedOnAdvisoryLockRetryExhaustion(t *testing
 			WithArgs(node, cellID).
 			WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
 		mock.ExpectQuery("SELECT a\\.id,a\\.name").
-			WithArgs(cellID, node, int64(44), origin).
+			WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "member", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
 			}).AddRow(
 				int64(77), "node-exhaust/cell-01", node, origin, true, true,
 				[]byte(`{"tool_gateway_mode":true,"node_id":"node-exhaust","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+postHash+`"}`),
-				"{44}", "digest", true, "hash", true, false,
+				"{44}", "digest", true, "hash", false,
 			))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))

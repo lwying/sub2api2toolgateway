@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -169,4 +170,328 @@ func TestToolGatewaySyncValidatesBeforeStorage(t *testing.T) {
 	s.cfg.Totp.EncryptionKeyConfigured = false
 	_, err = s.SyncToolGatewayCells(t.Context(), &valid)
 	require.Error(t, err)
+}
+
+type captureCarryoverAttrRepo struct {
+	calledGroupSets [][]int64
+}
+
+func (r *captureCarryoverAttrRepo) ResolveCarryoverAttribution(_ context.Context, groupIDs []int64, _ int64, _ string, _ time.Time) (*ToolGatewayCarryoverAttribution, error) {
+	cp := append([]int64(nil), groupIDs...)
+	r.calledGroupSets = append(r.calledGroupSets, cp)
+	return nil, ErrCarryoverAttributionNotFound
+}
+
+type noopCarryoverBillingRepo struct {
+	UsageBillingRepository
+}
+
+func (*noopCarryoverBillingRepo) Apply(_ context.Context, _ *UsageBillingCommand) (*UsageBillingApplyResult, error) {
+	return &UsageBillingApplyResult{Applied: true}, nil
+}
+
+func TestToolGatewaySyncPreservesPerCellGroups(t *testing.T) {
+	s, ledger := newTestSyncAdminService(t)
+	// Add a second production group (9) and a non-production staging/test group (10).
+	ledger.PutGroup(cellgateway.MemGroup{ID: 9, Name: "toolgateway-env-prod", Platform: PlatformAnthropic})
+	ledger.PutGroup(cellgateway.MemGroup{ID: 10, Name: "toolgateway-test", Description: "non-prod staging", Platform: PlatformAnthropic})
+	gRepo := s.groupRepo.(*toolGatewaySyncGroupRepo)
+	gRepo.groups[9] = &Group{ID: 9, Name: "toolgateway-env-prod", Platform: PlatformAnthropic}
+	gRepo.groups[10] = &Group{ID: 10, Name: "toolgateway-test", Description: "non-prod staging", Platform: PlatformAnthropic}
+
+	ready := true
+	loginMode := "login"
+	nonRes := true
+
+	// 1. Register cell-01 into initial group 7.
+	res, err := s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-01",
+			Name:            "us-node-01/us-login-01",
+			APIKey:          "agw_key_c1_v1",
+			AuthMode:        &loginMode,
+			NodeSchedulable: &ready,
+			Revision:        1,
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Created)
+	c1ID := res.Items[0].AccountID
+
+	// 2. Admin moves cell-01 from group 7 to group 9 in sub2api.
+	ledger.BindAccountGroups(c1ID, []int64{9})
+
+	// 3. Keyless status sync with node default TargetGroupID=7 MUST succeed (no 409)
+	//    and keep cell-01 in group 9.
+	res, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		SnapshotOnly:   true,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-01",
+			NodeSchedulable: &ready,
+			Revision:        2,
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Updated)
+	c1Acc, err := ledger.GetAccount(t.Context(), c1ID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{9}, c1Acc.GroupIDs)
+
+	// 4. Mixed batch: cell-01 (existing in group 9) rotates its API key AND cell-02 (brand new)
+	//    registers with TargetGroupID=7 -> cell-01 stays in group 9; cell-02 gets initial group 7.
+	res, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		Cells: []ToolGatewaySyncCellInput{
+			{
+				CellID:          "cell-01",
+				Name:            "us-node-01/us-login-01",
+				APIKey:          "agw_key_c1_v2",
+				NodeSchedulable: &ready,
+				Revision:        3,
+			},
+			{
+				CellID:          "cell-02",
+				Name:            "us-node-01/us-login-02",
+				APIKey:          "agw_key_c2_v1",
+				AuthMode:        &loginMode,
+				NodeSchedulable: &ready,
+				Revision:        1,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Created)
+	require.Equal(t, 1, res.Updated)
+	c1Acc, err = ledger.GetAccount(t.Context(), c1ID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{9}, c1Acc.GroupIDs, "key rotation must preserve existing per-cell group")
+	c2Acc, err := ledger.GetAccount(t.Context(), res.Items[1].AccountID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7}, c2Acc.GroupIDs, "new cell must bind to initial target_group_id")
+
+	// 5. RC-05 non_residential_test evaluates against the cell's ACTUAL groups, not batch.TargetGroupID.
+	//    5a. Create non_residential_test cell in prod group 7 -> blocked.
+	res, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:             "cell-nonres",
+			Name:               "us-node-01/nonres",
+			APIKey:             "agw_key_nonres",
+			AuthMode:           &loginMode,
+			NonResidentialTest: &nonRes,
+			NodeSchedulable:    &ready,
+			Revision:           1,
+		}},
+	})
+	require.NoError(t, err)
+	nonResID := res.Items[0].AccountID
+	nonResAcc, err := ledger.GetAccount(t.Context(), nonResID)
+	require.NoError(t, err)
+	require.True(t, cellgateway.ExtraBool(nonResAcc.Extra, "non_residential_test_blocked"))
+
+	//    5b. Admin moves cell-nonres to non-prod test group 10; next sync still has node default TargetGroupID=7 -> must unblock!
+	ledger.BindAccountGroups(nonResID, []int64{10})
+	_, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		SnapshotOnly:   true,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:             "cell-nonres",
+			AuthMode:           &loginMode,
+			NonResidentialTest: &nonRes,
+			NodeSchedulable:    &ready,
+			Revision:           2,
+		}},
+	})
+	require.NoError(t, err)
+	nonResAcc, err = ledger.GetAccount(t.Context(), nonResID)
+	require.NoError(t, err)
+	require.False(t, cellgateway.ExtraBool(nonResAcc.Extra, "non_residential_test_blocked"), "moving to non-prod group must unblock even when node default group is prod")
+	// Admin re-enables schedulability in the non-prod group so 5c genuinely proves true -> false transition!
+	_, _, err = ledger.SetCellSchedulable(t.Context(), nonResID, true)
+	require.NoError(t, err)
+	nonResAcc, err = ledger.GetAccount(t.Context(), nonResID)
+	require.NoError(t, err)
+	require.True(t, nonResAcc.Schedulable)
+
+	//    5c. Admin moves cell-nonres back to prod group 9; next sync uses non-prod TargetGroupID=10 -> must still block!
+	ledger.BindAccountGroups(nonResID, []int64{9})
+	_, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  10,
+		SnapshotOnly:   true,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:             "cell-nonres",
+			AuthMode:           &loginMode,
+			NonResidentialTest: &nonRes,
+			NodeSchedulable:    &ready,
+			Revision:           3,
+		}},
+	})
+	require.NoError(t, err)
+	nonResAcc, err = ledger.GetAccount(t.Context(), nonResID)
+	require.NoError(t, err)
+	require.True(t, cellgateway.ExtraBool(nonResAcc.Extra, "non_residential_test_blocked"), "cell in prod group must stay blocked even when node default group is non-prod")
+	require.False(t, nonResAcc.Schedulable)
+
+	// 6. Genuine identity conflict (wrong node_id on same origin/cell_id) still returns 409 TOOL_GATEWAY_SYNC_CONFLICT.
+	_, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "wrong-node-99",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID: "cell-01",
+			APIKey: "agw_key_c1_v2",
+		}},
+	})
+	require.Error(t, err)
+	require.Equal(t, "TOOL_GATEWAY_SYNC_CONFLICT", infraerrors.Reason(err))
+
+	// 7. Legacy manual Cell (node_id == "") whose only prior group was deleted/inactive MUST bind TargetGroupID
+	//    on keyed adoption (matching PostgreSQL's deleted_at IS NULL filter).
+	legacyID := ledger.PutAccount(cellgateway.CellAccount{
+		Name:        "manual-legacy-deleted-group",
+		Platform:    PlatformAnthropic,
+		Type:        cellgateway.AccountTypeAPIKey,
+		Status:      cellgateway.StatusActive,
+		Schedulable: true,
+		GroupIDs:    []int64{99999}, // inactive/deleted group absent from m.groups
+		Credentials: map[string]any{"base_url": "https://us-node.example", "api_key": "agw_legacy_key"},
+		Extra:       map[string]any{"tool_gateway_mode": true, "cell_id": "cell-legacy-deleted-grp"},
+	})
+	res, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-legacy-deleted-grp",
+			Name:            "us-node-01/legacy-adopted",
+			APIKey:          "agw_legacy_key",
+			NodeSchedulable: &ready,
+			Revision:        1,
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, legacyID, res.Items[0].AccountID)
+	require.Equal(t, []int64{7}, res.Items[0].GroupIDs)
+	legacyAcc, err := ledger.GetAccount(t.Context(), legacyID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7}, legacyAcc.GroupIDs, "legacy adoption with only deleted group must bind initial TargetGroupID")
+}
+
+func TestToolGatewaySyncCarryoverUsesCellActualGroup(t *testing.T) {
+	s, ledger := newTestSyncAdminService(t)
+	ledger.PutGroup(cellgateway.MemGroup{ID: 9, Name: "toolgateway-env-prod", Platform: PlatformAnthropic})
+	gRepo := s.groupRepo.(*toolGatewaySyncGroupRepo)
+	gRepo.groups[9] = &Group{ID: 9, Name: "toolgateway-env-prod", Platform: PlatformAnthropic}
+
+	attrCapture := &captureCarryoverAttrRepo{}
+	s.carryoverAttrRepo = attrCapture
+	s.usageBillingRepo = &noopCarryoverBillingRepo{}
+	s.billingService = NewBillingService(s.cfg, NewPricingService(s.cfg, nil))
+
+	ready := true
+	res, err := s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-01",
+			APIKey:          "agw_key_c1",
+			NodeSchedulable: &ready,
+			Revision:        1,
+		}},
+	})
+	require.NoError(t, err)
+	ledger.BindAccountGroups(res.Items[0].AccountID, []int64{9})
+
+	_, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		SnapshotOnly:   true,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-01",
+			NodeSchedulable: &ready,
+			Revision:        2,
+			CarryoverReceipts: []CarryoverSettlementReceipt{{
+				CarryoverID: cellgateway.CarryoverIDPrefix + "1",
+				SessionID:   "sess-1",
+				Model:       "claude-sonnet-4-5",
+				InputTokens: 100,
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]int64{{9}}, attrCapture.calledGroupSets, "carryover attribution must use the cell's actual group instead of node default target_group_id")
+
+	// Multi-group cell [7, 9]: passes ALL bound groups atomically in ascending order in a single attribution call.
+	attrCapture.calledGroupSets = nil
+	ledger.BindAccountGroups(res.Items[0].AccountID, []int64{9, 7})
+	_, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		SnapshotOnly:   true,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-01",
+			NodeSchedulable: &ready,
+			Revision:        3,
+			CarryoverReceipts: []CarryoverSettlementReceipt{{
+				CarryoverID: cellgateway.CarryoverIDPrefix + "2",
+				SessionID:   "sess-multi",
+				Model:       "claude-sonnet-4-5",
+				InputTokens: 100,
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]int64{{7, 9}}, attrCapture.calledGroupSets, "multi-group cell must pass all bound groups atomically in ascending order")
+
+	// Ungrouped existing cell []: passes nil/empty group slice rather than blindly blaming batch.TargetGroupID=7.
+	attrCapture.calledGroupSets = nil
+	ledger.BindAccountGroups(res.Items[0].AccountID, nil)
+	_, err = s.SyncToolGatewayCells(t.Context(), &ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node.example",
+		TargetGroupID:  7,
+		SnapshotOnly:   true,
+		Cells: []ToolGatewaySyncCellInput{{
+			CellID:          "cell-01",
+			NodeSchedulable: &ready,
+			Revision:        4,
+			CarryoverReceipts: []CarryoverSettlementReceipt{{
+				CarryoverID: cellgateway.CarryoverIDPrefix + "3",
+				SessionID:   "sess-ungrouped",
+				Model:       "claude-sonnet-4-5",
+				InputTokens: 100,
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]int64{nil}, attrCapture.calledGroupSets, "ungrouped cell must not blindly blame batch.TargetGroupID")
 }

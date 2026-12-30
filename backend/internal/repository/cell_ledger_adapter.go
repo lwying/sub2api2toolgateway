@@ -488,6 +488,7 @@ func (a *PostgresRedisCellLedgerAdapter) SyncNodeBatch(
 			Admitted:            it.Admitted,
 			Message:             it.Message,
 			SettledCarryoverIDs: append([]string(nil), it.SettledCarryoverIDs...),
+			GroupIDs:            append([]int64(nil), it.GroupIDs...),
 		}
 	}
 	return out, nil

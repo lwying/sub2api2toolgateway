@@ -75,6 +75,7 @@ type ToolGatewaySyncItemResult struct {
 	Admitted            bool     `json:"admitted,omitempty"`
 	Message             string   `json:"message,omitempty"`
 	SettledCarryoverIDs []string `json:"settled_carryover_ids,omitempty"`
+	GroupIDs            []int64  `json:"-"`
 }
 
 type ToolGatewaySyncResult struct {
@@ -174,6 +175,7 @@ func fromCellGatewaySyncReceipt(r *cellgateway.NodeSyncReceipt) *ToolGatewaySync
 			Admitted:            it.Admitted,
 			Message:             it.Message,
 			SettledCarryoverIDs: append([]string(nil), it.SettledCarryoverIDs...),
+			GroupIDs:            append([]int64(nil), it.GroupIDs...),
 		}
 	}
 	return &ToolGatewaySyncResult{

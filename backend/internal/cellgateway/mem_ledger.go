@@ -1410,7 +1410,7 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		b.StickyOnlyExitPercent,
 	)
 	conflict := func() error {
-		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", "conflicting Cell identity or group; reconcile before registration")
+		return infraerrors.Conflict("TOOL_GATEWAY_SYNC_CONFLICT", fmt.Sprintf("conflicting Cell identity for %s; reconcile before registration", c.CellID))
 	}
 
 	for _, acc := range m.accounts {
@@ -1436,7 +1436,7 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 
 	var existing *CellAccount
 	var node, origin, digest string
-	var sealed, member, sameOrigin, adminSchedulable, pausedOnExpiry bool
+	var sealed, sameOrigin, adminSchedulable, pausedOnExpiry bool
 	if len(matched) == 1 {
 		existing = matched[0]
 		out.AccountID = existing.ID
@@ -1452,7 +1452,6 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 			sum := sha256.Sum256([]byte(existing.Credential("api_key")))
 			out.KeySHA256 = hex.EncodeToString(sum[:])
 		}
-		member = slices.Contains(existing.GroupIDs, b.TargetGroupID)
 		pausedOnExpiry = existing.AutoPauseOnExpired && existing.ExpiresAt != nil && !existing.ExpiresAt.After(now)
 		if (node != "" && node != b.NodeID) || !sameOrigin {
 			return out, nil, conflict()
@@ -1465,8 +1464,21 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		out.Action = "skipped_unregistered"
 		return out, nil, nil
 	}
-	if c.APIKey == "" && !member {
-		return out, nil, conflict()
+	var activeExistingGroups []int64
+	if existing != nil {
+		for _, gid := range existing.GroupIDs {
+			if _, active := m.groups[gid]; active && !slices.Contains(activeExistingGroups, gid) {
+				activeExistingGroups = append(activeExistingGroups, gid)
+			}
+		}
+		slices.Sort(activeExistingGroups)
+	}
+	bindTargetGroup := c.APIKey != "" && (existing == nil || (node == "" && len(activeExistingGroups) == 0))
+	var effectiveGroups []int64
+	if bindTargetGroup {
+		effectiveGroups = []int64{b.TargetGroupID}
+	} else {
+		effectiveGroups = activeExistingGroups
 	}
 
 	extra := map[string]any{}
@@ -1490,6 +1502,7 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		}
 		return out, nil, nil
 	}
+	out.GroupIDs = effectiveGroups
 
 	// Migrate pre-upgrade unstamped node-synced sticky_only_* keys before applying patch.
 	MigrateLegacyStickyExtra(extra)
@@ -1578,7 +1591,19 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 	if v, ok := patch["auth_mode"].(string); ok {
 		effAuthMode = v
 	}
-	blockedNonResProd := isProdGroup && effNonResTest && effAuthMode != "env"
+	blockedNonResProd := false
+	if effNonResTest && effAuthMode != "env" {
+		if bindTargetGroup || (len(effectiveGroups) == 1 && effectiveGroups[0] == b.TargetGroupID) {
+			blockedNonResProd = isProdGroup
+		} else {
+			for _, gid := range effectiveGroups {
+				if g, ok := m.groups[gid]; ok && IsProductionGroup(g.Name, g.Description) {
+					blockedNonResProd = true
+					break
+				}
+			}
+		}
+	}
 	if blockedNonResProd {
 		patch["non_residential_test_blocked"] = true
 		patch["node_reason"] = NonResidentialTestProdReason
@@ -1649,7 +1674,9 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		if c.APIKey != "" {
 			out.Name = c.Name
 			existing.Name = c.Name
-			existing.GroupIDs = []int64{b.TargetGroupID}
+			if bindTargetGroup {
+				existing.GroupIDs = []int64{b.TargetGroupID}
+			}
 		}
 		if existing.Credentials == nil {
 			existing.Credentials = make(map[string]any)

@@ -983,6 +983,7 @@ type NodeSyncItemResult struct {
 	Admitted            bool     `json:"admitted,omitempty"`
 	Message             string   `json:"message,omitempty"`
 	SettledCarryoverIDs []string `json:"settled_carryover_ids,omitempty"`
+	GroupIDs            []int64  `json:"-"`
 }
 
 // NodeSyncReceipt summarizes the applied SyncNodeBatch transaction.
