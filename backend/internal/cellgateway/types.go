@@ -663,7 +663,7 @@ func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool)
 	if !a.admitsStructuralPost(p, now) {
 		return false
 	}
-	if p.New && EvaluateTrafficGroupStickyOnly(a.ID, a.Extra, now, p.StickyPolicy, wasGroupSticky) {
+	if p.New && EvaluateTrafficGroupStickyOnlyWithConcurrency(a.ID, a.Extra, a.Concurrency, now, p.StickyPolicy, wasGroupSticky) {
 		return false
 	}
 	return true

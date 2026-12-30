@@ -876,3 +876,310 @@ func TestTIST05_EdgeCases_MappedModelWeeklyRejectedFloorAndSelfUserSubtraction(t
 		require.False(t, shouldHonorWarmAffinity(SubscriptionTierMax20x, UserIntensityLight, false, 0, 80.0, true, true))
 	})
 }
+
+// R2-F1: Legacy rolling-upgrade login Cell (subscription_type="max", no subscription_tier,
+// no extra["max_main_sessions"], Concurrency=4) must resolve to max_20x (93%/88%) across
+// Turnstile, MemCellLedgerAdapter latches, and SQD-01 new-subagent gate.
+func TestTIST05_R2_F1_LegacyMaxConcurrency4StickyParity(t *testing.T) {
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+	reset5h := now.Add(2 * time.Hour)
+	const subagentNewBody = `{"model":"claude-sonnet-5-5","max_tokens":128,"stream":false,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"subagent first turn"}]}`
+
+	makeLegacyMax4 := func(id int64, gid int64, util float64) CellAccount {
+		acc := newQENT01CellAccount(id, "legacy-max-4", "key-legacy-max-4", gid)
+		acc.Priority = 1
+		acc.Concurrency = 4
+		acc.Extra = map[string]any{
+			"tool_gateway_mode": true,
+			"cell_id":           "legacy-max-4",
+			"auth_mode":         "login",
+			"subscription_type": "max",
+			"max_scopes":        9,
+			// Intentionally NO subscription_tier and NO max_main_sessions:
+			// relies on Concurrency=4 fallback -> max_20x (93%/88%).
+		}
+		setQuotaWindows(&acc, makeQuotaWindow("five_hour", "", util, now, reset5h))
+		return acc
+	}
+
+	var gid int64 = 5101
+	ledger := newTIST05TrackingLedger(func() time.Time { return now })
+	ledger.PutGroup(MemGroup{ID: gid, Name: "tg-tis05-r2-f1", Platform: domain.PlatformAnthropic})
+	acc := makeLegacyMax4(51011, gid, 91.0)
+	require.Equal(t, SubscriptionTierMax20x, acc.EffectiveSubscriptionTier())
+	ledger.PutAccount(acc)
+	ledger.BindAccountGroups(acc.ID, []int64{gid})
+	_, err := ledger.AdmitCell(context.Background(), acc.ID)
+	require.NoError(t, err)
+
+	// Push quota snapshot via UpdateCellProjection to refresh sticky_only_active and group sticky latch.
+	require.NoError(t, ledger.UpdateCellProjection(context.Background(), &acc, map[string]any{
+		"quota_snapshot": acc.Extra["quota_snapshot"],
+	}, "nodeadm", "op-r2-f1-91"))
+
+	latched91, err := ledger.IsGroupStickyLatched(context.Background(), acc.ID, gid)
+	require.NoError(t, err)
+	require.False(t, latched91, "legacy max Concurrency=4 at 91% must NOT latch under max_20x 93% default")
+	stored91, err := ledger.GetAccount(context.Background(), acc.ID)
+	require.NoError(t, err)
+	require.Nil(t, stored91.Extra["sticky_only_active"], "legacy max Concurrency=4 at 91% must NOT set sticky_only_active")
+
+	gw := NewGateway(&config.Config{}, ledger, nil)
+	// At 91%: fresh session MUST be admitted (200 OK).
+	wFresh91, picked := sendTIST05Segment(t, gw, gid, 9101, "sess-r2-f1-91", "", "", nil, SegmentHooks{})
+	require.Equal(t, http.StatusOK, wFresh91.Code, "legacy max Concurrency=4 at 91% must admit new session under 93% default")
+	require.Equal(t, acc.ID, picked)
+
+	// At 91%: bound new subagent MUST also pass (not yet sticky-only).
+	ledger.SeedActiveParentHold(gid, 9101, "sess-r2-f1-parent", acc.ID, true)
+	wSub91, _ := sendTIST05Segment(t, gw, gid, 9101, "sess-r2-f1-parent", "claude-sonnet-5-5", subagentNewBody, map[string]string{"X-Claude-Code-Agent-Id": "sub-91"}, SegmentHooks{})
+	require.Equal(t, http.StatusOK, wSub91.Code, "legacy max Concurrency=4 at 91% must allow new subagent")
+
+	// Raise to 93.0%: MUST latch, reject fresh session (503), and reject new subagent with 429 sticky_only_new_scope.
+	acc93 := makeLegacyMax4(51011, gid, 93.0)
+	require.NoError(t, ledger.UpdateCellProjection(context.Background(), stored91, map[string]any{
+		"quota_snapshot": acc93.Extra["quota_snapshot"],
+	}, "nodeadm", "op-r2-f1-93"))
+
+	latched93, err := ledger.IsGroupStickyLatched(context.Background(), acc.ID, gid)
+	require.NoError(t, err)
+	require.True(t, latched93, "legacy max Concurrency=4 at 93% must latch under max_20x 93% default")
+
+	wFresh93, _ := sendTIST05Segment(t, gw, gid, 9102, "sess-r2-f1-93", "", "", nil, SegmentHooks{})
+	require.Equal(t, http.StatusServiceUnavailable, wFresh93.Code, "legacy max Concurrency=4 at 93% must reject new session")
+
+	var limitedReasons []string
+	wSub93, _ := sendTIST05Segment(t, gw, gid, 9101, "sess-r2-f1-parent", "claude-sonnet-5-5", subagentNewBody, map[string]string{"X-Claude-Code-Agent-Id": "sub-93"}, SegmentHooks{
+		OnClientBusinessLimited: func(reason string) { limitedReasons = append(limitedReasons, reason) },
+	})
+	require.Equal(t, http.StatusTooManyRequests, wSub93.Code, "legacy max Concurrency=4 at 93% must return 429 sticky_only_new_scope")
+	require.Contains(t, limitedReasons, "sticky_only_new_scope")
+}
+
+// R2-F2: Explicit Node / Admin EnterPercent overrides without explicit ExitPercent
+// must derive exit via defaultStickyExitForEnter(enter) rather than leaking 82%/88%.
+func TestTIST05_R2_F2_ExplicitEnterOverrideDoesNotLeakTierDefaultExit(t *testing.T) {
+	// Max 20x node enter=89, exit=nil -> {89, 75} (NOT {89, 88}!)
+	max20Node89 := map[string]any{
+		"auth_mode":             "login",
+		"subscription_tier":     SubscriptionTierMax20x,
+		NodeStickyEnterExtraKey: 89.0,
+	}
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 75.0}, ResolvePhysicalNodeStickyPolicy(max20Node89))
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 75.0}, ResolveIntrinsicStickyPolicy(max20Node89))
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 75.0}, ResolveTrafficGroupStickyPolicy(max20Node89, nil))
+
+	// Max 20x node enter=92, exit=nil -> {92, 75}
+	max20Node92 := map[string]any{
+		"auth_mode":             "login",
+		"subscription_tier":     SubscriptionTierMax20x,
+		NodeStickyEnterExtraKey: 92.0,
+	}
+	require.Equal(t, StickyPolicy{EnterPercent: 92.0, ExitPercent: 75.0}, ResolvePhysicalNodeStickyPolicy(max20Node92))
+
+	// Max 20x admin enter=89, exit=nil (no node override) -> {89, 75} (NOT {89, 88}!)
+	max20Admin89 := map[string]any{
+		"auth_mode":                  "login",
+		"subscription_tier":          SubscriptionTierMax20x,
+		StickyOverrideSourceExtraKey: StickyOverrideSourceAdmin,
+		AdminStickyEnterExtraKey:     89.0,
+	}
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 75.0}, ResolveIntrinsicStickyPolicy(max20Admin89))
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 75.0}, ResolveTrafficGroupStickyPolicy(max20Admin89, nil))
+
+	// Max 5x node enter=87, exit=nil -> {87, 75} (NOT {87, 82}!)
+	max5Node87 := map[string]any{
+		"auth_mode":             "login",
+		"subscription_tier":     SubscriptionTierMax5x,
+		NodeStickyEnterExtraKey: 87.0,
+	}
+	require.Equal(t, StickyPolicy{EnterPercent: 87.0, ExitPercent: 75.0}, ResolvePhysicalNodeStickyPolicy(max5Node87))
+
+	// Max 5x admin enter=87, exit=nil -> {87, 75} (NOT {87, 82}!)
+	max5Admin87 := map[string]any{
+		"auth_mode":                  "login",
+		"subscription_tier":          SubscriptionTierMax5x,
+		StickyOverrideSourceExtraKey: StickyOverrideSourceAdmin,
+		AdminStickyEnterExtraKey:     87.0,
+	}
+	require.Equal(t, StickyPolicy{EnterPercent: 87.0, ExitPercent: 75.0}, ResolveIntrinsicStickyPolicy(max5Admin87))
+	require.Equal(t, StickyPolicy{EnterPercent: 87.0, ExitPercent: 75.0}, ResolveTrafficGroupStickyPolicy(max5Admin87, nil))
+
+	// Explicit node exit=80 is still inherited when admin only overrides enter=89 (valid exit < 89).
+	max20NodeExplicitExitAdminEnter := map[string]any{
+		"auth_mode":                  "login",
+		"subscription_tier":          SubscriptionTierMax20x,
+		NodeStickyEnterExtraKey:      92.0,
+		NodeStickyExitExtraKey:       80.0,
+		StickyOverrideSourceExtraKey: StickyOverrideSourceAdmin,
+		AdminStickyEnterExtraKey:     89.0,
+	}
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 80.0}, ResolveIntrinsicStickyPolicy(max20NodeExplicitExitAdminEnter))
+	require.Equal(t, StickyPolicy{EnterPercent: 89.0, ExitPercent: 80.0}, ResolveTrafficGroupStickyPolicy(max20NodeExplicitExitAdminEnter, nil))
+}
+
+// R2-F3: Cross-family / wildcard model_mapping must check model_weekly for BOTH raw
+// requestedModel family AND ResolveMappedModelNormalized target family.
+func TestTIST05_R2_F3_CrossFamilyModelMappingChecksRawRequestedModelWeekly(t *testing.T) {
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+	reset5h := now.Add(3 * time.Hour)
+	reset7d := now.Add(120 * time.Hour)
+	var gid int64 = 5103
+
+	ledger := newTIST05TrackingLedger(func() time.Time { return now })
+	ledger.PutGroup(MemGroup{ID: gid, Name: "tg-tis05-r2-f3", Platform: domain.PlatformAnthropic})
+
+	// Cell-A has cross-family wildcard mapping claude-* -> claude-sonnet-5-5,
+	// sonnet model_weekly=10%, BUT opus model_weekly=82% (or rejected -> 100%).
+	cellA := makeTIST05LoginCell(51031, "cell-a-crossfam", gid, 1, SubscriptionTierMax5x, 3,
+		makeQuotaWindow("five_hour", "", 10.0, now, reset5h),
+		makeQuotaWindow("seven_day", "", 10.0, now, reset7d),
+		makeQuotaWindow("model_weekly", "sonnet", 10.0, now, reset7d),
+		makeQuotaWindow("model_weekly", "opus", 82.0, now, reset7d),
+	)
+	cellA.Credentials["model_mapping"] = map[string]any{
+		"claude-*": "claude-sonnet-5-5",
+	}
+
+	cellB := makeTIST05LoginCell(51032, "cell-b-crossfam", gid, 1, SubscriptionTierMax5x, 3,
+		makeQuotaWindow("five_hour", "", 10.0, now, reset5h),
+		makeQuotaWindow("seven_day", "", 10.0, now, reset7d),
+		makeQuotaWindow("model_weekly", "sonnet", 10.0, now, reset7d),
+		makeQuotaWindow("model_weekly", "opus", 15.0, now, reset7d),
+	)
+	cellB.Credentials["model_mapping"] = map[string]any{
+		"claude-*": "claude-sonnet-5-5",
+	}
+
+	require.Equal(t, 82.0, cellA.ModelWeeklyUtilization("claude-opus-5-6", now),
+		"cross-family model_mapping must still inspect raw requestedModel opus model_weekly")
+	require.Equal(t, 15.0, cellB.ModelWeeklyUtilization("claude-opus-5-6", now))
+
+	for _, acc := range []CellAccount{cellA, cellB} {
+		ledger.PutAccount(acc)
+		ledger.BindAccountGroups(acc.ID, []int64{gid})
+		_, err := ledger.AdmitCell(context.Background(), acc.ID)
+		require.NoError(t, err)
+	}
+	gw := NewGateway(&config.Config{}, ledger, nil)
+	w, picked := sendTIST05Segment(t, gw, gid, 9103, "sess-r2-f3", "claude-opus-5-6", "", nil, SegmentHooks{})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, int64(51032), picked, "Cell-B (opus=15%) must beat Cell-A (opus=82%) even under claude-*->sonnet mapping")
+
+	// Also verify status=="rejected" on raw opus family enforces 100.0% floor under cross-family mapping.
+	cellRej := makeTIST05LoginCell(51033, "cell-rej-crossfam", gid, 1, SubscriptionTierMax5x, 3,
+		makeQuotaWindow("five_hour", "", 10.0, now, reset5h),
+		makeQuotaWindow("model_weekly", "sonnet", 5.0, now, reset7d),
+		makeStatusQuotaWindow("model_weekly", "opus", "rejected", nil, now, reset7d),
+	)
+	cellRej.Credentials["model_mapping"] = map[string]any{"claude-*": "claude-sonnet-5-5"}
+	require.Equal(t, 100.0, cellRej.ModelWeeklyUtilization("claude-opus-5-6", now))
+}
+
+// R2-F4: env Cells must obey physicallyFull short-fence demotion (and populate meta.PhysicallyFull),
+// and mixed-Priority env + login groups must preserve env affinity (including WarmAffinity fallback).
+func TestTIST05_R2_F4_EnvPhysicallyFullDemotionAndMixedPriorityEnvAffinity(t *testing.T) {
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+	reset5h := now.Add(3 * time.Hour)
+
+	makeEnvCell := func(id int64, cellID string, gid int64, prio, maxMain int) CellAccount {
+		acc := newQENT01CellAccount(id, cellID, "key-"+cellID, gid)
+		acc.Priority = prio
+		acc.Concurrency = maxMain
+		acc.Extra["auth_mode"] = "env"
+		acc.Extra["max_scopes"] = max(maxMain, 4)
+		acc.Extra["max_main_sessions"] = maxMain
+		return acc
+	}
+
+	t.Run("physically_full_env_cell_demoted_behind_open_env_and_login_siblings_with_zero_begin_collisions", func(t *testing.T) {
+		var gid int64 = 5104
+		ledger := newTIST05TrackingLedger(func() time.Time { return now })
+		ledger.PutGroup(MemGroup{ID: gid, Name: "tg-tis05-r2-f4-envfull", Platform: domain.PlatformAnthropic})
+
+		envFull := makeEnvCell(51041, "env-full", gid, 1, 2)
+		envOpen := makeEnvCell(51042, "env-open", gid, 1, 2)
+		loginOpen := makeTIST05LoginCell(51043, "login-open", gid, 1, SubscriptionTierPro, 2,
+			makeQuotaWindow("five_hour", "", 10.0, now, reset5h))
+
+		// Direct ordering check: envFull (at index 0 with warm affinity) must sort AFTER both envOpen and loginOpen!
+		ordered, meta := OrderCandidatesWithOptions([]CellAccount{envFull, envOpen, loginOpen}, CandidateOrderOptions{
+			UserID: 9104,
+			WarmAffinity: []WarmAffinityEntry{
+				{AccountID: envFull.ID, LastSeenAt: now.Add(-10 * time.Minute), Rank: 0},
+			},
+			Activity: map[int64]ActivitySnapshot{
+				envFull.ID:   {ActiveHolds: 0, TotalHolds: 2},
+				envOpen.ID:   {ActiveHolds: 0, TotalHolds: 0},
+				loginOpen.ID: {ActiveHolds: 0, TotalHolds: 0},
+			},
+			Now: now,
+		})
+		require.Len(t, ordered, 3)
+		require.True(t, meta[envFull.ID].PhysicallyFull, "meta[envFull].PhysicallyFull must be true")
+		require.False(t, meta[envOpen.ID].PhysicallyFull)
+		require.Equal(t, envFull.ID, ordered[2].ID, "physicallyFull env Cell must sort strictly after open env and login siblings")
+
+		// Seam S1 Turnstile check on pure env pool with 2 terminal_seen short fences on envFull:
+		for _, acc := range []CellAccount{envFull, envOpen} {
+			ledger.PutAccount(acc)
+			ledger.BindAccountGroups(acc.ID, []int64{gid})
+			_, err := ledger.AdmitCell(context.Background(), acc.ID)
+			require.NoError(t, err)
+		}
+		for i := 1; i <= 2; i++ {
+			err := ledger.SelectAndLease(context.Background(), LeaseRequest{
+				Post: CellPost{
+					Key:     SessionKey{Group: gid, User: 9200 + int64(i), ID: fmt.Sprintf("env-sf-%d", i)},
+					Account: envFull.ID,
+					Target:  envFull.TargetDigest(),
+					Fence:   NewFenceUUID(),
+					Model:   "claude-sonnet-5-5",
+				},
+				Bound: false,
+			}, func(ctx context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+				active, aErr := seg.MarkDispatched().Accept(ctx)
+				require.NoError(t, aErr)
+				return active.MarkDisconnectFenced(ctx)
+			})
+			require.NoError(t, err)
+		}
+		ledger.SeedSessionBinding(gid, 9105, "env-prior", envFull.ID)
+		ledger.ResetLeaseAttempts()
+
+		gw := NewGateway(&config.Config{}, ledger, nil)
+		w, picked := sendTIST05Segment(t, gw, gid, 9105, "env-new-sess", "", "", nil, SegmentHooks{})
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, envOpen.ID, picked, "must select open env Cell instead of full env Cell")
+		require.Zero(t, ledger.LeaseAttempts(envFull.ID), "must not collide with physicallyFull env Cell Begin lock")
+		require.Equal(t, 1, ledger.LeaseAttempts(envOpen.ID))
+	})
+
+	t.Run("mixed_priority_env_primary_with_login_standby_preserves_env_affinity_and_warm_fallback", func(t *testing.T) {
+		var gid int64 = 5105
+		env1 := makeEnvCell(51051, "env-p1-a", gid, 1, 2)
+		env2 := makeEnvCell(51052, "env-p1-b", gid, 1, 2)
+		loginStandby := makeTIST05LoginCell(51053, "login-p2", gid, 2, SubscriptionTierPro, 2,
+			makeQuotaWindow("five_hour", "", 0.0, now, reset5h))
+
+		// Case A: PreferredIDs populated.
+		orderedA, _ := OrderCandidatesWithOptions([]CellAccount{env1, env2, loginStandby}, CandidateOrderOptions{
+			UserID:       9106,
+			PreferredIDs: []int64{env2.ID},
+			Now:          now,
+		})
+		require.Equal(t, []int64{env2.ID, env1.ID, loginStandby.ID}, []int64{orderedA[0].ID, orderedA[1].ID, orderedA[2].ID},
+			"Priority=1 env affinity must be preserved even when Priority=2 contains a login Cell")
+
+		// Case B: PreferredIDs empty, falling back to WarmAffinity.
+		orderedB, _ := OrderCandidatesWithOptions([]CellAccount{env1, env2, loginStandby}, CandidateOrderOptions{
+			UserID: 9106,
+			WarmAffinity: []WarmAffinityEntry{
+				{AccountID: env2.ID, LastSeenAt: now.Add(-30 * time.Minute), Rank: 0},
+			},
+			Now: now,
+		})
+		require.Equal(t, []int64{env2.ID, env1.ID, loginStandby.ID}, []int64{orderedB[0].ID, orderedB[1].ID, orderedB[2].ID},
+			"empty PreferredIDs must fall back to WarmAffinity for env affinity ordering")
+	})
+}

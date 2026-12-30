@@ -531,7 +531,7 @@ func (m *MemCellLedgerAdapter) refreshAccountStickyLatchesLocked(acc *CellAccoun
 		}
 		gp := ResolveGroupStickyPolicyFromSources(m.groupStickyPolicies, gid, desc)
 		wasLatched := m.isGroupStickyLatchedLocked(acc.ID, gid, now)
-		latched, ttl := ComputeGroupStickyLatchState(acc.ID, acc.Extra, now, gp, wasLatched)
+		latched, ttl := ComputeGroupStickyLatchStateWithConcurrency(acc.ID, acc.Extra, acc.Concurrency, now, gp, wasLatched)
 		key := StickyLatchKey(acc.ID, gid)
 		if latched {
 			m.stickyLatches[key] = memStickyLatch{ExpiresAt: now.Add(ttl)}
@@ -1657,8 +1657,12 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		}
 	}
 
-	tr := mergeProjectionMap(out.AccountID, extra, patch, "nodeadm", c.OperationID, now)
 	effConcurrency := EffectiveSyncedCellConcurrency(c.Concurrency, c.MaxScopes, c.MaxMainSessions)
+	projConcurrency := effConcurrency
+	if projConcurrency <= 0 && existing != nil {
+		projConcurrency = existing.Concurrency
+	}
+	tr := mergeProjectionMapWithConcurrency(out.AccountID, extra, projConcurrency, patch, "nodeadm", c.OperationID, now)
 
 	if existing == nil {
 		m.nextAccountID++
@@ -1804,7 +1808,7 @@ func (m *MemCellLedgerAdapter) reconcileSubjectConflictsLocked(rawHashes []strin
 					"duplicate_subject_conflict_reason": DuplicateSubjectReason,
 					"duplicate_subject_conflict_at":     now.UTC().Format(time.RFC3339Nano),
 				}
-				_ = mergeProjectionMap(a.ID, a.Extra, patch, "sub2api", "", now)
+				_ = mergeProjectionMapWithConcurrency(a.ID, a.Extra, a.Concurrency, patch, "sub2api", "", now)
 				a.Schedulable = false
 				if res != nil {
 					for i := range res.Items {
@@ -1820,14 +1824,14 @@ func (m *MemCellLedgerAdapter) reconcileSubjectConflictsLocked(rawHashes []strin
 
 		for _, a := range matched {
 			if ExtraBool(a.Extra, "duplicate_subject_conflict") && !isNodeActive(a) {
-				clearConflictMarkers(a.ID, a.Extra, now)
+				clearConflictMarkers(a.ID, a.Extra, a.Concurrency, now)
 			}
 		}
 
 		if len(activeNow) == 1 {
 			sole := activeNow[0]
 			if ExtraBool(sole.Extra, "duplicate_subject_conflict") {
-				clearConflictMarkers(sole.ID, sole.Extra, now)
+				clearConflictMarkers(sole.ID, sole.Extra, sole.Concurrency, now)
 			}
 			continue
 		}
@@ -1841,7 +1845,7 @@ func (m *MemCellLedgerAdapter) reconcileSubjectConflictsLocked(rawHashes []strin
 		}
 		if len(recovery) > 0 && distinctSlots(recovery) == 1 {
 			for _, a := range recovery {
-				clearConflictMarkers(a.ID, a.Extra, now)
+				clearConflictMarkers(a.ID, a.Extra, a.Concurrency, now)
 				a.Schedulable = true
 				if res != nil {
 					for i := range res.Items {
@@ -1858,8 +1862,8 @@ func (m *MemCellLedgerAdapter) reconcileSubjectConflictsLocked(rawHashes []strin
 	}
 }
 
-func clearConflictMarkers(accountID int64, extra map[string]any, now time.Time) {
-	_ = mergeProjectionMap(accountID, extra, map[string]any{
+func clearConflictMarkers(accountID int64, extra map[string]any, concurrency int, now time.Time) {
+	_ = mergeProjectionMapWithConcurrency(accountID, extra, concurrency, map[string]any{
 		"duplicate_subject_conflict":        nil,
 		"duplicate_subject_conflict_reason": nil,
 		"duplicate_subject_conflict_at":     nil,
@@ -1914,7 +1918,7 @@ func (m *MemCellLedgerAdapter) SetCellSchedulable(_ context.Context, accountID i
 			}
 		}
 		if ExtraBool(acc.Extra, "duplicate_subject_conflict") {
-			clearConflictMarkers(acc.ID, acc.Extra, now)
+			clearConflictMarkers(acc.ID, acc.Extra, acc.Concurrency, now)
 		}
 		acc.Schedulable = true
 		return cloneCellAccount(acc), true, nil
@@ -1923,7 +1927,7 @@ func (m *MemCellLedgerAdapter) SetCellSchedulable(_ context.Context, accountID i
 	// Disabling: clear conflict markers on this account, set schedulable=false,
 	// and reconcile subject_hash so a sole surviving conflict-paused partner auto-recovers!
 	if ExtraBool(acc.Extra, "duplicate_subject_conflict") {
-		clearConflictMarkers(acc.ID, acc.Extra, now)
+		clearConflictMarkers(acc.ID, acc.Extra, acc.Concurrency, now)
 	}
 	acc.Schedulable = false
 	if hash != "" {
@@ -1969,14 +1973,14 @@ func (m *MemCellLedgerAdapter) UpdateCellProjection(_ context.Context, expected 
 		acc.Extra = make(map[string]any)
 	}
 	now := m.now()
-	_ = mergeProjectionMap(acc.ID, acc.Extra, workingPatch, actor, operationID, now)
+	_ = mergeProjectionMapWithConcurrency(acc.ID, acc.Extra, acc.Concurrency, workingPatch, actor, operationID, now)
 	m.refreshAccountStickyLatchesLocked(acc, now)
 	return nil
 }
 
-func mergeProjectionMap(id int64, extra, patch map[string]any, actor, operationID string, now time.Time) *memTransition {
+func mergeProjectionMapWithConcurrency(id int64, extra map[string]any, concurrency int, patch map[string]any, actor, operationID string, now time.Time) *memTransition {
 	MigrateLegacyStickyExtra(extra)
-	from, oldReason := LifecycleState(id, extra, now)
+	from, oldReason := LifecycleStateWithConcurrency(id, extra, concurrency, now)
 	history, _ := extra["state_transitions"].([]any)
 	if len(history) > 0 {
 		var lastState, lastReason string
@@ -1999,7 +2003,7 @@ func mergeProjectionMap(id int64, extra, patch map[string]any, actor, operationI
 		}
 	}
 	if quota, ok := extra["quota_snapshot"].(map[string]any); ok && quota != nil {
-		if EvaluateIntrinsicStickyOnly(id, extra, now.UTC()) {
+		if EvaluateIntrinsicStickyOnlyWithConcurrency(id, extra, concurrency, now.UTC()) {
 			extra["sticky_only_active"] = true
 		} else {
 			delete(extra, "sticky_only_active")
@@ -2007,7 +2011,7 @@ func mergeProjectionMap(id int64, extra, patch map[string]any, actor, operationI
 	} else {
 		delete(extra, "sticky_only_active")
 	}
-	to, reason := LifecycleState(id, extra, now)
+	to, reason := LifecycleStateWithConcurrency(id, extra, concurrency, now)
 	if from == to && oldReason == reason {
 		return nil
 	}

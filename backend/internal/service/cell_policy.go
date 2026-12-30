@@ -142,13 +142,15 @@ func (a *Account) IsCellLoginSubjectActive() bool {
 //     clamped to physical Cell floor effectiveEnter=min(resolvedEnter,nodeEnter), effectiveExit=min(resolvedExit,effectiveEnter-1)).
 func (a *Account) ResolveCellStickyPolicy(groupPolicy *CellStickyPolicy) CellStickyPolicy {
 	var extra map[string]any
+	maxMain := 0
 	if a != nil {
 		extra = a.Extra
+		maxMain = a.CellEffectiveMaxMainSessions()
 	}
 	if groupPolicy == nil {
-		return cellgateway.ResolveIntrinsicStickyPolicy(extra)
+		return cellgateway.ResolveIntrinsicStickyPolicyWithConcurrency(extra, maxMain)
 	}
-	return cellgateway.ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
+	return cellgateway.ResolveTrafficGroupStickyPolicyWithConcurrency(extra, maxMain, groupPolicy)
 }
 
 // CellStickyOnly evaluates Sticky-only status without an external Redis group latch
@@ -163,10 +165,11 @@ func (a *Account) CellStickyOnlyForGroup(now time.Time, groupPolicy *CellStickyP
 	if a == nil {
 		return false
 	}
+	maxMain := a.CellEffectiveMaxMainSessions()
 	if groupPolicy == nil && !wasGroupSticky {
-		return cellgateway.EvaluateIntrinsicStickyOnly(a.ID, a.Extra, now)
+		return cellgateway.EvaluateIntrinsicStickyOnlyWithConcurrency(a.ID, a.Extra, maxMain, now)
 	}
-	return cellgateway.EvaluateTrafficGroupStickyOnly(a.ID, a.Extra, now, groupPolicy, wasGroupSticky)
+	return cellgateway.EvaluateTrafficGroupStickyOnlyWithConcurrency(a.ID, a.Extra, maxMain, now, groupPolicy, wasGroupSticky)
 }
 
 // ValidateCellStickyExtraUpdates validates optional Sticky-only threshold keys

@@ -558,7 +558,7 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 		policies = cellgateway.ParseGroupStickyPoliciesJSON(rawSettings)
 	}
 
-	rows, err := db.QueryContext(lCtx, `SELECT a.id, a.extra, g.id, COALESCE(g.description, '')
+	rows, err := db.QueryContext(lCtx, `SELECT a.id, a.extra, a.concurrency, g.id, COALESCE(g.description, '')
 		FROM accounts a
 		JOIN account_groups ag ON ag.account_id = a.id
 		JOIN groups g ON g.id = ag.group_id
@@ -572,20 +572,22 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 	defer func() { _ = rows.Close() }()
 
 	type groupEntry struct {
-		accID     int64
-		extra     map[string]any
-		groupID   int64
-		groupDesc string
+		accID       int64
+		extra       map[string]any
+		concurrency int
+		groupID     int64
+		groupDesc   string
 	}
 	var entries []groupEntry
 	for rows.Next() {
 		var (
-			accID     int64
-			rawExtra  []byte
-			groupID   int64
-			groupDesc string
+			accID       int64
+			rawExtra    []byte
+			concurrency int
+			groupID     int64
+			groupDesc   string
 		)
-		if scanErr := rows.Scan(&accID, &rawExtra, &groupID, &groupDesc); scanErr != nil {
+		if scanErr := rows.Scan(&accID, &rawExtra, &concurrency, &groupID, &groupDesc); scanErr != nil {
 			return
 		}
 		extra := map[string]any{}
@@ -595,10 +597,11 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 			}
 		}
 		entries = append(entries, groupEntry{
-			accID:     accID,
-			extra:     extra,
-			groupID:   groupID,
-			groupDesc: groupDesc,
+			accID:       accID,
+			extra:       extra,
+			concurrency: concurrency,
+			groupID:     groupID,
+			groupDesc:   groupDesc,
 		})
 	}
 	if rows.Err() != nil {
@@ -613,7 +616,7 @@ func refreshAccountStickyLatches(ctx context.Context, db *sql.DB, rdb *redis.Cli
 			wasSticky = true
 		}
 		groupPolicy := cellgateway.ResolveGroupStickyPolicyFromSources(policies, e.groupID, e.groupDesc)
-		latched, ttl := cellgateway.ComputeGroupStickyLatchState(e.accID, e.extra, now, groupPolicy, wasSticky)
+		latched, ttl := cellgateway.ComputeGroupStickyLatchStateWithConcurrency(e.accID, e.extra, e.concurrency, now, groupPolicy, wasSticky)
 		if latched {
 			_ = rdb.Set(lCtx, key, "1", ttl).Err()
 		} else if wasSticky {

@@ -539,11 +539,11 @@ func (g *Gateway) runBoundAttempt(
 		if boundPost.Key.Group > 0 {
 			wasGroupSticky, _ = g.ledger.IsGroupStickyLatched(ctx, acc.ID, boundPost.Key.Group)
 		}
-		if EvaluateTrafficGroupStickyOnly(acc.ID, acc.Extra, now, boundPost.StickyPolicy, wasGroupSticky) {
+		if EvaluateTrafficGroupStickyOnlyWithConcurrency(acc.ID, acc.Extra, acc.Concurrency, now, boundPost.StickyPolicy, wasGroupSticky) {
 			if req.Hooks.OnClientBusinessLimited != nil {
 				req.Hooks.OnClientBusinessLimited("sticky_only_new_scope")
 			}
-			stickyUntil := StickyOnlyRetryUntil(acc.ID, acc.Extra, now, boundPost.StickyPolicy, wasGroupSticky)
+			stickyUntil := StickyOnlyRetryUntilWithConcurrency(acc.ID, acc.Extra, acc.Concurrency, now, boundPost.StickyPolicy, wasGroupSticky)
 			return nil, false, &CooldownError{State: "rate_limited", Until: stickyUntil}
 		}
 	}

@@ -1118,3 +1118,40 @@ func TestSetAccountSchedulableEnforcesDuplicateSubjectNonResidentialGatesAndSing
 		require.Equal(t, "NON_RESIDENTIAL_TEST_IN_PROD_GROUP", infraerrors.Reason(err))
 	})
 }
+
+func TestTIST05_R2_F1_ServiceAccountLegacyMaxConcurrency4StickyParity(t *testing.T) {
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+	obs := now.Add(-time.Minute).Format(time.RFC3339Nano)
+	futureReset := now.Add(2 * time.Hour).Format(time.RFC3339Nano)
+
+	makeLegacy := func(util float64) *Account {
+		a := newAnthropicAPIKeyAccountForTest()
+		a.ID = 701
+		a.Concurrency = 4
+		a.Extra = map[string]any{
+			"tool_gateway_mode": true,
+			"cell_id":           "cell-legacy-max4",
+			"auth_mode":         "login",
+			"subscription_type": "max",
+			"quota_snapshot": map[string]any{
+				"observed_at": obs,
+				"windows": []any{
+					map[string]any{"kind": "five_hour", "utilization": util, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+				},
+			},
+		}
+		return a
+	}
+
+	a91 := makeLegacy(91.0)
+	require.Equal(t, cellgateway.SubscriptionTierMax20x, a91.CellEffectiveSubscriptionTier())
+	require.Equal(t, CellStickyPolicy{EnterPercent: 93, ExitPercent: 88}, a91.ResolveCellStickyPolicy(nil))
+	require.False(t, a91.CellStickyOnly(now, nil))
+	state91, _ := a91.CellStateAndReason(now)
+	require.Equal(t, "available", state91)
+
+	a93 := makeLegacy(93.0)
+	require.True(t, a93.CellStickyOnly(now, nil))
+	state93, _ := a93.CellStateAndReason(now)
+	require.Equal(t, "sticky_only", state93)
+}

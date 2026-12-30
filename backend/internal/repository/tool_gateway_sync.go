@@ -12,7 +12,7 @@ import (
 	"github.com/lib/pq"
 	"maps"
 	"sort"
-
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
@@ -437,12 +437,18 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 		}
 	}
 	credJSON, _ := json.Marshal(cred)
-	transition := mergeCellProjection(out.AccountID, extra, patch, "nodeadm", c.OperationID)
+	effConcurrency := cellgateway.EffectiveSyncedCellConcurrency(c.Concurrency, c.MaxScopes, c.MaxMainSessions)
+	projConcurrency := effConcurrency
+	if projConcurrency <= 0 && matches > 0 && patch["quota_snapshot"] != nil &&
+		cellgateway.ExtraInt64(extra, "max_main_sessions") <= 0 &&
+		strings.EqualFold(strings.TrimSpace(effAuthMode), "login") {
+		_ = tx.QueryRowContext(ctx, `SELECT concurrency FROM accounts WHERE id=$1`, out.AccountID).Scan(&projConcurrency)
+	}
+	transition := mergeCellProjectionWithConcurrency(out.AccountID, extra, projConcurrency, patch, "nodeadm", c.OperationID)
 	extraJSON, err := json.Marshal(extra)
 	if err != nil {
 		return out, nil, err
 	}
-	effConcurrency := cellgateway.EffectiveSyncedCellConcurrency(c.Concurrency, c.MaxScopes, c.MaxMainSessions)
 	if matches == 0 {
 		out.Action = "created"
 		out.Name = c.Name

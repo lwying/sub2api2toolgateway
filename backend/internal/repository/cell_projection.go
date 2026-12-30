@@ -27,7 +27,11 @@ type cellTransition struct {
 }
 
 func mergeCellProjection(id int64, extra, patch map[string]any, actor, operationID string) *cellTransition {
-	from, oldReason := service.CellLifecycleState(extra)
+	return mergeCellProjectionWithConcurrency(id, extra, 0, patch, actor, operationID)
+}
+
+func mergeCellProjectionWithConcurrency(id int64, extra map[string]any, concurrency int, patch map[string]any, actor, operationID string) *cellTransition {
+	from, oldReason := service.CellLifecycleStateWithConcurrency(extra, concurrency)
 	history, _ := extra["state_transitions"].([]any)
 	if len(history) > 0 {
 		// A deadline can pass between snapshots. Compare against the last
@@ -55,7 +59,7 @@ func mergeCellProjection(id int64, extra, patch map[string]any, actor, operation
 		}
 	}
 	if quota, ok := extra["quota_snapshot"].(map[string]any); ok && quota != nil {
-		acc := &service.Account{ID: id, Extra: extra}
+		acc := &service.Account{ID: id, Extra: extra, Concurrency: concurrency}
 		if acc.CellStickyOnly(time.Now().UTC(), nil) {
 			extra["sticky_only_active"] = true
 		} else {
@@ -64,7 +68,7 @@ func mergeCellProjection(id int64, extra, patch map[string]any, actor, operation
 	} else {
 		delete(extra, "sticky_only_active")
 	}
-	to, reason := service.CellLifecycleState(extra)
+	to, reason := service.CellLifecycleStateWithConcurrency(extra, concurrency)
 	if from == to && oldReason == reason {
 		return nil
 	}
@@ -115,11 +119,12 @@ func (r *accountRepository) UpdateCellProjection(ctx context.Context, expected *
 	}
 	defer func() { _ = tx.Rollback() }()
 	var raw []byte
+	var concurrency int
 	var target, origin, token string
-	err = tx.QueryRowContext(ctx, `SELECT a.extra,encode(tool_gateway_target_digest(a.credentials,a.extra),'hex'),
+	err = tx.QueryRowContext(ctx, `SELECT a.extra,a.concurrency,encode(tool_gateway_target_digest(a.credentials,a.extra),'hex'),
 		coalesce(a.credentials->>'control_base_url',''),coalesce(a.credentials->>'node_control_token','')
 		FROM accounts a WHERE a.id=$1 AND a.deleted_at IS NULL AND `+sqlCellMember+` FOR UPDATE`, expected.ID).
-		Scan(&raw, &target, &origin, &token)
+		Scan(&raw, &concurrency, &target, &origin, &token)
 	if err != nil {
 		return err
 	}
@@ -145,7 +150,7 @@ func (r *accountRepository) UpdateCellProjection(ctx context.Context, expected *
 			return nil
 		}
 	}
-	transition := mergeCellProjection(expected.ID, extra, patch, actor, operationID)
+	transition := mergeCellProjectionWithConcurrency(expected.ID, extra, concurrency, patch, actor, operationID)
 	encoded, err := json.Marshal(extra)
 	if err != nil {
 		return err

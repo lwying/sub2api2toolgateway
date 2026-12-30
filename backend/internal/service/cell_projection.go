@@ -70,13 +70,19 @@ func (a *Account) CellStateAndReason(now time.Time) (string, string) {
 	if a == nil {
 		return "available", ""
 	}
-	return cellgateway.StateAndReason(a.ID, a.Extra, now)
+	return cellgateway.StateAndReasonWithConcurrency(a.ID, a.Extra, a.CellEffectiveMaxMainSessions(), now)
 }
 
 // CellLifecycleState includes concurrent restrictions so a change in a
 // secondary restriction is audited even while a higher priority one is active.
 func CellLifecycleState(extra map[string]any) (state, reason string) {
-	return cellgateway.LifecycleState(0, extra, time.Now())
+	return CellLifecycleStateWithConcurrency(extra, 0)
+}
+
+// CellLifecycleStateWithConcurrency evaluates intrinsic Cell lifecycle state using
+// concurrency as maxMainFallback for legacy subscription_type="max" tier inference.
+func CellLifecycleStateWithConcurrency(extra map[string]any, concurrency int) (state, reason string) {
+	return cellgateway.LifecycleStateWithConcurrency(0, extra, concurrency, time.Now())
 }
 
 // CellManagedExtraKeys are written by node sync and the Cell gateway/control service.

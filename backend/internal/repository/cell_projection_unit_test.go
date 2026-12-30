@@ -78,8 +78,8 @@ func TestCellAdminProjectionSurvivesConcurrentHeartbeat(t *testing.T) {
 			require.NoError(t, err)
 			mock.ExpectBegin()
 			mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
-				WillReturnRows(sqlmock.NewRows([]string{"extra", "target", "origin", "token"}).
-					AddRow(extra, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
+				WillReturnRows(sqlmock.NewRows([]string{"extra", "concurrency", "target", "origin", "token"}).
+					AddRow(extra, 2, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
 			mock.ExpectExec("UPDATE accounts SET extra").WithArgs(expected.ID, cellProjectionJSON{match: tc.match}).
 				WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -158,8 +158,8 @@ func TestCellAdminProjectionGuardsRecoverPendingSyncUnderRowLock(t *testing.T) {
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
-			WillReturnRows(sqlmock.NewRows([]string{"extra", "target", "origin", "token"}).
-				AddRow(lockedExtra, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
+			WillReturnRows(sqlmock.NewRows([]string{"extra", "concurrency", "target", "origin", "token"}).
+				AddRow(lockedExtra, 2, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
 		mock.ExpectExec("UPDATE accounts SET extra").WithArgs(expected.ID, cellProjectionJSON{
 			match: func(extra map[string]any) bool {
 				return extra["node_reason"] == "recover_pending_sync" &&
@@ -197,8 +197,8 @@ func TestCellAdminProjectionGuardsRecoverPendingSyncUnderRowLock(t *testing.T) {
 
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
-			WillReturnRows(sqlmock.NewRows([]string{"extra", "target", "origin", "token"}).
-				AddRow(lockedExtra, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
+			WillReturnRows(sqlmock.NewRows([]string{"extra", "concurrency", "target", "origin", "token"}).
+				AddRow(lockedExtra, 2, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
 		// All fields in recoverPatch are superseded by the committed ready sync -> no UPDATE, transaction rolls back cleanly.
 		mock.ExpectRollback()
 
@@ -247,4 +247,15 @@ func TestTIST05_MergeCellProjectionTierAwareStickyDefaultsAndOverride(t *testing
 	}
 	_ = mergeCellProjection(103, extraAdmin, makeQuotaPatch(86.0), "nodeadm", "op-5")
 	require.Equal(t, true, extraAdmin["sticky_only_active"], "Admin 85/75 override on Max 20x must set sticky_only_active at 86%")
+
+	// R2-F1: Legacy login Cell (subscription_type="max", no subscription_tier, no max_main_sessions, Concurrency=4):
+	// resolves to max_20x (93%/88%) -> NOT sticky at 91%, IS sticky at 93%.
+	extraLegacyMax4 := map[string]any{
+		"auth_mode":         "login",
+		"subscription_type": "max",
+	}
+	_ = mergeCellProjectionWithConcurrency(104, extraLegacyMax4, 4, makeQuotaPatch(91.0), "nodeadm", "op-6")
+	require.Nil(t, extraLegacyMax4["sticky_only_active"], "legacy max Concurrency=4 at 91% must NOT set sticky_only_active under 93% default")
+	_ = mergeCellProjectionWithConcurrency(104, extraLegacyMax4, 4, makeQuotaPatch(93.0), "nodeadm", "op-7")
+	require.Equal(t, true, extraLegacyMax4["sticky_only_active"], "legacy max Concurrency=4 at 93% must set sticky_only_active")
 }

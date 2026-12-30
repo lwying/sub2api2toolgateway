@@ -50,9 +50,9 @@ func TestCellBeginRechecksCooldownEvidence(t *testing.T) {
 				extra = `{"tool_gateway_mode":true,"node_schedulable":false,"node_reason":"draining_inflight"}`
 			}
 			mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
-				"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+				"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
 				"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
-			}).AddRow(1, service.StatusActive, true, false, nil, nil, nil, nil, "",
+			}).AddRow(1, 1, service.StatusActive, true, false, nil, nil, nil, nil, "",
 				[]byte(extra), nil, nil, tc.waiting, tc.confirmed))
 			if tc.allowed {
 				mock.ExpectQuery("SELECT user_id FROM tool_gateway_session_owners").
@@ -414,9 +414,9 @@ func TestQENT03_PostgresBeginPassesAccountIDForJitterSeedParity(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
-		"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+		"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
 		"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
-	}).AddRow(2, service.StatusActive, true, false, nil, nil, nil, nil, "",
+	}).AddRow(2, 2, service.StatusActive, true, false, nil, nil, nil, nil, "",
 		extraBytes, nil, nil, false, false))
 	mock.ExpectRollback()
 
@@ -466,9 +466,9 @@ func TestSQDT01_PostgresBeginStrictThresholdZeroPenetration(t *testing.T) {
 		mock.ExpectBegin()
 		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
-			"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
 			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
-		}).AddRow(2, service.StatusActive, true, false, nil, nil, nil, nil, "",
+		}).AddRow(2, 2, service.StatusActive, true, false, nil, nil, nil, nil, "",
 			extra96, nil, []byte("95"), true, true))
 		mock.ExpectRollback()
 
@@ -495,9 +495,9 @@ func TestSQDT01_PostgresBeginStrictThresholdZeroPenetration(t *testing.T) {
 		mock.ExpectBegin()
 		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
-			"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
 			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
-		}).AddRow(2, service.StatusActive, true, false, nil, nil, nil, nil, "",
+		}).AddRow(2, 2, service.StatusActive, true, false, nil, nil, nil, nil, "",
 			extra96, nil, []byte("95"), false, false))
 		mock.ExpectRollback()
 
@@ -541,9 +541,9 @@ func TestSQDT01_PostgresBeginStrictThresholdZeroPenetration(t *testing.T) {
 		mock.ExpectBegin()
 		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
-			"max", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
 			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
-		}).AddRow(2, service.StatusActive, true, false, nil, nil, ovUntil, nil, "",
+		}).AddRow(2, 2, service.StatusActive, true, false, nil, nil, ovUntil, nil, "",
 			extra50, nil, []byte("95"), true, true))
 		mock.ExpectQuery("SELECT user_id FROM tool_gateway_session_owners").
 			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(p.Key.User))
@@ -587,4 +587,92 @@ func TestCellPinStoreTenantWarmAffinityCells(t *testing.T) {
 		{AccountID: 102, HasActiveUserHold: false, LastSeenAt: t2, Rank: 1},
 	}, entries)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestTIST05_R2_F1_PostgresBeginLegacyMaxConcurrency4Admits91AndRejects93(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	resetsAt := now.Add(2 * time.Hour)
+	observedAt := now.Add(-time.Minute)
+
+	makeExtra := func(util float64) []byte {
+		b, err := json.Marshal(map[string]any{
+			"tool_gateway_mode": true,
+			"auth_mode":         "login",
+			"subscription_type": "max",
+			"max_scopes":        9,
+			"quota_snapshot": map[string]any{
+				"observed_at": observedAt.Format(time.RFC3339),
+				"windows": []any{
+					map[string]any{
+						"kind":        "five_hour",
+						"utilization": util,
+						"freshness":   "fresh",
+						"observed_at": observedAt.Format(time.RFC3339),
+						"resets_at":   resetsAt.Format(time.RFC3339),
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		return b
+	}
+
+	t.Run("admits_fresh_session_at_91pct_when_concurrency_4_infers_max_20x", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		p := service.CellPost{
+			Key:     service.CellSessionKey{Group: 1, User: 2, ID: "sess-pg-legacy-91"},
+			Account: 41,
+			Target:  sha256.Sum256([]byte("target-pg-legacy-91")),
+			Fence:   "fence-legacy-91",
+			Model:   "claude-sonnet-5-5",
+		}
+		session := sha256.Sum256([]byte(p.Key.ID))
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
+			"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+		}).AddRow(4, 4, service.StatusActive, true, false, nil, nil, nil, nil, "",
+			makeExtra(91.0), nil, nil, false, false))
+		mock.ExpectQuery("SELECT user_id FROM tool_gateway_session_owners").WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery("SELECT user_id,account_id,target_digest FROM tool_gateway_session_bindings").WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery("SELECT provisional FROM tool_gateway_run_holds").WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM tool_gateway_run_holds WHERE account_id=\\$1").
+			WithArgs(p.Account).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+		mock.ExpectExec("INSERT INTO tool_gateway_run_holds").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO tool_gateway_run_posts").
+			WithArgs(p.Fence, p.Account, session[:]).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		require.NoError(t, (&cellPinStore{db: db}).Begin(t.Context(), &p, false))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rejects_fresh_session_at_93pct_when_concurrency_4_infers_max_20x", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		p := service.CellPost{
+			Key:     service.CellSessionKey{Group: 1, User: 2, ID: "sess-pg-legacy-93"},
+			Account: 41,
+			Target:  sha256.Sum256([]byte("target-pg-legacy-93")),
+			Fence:   "fence-legacy-93",
+			Model:   "claude-sonnet-5-5",
+		}
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT LEAST").WillReturnRows(sqlmock.NewRows([]string{
+			"max", "concurrency", "status", "schedulable", "auto_pause_on_expired", "expires", "rate_limit",
+			"overload", "temp_unsched", "temp_unsched_reason", "extra", "model_mapping", "scheduling_threshold", "tool_wait", "confirmed",
+		}).AddRow(4, 4, service.StatusActive, true, false, nil, nil, nil, nil, "",
+			makeExtra(93.0), nil, nil, false, false))
+		mock.ExpectRollback()
+
+		require.ErrorIs(t, (&cellPinStore{db: db}).Begin(t.Context(), &p, false), service.ErrCellUnavailable)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

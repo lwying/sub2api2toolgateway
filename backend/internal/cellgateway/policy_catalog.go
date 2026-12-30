@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2263,20 +2264,34 @@ func iterQuotaWindows(quota map[string]any, fn func(map[string]any)) {
 	}
 }
 
-func (a *CellAccount) effectiveWeeklyModelFamily(requestedModel string) string {
-	trimmed := strings.TrimSpace(requestedModel)
-	if trimmed == "" {
-		return ""
+func extractModelWeeklyWindow(quota map[string]any, families []string, now time.Time) quotaWindowReading {
+	if len(families) == 0 {
+		return quotaWindowReading{}
 	}
-	if mapped, ok := a.ResolveMappedModelNormalized(trimmed); ok && strings.TrimSpace(mapped) != "" {
-		if fam := modelFamily(mapped); fam != "" {
-			return fam
+	var best quotaWindowReading
+	iterQuotaWindows(quota, func(w map[string]any) {
+		kind := strings.ToLower(strings.TrimSpace(stringFromAny(w["kind"])))
+		if kind != "model_weekly" {
+			return
 		}
-	}
-	return modelFamily(trimmed)
+		scope := strings.ToLower(strings.TrimSpace(stringFromAny(w["scope"])))
+		fam := modelWeeklyScopeFamily(scope)
+		if fam == "" || !slices.Contains(families, fam) {
+			return
+		}
+		r := parseQuotaWindowReading(w, now)
+		if !r.Found {
+			return
+		}
+		if !best.Found || r.Utilization > best.Utilization ||
+			(r.Utilization == best.Utilization && !r.ResetsAt.IsZero() && (best.ResetsAt.IsZero() || r.ResetsAt.Before(best.ResetsAt))) {
+			best = r
+		}
+	})
+	return best
 }
 
-func extractQuotaWindow(quota map[string]any, targetKind string, targetFamily string, now time.Time) quotaWindowReading {
+func extractQuotaWindow(quota map[string]any, targetKind string, now time.Time) quotaWindowReading {
 	var best quotaWindowReading
 	iterQuotaWindows(quota, func(w map[string]any) {
 		kind := strings.ToLower(strings.TrimSpace(stringFromAny(w["kind"])))
@@ -2284,11 +2299,7 @@ func extractQuotaWindow(quota map[string]any, targetKind string, targetFamily st
 			return
 		}
 		scope := strings.ToLower(strings.TrimSpace(stringFromAny(w["scope"])))
-		if targetKind == "model_weekly" {
-			if targetFamily == "" || modelWeeklyScopeFamily(scope) != targetFamily {
-				return
-			}
-		} else if scope != "" {
+		if scope != "" {
 			return
 		}
 		r := parseQuotaWindowReading(w, now)
@@ -2322,7 +2333,7 @@ func (a *CellAccount) FiveHourUtilization(now time.Time) float64 {
 	if !ok || quota == nil {
 		return 0.0
 	}
-	if r := extractQuotaWindow(quota, "five_hour", "", now); r.Found {
+	if r := extractQuotaWindow(quota, "five_hour", now); r.Found {
 		return r.Utilization
 	}
 	return 0.0
@@ -2337,27 +2348,27 @@ func (a *CellAccount) SevenDayUtilization(now time.Time) float64 {
 	if !ok || quota == nil {
 		return 0.0
 	}
-	if r := extractQuotaWindow(quota, "seven_day", "", now); r.Found {
+	if r := extractQuotaWindow(quota, "seven_day", now); r.Found {
 		return r.Utilization
 	}
 	return 0.0
 }
 
-// ModelWeeklyUtilization returns the synced model_weekly utilization percentage in [0.0, 100.0]
-// for requestedModel (honoring account-level ResolveMappedModelNormalized).
+// ModelWeeklyUtilization returns the governing model_weekly utilization percentage in [0.0, 100.0]
+// across both raw requestedModel and ResolveMappedModelNormalized target model families.
 func (a *CellAccount) ModelWeeklyUtilization(requestedModel string, now time.Time) float64 {
 	if a == nil || a.Extra == nil {
 		return 0.0
 	}
-	fam := a.effectiveWeeklyModelFamily(requestedModel)
-	if fam == "" {
+	families := a.requestedModelFamilies(requestedModel)
+	if len(families) == 0 {
 		return 0.0
 	}
 	quota, ok := a.Extra["quota_snapshot"].(map[string]any)
 	if !ok || quota == nil {
 		return 0.0
 	}
-	if r := extractQuotaWindow(quota, "model_weekly", fam, now); r.Found {
+	if r := extractModelWeeklyWindow(quota, families, now); r.Found {
 		return r.Utilization
 	}
 	return 0.0
@@ -2372,12 +2383,12 @@ func (a *CellAccount) computeBaseUtilization(requestedModel string, now time.Tim
 		return 0.0
 	}
 	u5h := 0.0
-	if r5h := extractQuotaWindow(quota, "five_hour", "", now); r5h.Found {
+	if r5h := extractQuotaWindow(quota, "five_hour", now); r5h.Found {
 		u5h = r5h.Utilization
 	}
-	governing := extractQuotaWindow(quota, "seven_day", "", now)
-	if fam := a.effectiveWeeklyModelFamily(requestedModel); fam != "" {
-		if rMW := extractQuotaWindow(quota, "model_weekly", fam, now); rMW.Found {
+	governing := extractQuotaWindow(quota, "seven_day", now)
+	if families := a.requestedModelFamilies(requestedModel); len(families) > 0 {
+		if rMW := extractModelWeeklyWindow(quota, families, now); rMW.Found {
 			if !governing.Found || rMW.Utilization > governing.Utilization ||
 				(rMW.Utilization == governing.Utilization && !rMW.ResetsAt.IsZero() && (governing.ResetsAt.IsZero() || rMW.ResetsAt.Before(governing.ResetsAt))) {
 				governing = rMW
@@ -2711,26 +2722,15 @@ func OrderCandidatesWithOptions(
 		}
 	}
 
-	if !hasLoginCandidate(ordered) {
-		for i := range ordered {
-			meta[ordered[i].ID] = CandidateOrderMeta{
-				SubscriptionTier: ordered[i].EffectiveSubscriptionTier(),
+	// Derive effectivePreferredIDs for env affinity ordering (falling back to warm entries of WarmAffinity when PreferredIDs is empty).
+	effectivePreferredIDs := opts.PreferredIDs
+	if len(effectivePreferredIDs) == 0 && len(opts.WarmAffinity) > 0 {
+		effectivePreferredIDs = make([]int64, 0, len(opts.WarmAffinity))
+		for _, e := range opts.WarmAffinity {
+			if e.AccountID > 0 && (e.HasActiveUserHold || (!e.LastSeenAt.IsZero() && !e.LastSeenAt.Before(warmCutoff))) {
+				effectivePreferredIDs = append(effectivePreferredIDs, e.AccountID)
 			}
 		}
-		// Preserve Priority bucketing while applying affinity within each env Priority tier.
-		for start := 0; start < len(ordered); {
-			prio := ordered[start].Priority
-			end := start + 1
-			for end < len(ordered) && ordered[end].Priority == prio {
-				end++
-			}
-			if end-start > 1 {
-				reordered := orderCandidatesWithAffinity(ordered[start:end], opts.PreferredIDs)
-				copy(ordered[start:end], reordered)
-			}
-			start = end
-		}
-		return ordered, meta
 	}
 
 	timeBucket := now.UTC().Unix() / 300
@@ -2750,6 +2750,49 @@ func OrderCandidatesWithOptions(
 		accountID           int64
 	}
 
+	compareLoginKeys := func(ka, kb loginSortKey) bool {
+		// 1. physicallyFull (false < true)
+		if ka.physicallyFull != kb.physicallyFull {
+			return !ka.physicallyFull
+		}
+		// 2. warmAffinityHonored (true < false, tiebreak by affinity Rank ASC)
+		if ka.warmAffinityHonored != kb.warmAffinityHonored {
+			return ka.warmAffinityHonored
+		}
+		if ka.warmAffinityHonored && ka.affinityRank != kb.affinityRank {
+			return ka.affinityRank < kb.affinityRank
+		}
+		// 3. pressureBucket ASC
+		if ka.pressureBucket != kb.pressureBucket {
+			return ka.pressureBucket < kb.pressureBucket
+		}
+		// 4. otherDistinctUsers == 0 soft exclusivity + ecosystemMatchRank (+ fewer other users)
+		if ka.otherUsersIdleRank != kb.otherUsersIdleRank {
+			return ka.otherUsersIdleRank < kb.otherUsersIdleRank
+		}
+		if ka.ecoRank != kb.ecoRank {
+			return ka.ecoRank < kb.ecoRank
+		}
+		if ka.otherDistinctUsers != kb.otherDistinctUsers {
+			return ka.otherDistinctUsers < kb.otherDistinctUsers
+		}
+		// 5. Tier preference rank
+		if ka.tierPrefRank != kb.tierPrefRank {
+			return ka.tierPrefRank < kb.tierPrefRank
+		}
+		// 6. Free main-session slot ratio (freeSlots / maxMain) DESC via exact cross-product
+		lhs := ka.freeSlots * kb.maxMain
+		rhs := kb.freeSlots * ka.maxMain
+		if lhs != rhs {
+			return lhs > rhs
+		}
+		// 7. Deterministic 5-minute time-bucket SHA-256 hash lexicographic ASC
+		if cmp := bytes.Compare(ka.slotHash[:], kb.slotHash[:]); cmp != 0 {
+			return cmp < 0
+		}
+		return ka.accountID < kb.accountID
+	}
+
 	for start := 0; start < len(ordered); {
 		prio := ordered[start].Priority
 		end := start + 1
@@ -2758,25 +2801,24 @@ func OrderCandidatesWithOptions(
 		}
 		tierSlice := ordered[start:end]
 
-		type loginPrep struct {
-			slotIdx        int
+		type tierCandidate struct {
 			acc            CellAccount
+			isLogin        bool
 			tier           string
 			act            ActivitySnapshot
 			maxMain        int
 			physicallyFull bool
 			baseUtil       float64
 			admissible     bool
+			loginKey       loginSortKey
 		}
-		preps := make([]loginPrep, 0, len(tierSlice))
+
+		cands := make([]tierCandidate, len(tierSlice))
+		nonFullAdmissibleLoginCount := 0
+		idleLowUtilLoginCount := 0
+
 		for idx := range tierSlice {
 			a := &tierSlice[idx]
-			if !isLoginCandidate(a) {
-				meta[a.ID] = CandidateOrderMeta{
-					SubscriptionTier: a.EffectiveSubscriptionTier(),
-				}
-				continue
-			}
 			var act ActivitySnapshot
 			if opts.Activity != nil {
 				act = opts.Activity[a.ID]
@@ -2789,56 +2831,60 @@ func OrderCandidatesWithOptions(
 			if act.ActiveHolds > totalHolds {
 				totalHolds = act.ActiveHolds
 			}
-			admissible := true
-			if opts.IsAdmissible != nil {
-				admissible = opts.IsAdmissible(a)
-			}
-			preps = append(preps, loginPrep{
-				slotIdx:        idx,
+			physFull := totalHolds >= maxMain
+			login := isLoginCandidate(a)
+			tier := a.EffectiveSubscriptionTier()
+
+			cand := tierCandidate{
 				acc:            *a,
-				tier:           a.EffectiveSubscriptionTier(),
+				isLogin:        login,
+				tier:           tier,
 				act:            act,
 				maxMain:        maxMain,
-				physicallyFull: totalHolds >= maxMain,
-				baseUtil:       a.computeBaseUtilization(opts.RequestedModel, now),
-				admissible:     admissible,
-			})
-		}
-
-		if len(preps) == 0 {
-			start = end
-			continue
-		}
-
-		// Precompute counts of admissible non-full and idle-low-util login candidates in this Priority tier.
-		nonFullAdmissibleCount := 0
-		idleLowUtilCount := 0
-		for i := range preps {
-			if preps[i].admissible && !preps[i].physicallyFull {
-				nonFullAdmissibleCount++
-				if preps[i].act.ActiveHolds == 0 && preps[i].baseUtil < 25.0 {
-					idleLowUtilCount++
+				physicallyFull: physFull,
+			}
+			if login {
+				admissible := true
+				if opts.IsAdmissible != nil {
+					admissible = opts.IsAdmissible(a)
+				}
+				cand.admissible = admissible
+				cand.baseUtil = a.computeBaseUtilization(opts.RequestedModel, now)
+				if admissible && !physFull {
+					nonFullAdmissibleLoginCount++
+					if act.ActiveHolds == 0 && cand.baseUtil < 25.0 {
+						idleLowUtilLoginCount++
+					}
+				}
+			} else {
+				meta[a.ID] = CandidateOrderMeta{
+					SubscriptionTier: tier,
+					PhysicallyFull:   physFull,
 				}
 			}
+			cands[idx] = cand
 		}
 
-		keys := make([]loginSortKey, len(preps))
-		for i := range preps {
-			p := &preps[i]
-			selfNonFull := p.admissible && !p.physicallyFull
-			selfIdleLow := selfNonFull && p.act.ActiveHolds == 0 && p.baseUtil < 25.0
-			hasOtherNonFull := nonFullAdmissibleCount > 1 || (nonFullAdmissibleCount == 1 && !selfNonFull)
-			poolHasIdleLowSibling := idleLowUtilCount > 1 || (idleLowUtilCount == 1 && !selfIdleLow)
+		// Build 3D sort keys and metadata for all login candidates in this Priority tier.
+		for i := range cands {
+			c := &cands[i]
+			if !c.isLogin {
+				continue
+			}
+			selfNonFull := c.admissible && !c.physicallyFull
+			selfIdleLow := selfNonFull && c.act.ActiveHolds == 0 && c.baseUtil < 25.0
+			hasOtherNonFull := nonFullAdmissibleLoginCount > 1 || (nonFullAdmissibleLoginCount == 1 && !selfNonFull)
+			poolHasIdleLowSibling := idleLowUtilLoginCount > 1 || (idleLowUtilLoginCount == 1 && !selfIdleLow)
 
 			warmHonored := false
 			affRank := 0
-			if entry, isWarm := warmByID[p.acc.ID]; isWarm {
+			if entry, isWarm := warmByID[c.acc.ID]; isWarm {
 				if shouldHonorWarmAffinity(
-					p.tier,
+					c.tier,
 					intensity,
-					p.physicallyFull,
-					p.act.ActiveHolds,
-					p.baseUtil,
+					c.physicallyFull,
+					c.act.ActiveHolds,
+					c.baseUtil,
 					poolHasIdleLowSibling,
 					hasOtherNonFull,
 				) {
@@ -2847,13 +2893,13 @@ func OrderCandidatesWithOptions(
 				}
 			}
 
-			inFlightPenalty := float64(p.act.ActiveHolds) * holdDeltaForTier(p.tier)
-			bias := tierMatchBias(intensity, p.tier)
-			effectivePressure := math.Max(0.0, p.baseUtil+inFlightPenalty+bias)
+			inFlightPenalty := float64(c.act.ActiveHolds) * holdDeltaForTier(c.tier)
+			bias := tierMatchBias(intensity, c.tier)
+			effectivePressure := math.Max(0.0, c.baseUtil+inFlightPenalty+bias)
 			pressureBucket := int(math.Floor(effectivePressure / 5.0))
 
-			otherUsers := p.act.Recent2hDistinctUsers
-			if recentSelf2h[p.acc.ID] {
+			otherUsers := c.act.Recent2hDistinctUsers
+			if recentSelf2h[c.acc.ID] {
 				otherUsers--
 			}
 			if otherUsers < 0 {
@@ -2867,90 +2913,89 @@ func OrderCandidatesWithOptions(
 			var cellEco RecentEcosystem
 			var hasEco bool
 			if opts.EcoLookup != nil {
-				cellEco, hasEco = opts.EcoLookup(p.acc.ID)
+				cellEco, hasEco = opts.EcoLookup(c.acc.ID)
 			}
 
-			freeSlots := p.maxMain - p.act.ActiveHolds
+			freeSlots := c.maxMain - c.act.ActiveHolds
 			if freeSlots < 0 {
 				freeSlots = 0
 			}
 
-			slotHash := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d", opts.UserID, timeBucket, p.acc.ID)))
+			slotHash := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d", opts.UserID, timeBucket, c.acc.ID)))
 
-			keys[i] = loginSortKey{
-				physicallyFull:      p.physicallyFull,
+			c.loginKey = loginSortKey{
+				physicallyFull:      c.physicallyFull,
 				warmAffinityHonored: warmHonored,
 				affinityRank:        affRank,
 				pressureBucket:      pressureBucket,
 				otherUsersIdleRank:  otherUsersIdleRank,
 				ecoRank:             ecosystemMatchRank(opts.ReqEco, cellEco, hasEco),
 				otherDistinctUsers:  otherUsers,
-				tierPrefRank:        tierPreferenceRank(intensity, p.tier),
+				tierPrefRank:        tierPreferenceRank(intensity, c.tier),
 				freeSlots:           freeSlots,
-				maxMain:             p.maxMain,
+				maxMain:             c.maxMain,
 				slotHash:            slotHash,
-				accountID:           p.acc.ID,
+				accountID:           c.acc.ID,
 			}
-			meta[p.acc.ID] = CandidateOrderMeta{
-				SubscriptionTier:    p.tier,
+			meta[c.acc.ID] = CandidateOrderMeta{
+				SubscriptionTier:    c.tier,
 				PressureBucket:      pressureBucket,
 				WarmAffinityHonored: warmHonored,
-				PhysicallyFull:      p.physicallyFull,
+				PhysicallyFull:      c.physicallyFull,
 			}
 		}
 
-		if len(preps) > 1 {
-			orderIdx := make([]int, len(preps))
-			for i := range orderIdx {
-				orderIdx[i] = i
+		// Partition strictly by physicallyFull (open < full) across ALL candidates (env + login),
+		// then within each partition apply env affinity ordering to env slots and 3D ordering to login slots.
+		orderPartition := func(part []tierCandidate) []CellAccount {
+			if len(part) == 0 {
+				return nil
 			}
-			sort.SliceStable(orderIdx, func(i, j int) bool {
-				ka, kb := keys[orderIdx[i]], keys[orderIdx[j]]
-				// 1. physicallyFull (false < true)
-				if ka.physicallyFull != kb.physicallyFull {
-					return !ka.physicallyFull
+			out := make([]CellAccount, len(part))
+			envSlots := make([]int, 0, len(part))
+			envAccs := make([]CellAccount, 0, len(part))
+			loginSlots := make([]int, 0, len(part))
+			loginIdx := make([]int, 0, len(part))
+			for i := range part {
+				out[i] = part[i].acc
+				if part[i].isLogin {
+					loginSlots = append(loginSlots, i)
+					loginIdx = append(loginIdx, i)
+				} else {
+					envSlots = append(envSlots, i)
+					envAccs = append(envAccs, part[i].acc)
 				}
-				// 2. warmAffinityHonored (true < false, tiebreak by affinity Rank ASC)
-				if ka.warmAffinityHonored != kb.warmAffinityHonored {
-					return ka.warmAffinityHonored
+			}
+			if len(envAccs) > 1 {
+				reorderedEnv := orderCandidatesWithAffinity(envAccs, effectivePreferredIDs)
+				for pos, slot := range envSlots {
+					out[slot] = reorderedEnv[pos]
 				}
-				if ka.warmAffinityHonored && ka.affinityRank != kb.affinityRank {
-					return ka.affinityRank < kb.affinityRank
+			}
+			if len(loginIdx) > 1 {
+				sort.SliceStable(loginIdx, func(i, j int) bool {
+					return compareLoginKeys(part[loginIdx[i]].loginKey, part[loginIdx[j]].loginKey)
+				})
+				for pos, slot := range loginSlots {
+					out[slot] = part[loginIdx[pos]].acc
 				}
-				// 3. pressureBucket ASC
-				if ka.pressureBucket != kb.pressureBucket {
-					return ka.pressureBucket < kb.pressureBucket
-				}
-				// 4. otherDistinctUsers == 0 soft exclusivity + ecosystemMatchRank (+ fewer other users)
-				if ka.otherUsersIdleRank != kb.otherUsersIdleRank {
-					return ka.otherUsersIdleRank < kb.otherUsersIdleRank
-				}
-				if ka.ecoRank != kb.ecoRank {
-					return ka.ecoRank < kb.ecoRank
-				}
-				if ka.otherDistinctUsers != kb.otherDistinctUsers {
-					return ka.otherDistinctUsers < kb.otherDistinctUsers
-				}
-				// 5. Tier preference rank
-				if ka.tierPrefRank != kb.tierPrefRank {
-					return ka.tierPrefRank < kb.tierPrefRank
-				}
-				// 6. Free main-session slot ratio (freeSlots / maxMain) DESC via exact cross-product
-				lhs := ka.freeSlots * kb.maxMain
-				rhs := kb.freeSlots * ka.maxMain
-				if lhs != rhs {
-					return lhs > rhs
-				}
-				// 7. Deterministic 5-minute time-bucket SHA-256 hash lexicographic ASC
-				if cmp := bytes.Compare(ka.slotHash[:], kb.slotHash[:]); cmp != 0 {
-					return cmp < 0
-				}
-				return ka.accountID < kb.accountID
-			})
-			for pos, idx := range orderIdx {
-				tierSlice[preps[pos].slotIdx] = preps[idx].acc
+			}
+			return out
+		}
+
+		openPart := make([]tierCandidate, 0, len(cands))
+		fullPart := make([]tierCandidate, 0, len(cands))
+		for i := range cands {
+			if cands[i].physicallyFull {
+				fullPart = append(fullPart, cands[i])
+			} else {
+				openPart = append(openPart, cands[i])
 			}
 		}
+		openOrdered := orderPartition(openPart)
+		fullOrdered := orderPartition(fullPart)
+		copy(tierSlice[:len(openOrdered)], openOrdered)
+		copy(tierSlice[len(openOrdered):], fullOrdered)
 
 		start = end
 	}

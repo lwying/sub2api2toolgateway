@@ -89,10 +89,10 @@ func DefaultStickyPolicyForTier(tier string) StickyPolicy {
 	}
 }
 
-// DefaultStickyPolicyForExtra returns the tier-aware unoverridden default Sticky-only policy
-// strictly for login Cells (auth_mode == "login"); env and unset auth_mode Cells always use
-// the baseline 85% / 75% policy.
-func DefaultStickyPolicyForExtra(extra map[string]any) StickyPolicy {
+// DefaultStickyPolicyForAccount returns the tier-aware unoverridden default Sticky-only policy
+// strictly for login Cells (auth_mode == "login"), using maxMainFallback (e.g. Account.Concurrency)
+// when extra["max_main_sessions"] is unset. Env and unset auth_mode Cells always use 85% / 75%.
+func DefaultStickyPolicyForAccount(extra map[string]any, maxMainFallback int) StickyPolicy {
 	if len(extra) == 0 {
 		return DefaultStickyPolicy()
 	}
@@ -100,7 +100,14 @@ func DefaultStickyPolicyForExtra(extra map[string]any) StickyPolicy {
 	if !strings.EqualFold(strings.TrimSpace(authMode), "login") {
 		return DefaultStickyPolicy()
 	}
-	return DefaultStickyPolicyForTier(ResolveCellSubscriptionTier(extra, 0))
+	return DefaultStickyPolicyForTier(ResolveCellSubscriptionTier(extra, maxMainFallback))
+}
+
+// DefaultStickyPolicyForExtra returns the tier-aware unoverridden default Sticky-only policy
+// strictly for login Cells (auth_mode == "login") with 0 maxMainFallback; env and unset
+// auth_mode Cells always use the baseline 85% / 75% policy.
+func DefaultStickyPolicyForExtra(extra map[string]any) StickyPolicy {
+	return DefaultStickyPolicyForAccount(extra, 0)
 }
 
 func defaultStickyExitForEnter(enter float64) float64 {
@@ -114,13 +121,17 @@ func defaultStickyExitForEnter(enter float64) float64 {
 }
 
 func applyStickyEnter(policy StickyPolicy, enter float64) StickyPolicy {
+	return applyExplicitStickyEnter(policy, enter, true)
+}
+
+func applyExplicitStickyEnter(policy StickyPolicy, enter float64, exitIsExplicit bool) StickyPolicy {
 	prevEnter := policy.EnterPercent
 	policy.EnterPercent = enter
 	if enter == 0 {
 		policy.ExitPercent = 0
 		return policy
 	}
-	if prevEnter == 0 || !isValidStickyExit(policy.ExitPercent, enter) {
+	if !exitIsExplicit || prevEnter == 0 || !isValidStickyExit(policy.ExitPercent, enter) {
 		policy.ExitPercent = defaultStickyExitForEnter(enter)
 	}
 	return policy
@@ -349,7 +360,7 @@ func HasAdminStickyOverride(extra map[string]any) bool {
 	return strings.TrimSpace(src) == StickyOverrideSourceAdmin
 }
 
-func resolveNodeStickyValues(extra map[string]any) (enter float64, hasEnter bool, exit float64, hasExit bool) {
+func resolveNodeStickyValues(extra map[string]any, maxMainFallback int) (enter float64, hasEnter bool, exit float64, hasExit bool) {
 	if v, ok := ExtraFloat(extra, NodeStickyEnterExtraKey); ok && isValidPhysicalStickyEnter(v) {
 		enter, hasEnter = v, true
 	} else if !HasAdminStickyOverride(extra) {
@@ -358,7 +369,7 @@ func resolveNodeStickyValues(extra map[string]any) (enter float64, hasEnter bool
 		}
 	}
 
-	effEnterForExit := DefaultStickyPolicyForExtra(extra).EnterPercent
+	effEnterForExit := DefaultStickyPolicyForAccount(extra, maxMainFallback).EnterPercent
 	if hasEnter {
 		effEnterForExit = enter
 	}
@@ -372,12 +383,12 @@ func resolveNodeStickyValues(extra map[string]any) (enter float64, hasEnter bool
 	return enter, hasEnter, exit, hasExit
 }
 
-func applyAdminStickyOverride(policy StickyPolicy, extra map[string]any) StickyPolicy {
+func applyAdminStickyOverride(policy StickyPolicy, extra map[string]any, exitIsExplicit bool) StickyPolicy {
 	if !HasAdminStickyOverride(extra) {
 		return policy
 	}
 	if enter, ok := ExtraFloat(extra, AdminStickyEnterExtraKey, LegacyAdminStickyEnterExtraKey); ok && isValidPhysicalStickyEnter(enter) {
-		policy = applyStickyEnter(policy, enter)
+		policy = applyExplicitStickyEnter(policy, enter, exitIsExplicit)
 	}
 	if exit, ok := ExtraFloat(extra, AdminStickyExitExtraKey, LegacyAdminStickyExitExtraKey); ok && isValidStickyExit(exit, policy.EnterPercent) {
 		policy.ExitPercent = exit
@@ -385,61 +396,83 @@ func applyAdminStickyOverride(policy StickyPolicy, extra map[string]any) StickyP
 	return policy
 }
 
-// ResolvePhysicalNodeStickyPolicy resolves the physical Cell's own baseline threshold
-// (node_sticky_only_* or legacy unstamped sticky_only_* > tier-aware login default > 85/75),
-// ignoring admin and group overrides.
-func ResolvePhysicalNodeStickyPolicy(extra map[string]any) StickyPolicy {
-	policy := DefaultStickyPolicyForExtra(extra)
-	enter, hasEnter, exit, hasExit := resolveNodeStickyValues(extra)
+func resolvePhysicalNodeStickyPolicyState(extra map[string]any, maxMainFallback int) (StickyPolicy, bool) {
+	policy := DefaultStickyPolicyForAccount(extra, maxMainFallback)
+	exitIsExplicit := false
+	enter, hasEnter, exit, hasExit := resolveNodeStickyValues(extra, maxMainFallback)
 	if hasEnter {
-		policy = applyStickyEnter(policy, enter)
+		policy = applyExplicitStickyEnter(policy, enter, false)
 	}
 	if hasExit && isValidStickyExit(exit, policy.EnterPercent) {
 		policy.ExitPercent = exit
+		exitIsExplicit = true
 	}
+	return policy, exitIsExplicit
+}
+
+// ResolvePhysicalNodeStickyPolicyWithConcurrency resolves the physical Cell's own baseline threshold
+// (node_sticky_only_* or legacy unstamped sticky_only_* > tier-aware login default > 85/75),
+// using maxMainFallback (e.g. Account.Concurrency) for legacy subscription_type="max" tier inference.
+func ResolvePhysicalNodeStickyPolicyWithConcurrency(extra map[string]any, maxMainFallback int) StickyPolicy {
+	policy, _ := resolvePhysicalNodeStickyPolicyState(extra, maxMainFallback)
 	return policy
 }
 
-// PhysicalCellStickyFloorEnter returns the physical Cell's local Sticky-only floor enter threshold
-// (node_sticky_only_enter_percent, or tier-aware login default; 0 for env Cells without node threshold).
-func PhysicalCellStickyFloorEnter(extra map[string]any) float64 {
-	if enter, hasEnter, _, _ := resolveNodeStickyValues(extra); hasEnter {
+// ResolvePhysicalNodeStickyPolicy resolves the physical Cell's own baseline threshold
+// with 0 maxMainFallback, ignoring admin and group overrides.
+func ResolvePhysicalNodeStickyPolicy(extra map[string]any) StickyPolicy {
+	return ResolvePhysicalNodeStickyPolicyWithConcurrency(extra, 0)
+}
+
+// PhysicalCellStickyFloorEnterWithConcurrency returns the physical Cell's local Sticky-only floor
+// enter threshold using maxMainFallback for legacy tier inference (0 for env Cells without node threshold).
+func PhysicalCellStickyFloorEnterWithConcurrency(extra map[string]any, maxMainFallback int) float64 {
+	if enter, hasEnter, _, _ := resolveNodeStickyValues(extra, maxMainFallback); hasEnter {
 		return enter
 	}
 	authMode, _ := extra["auth_mode"].(string)
 	if strings.EqualFold(strings.TrimSpace(authMode), "env") {
 		return 0
 	}
-	return DefaultStickyPolicyForExtra(extra).EnterPercent
+	return DefaultStickyPolicyForAccount(extra, maxMainFallback).EnterPercent
+}
+
+// PhysicalCellStickyFloorEnter returns the physical Cell's local Sticky-only floor enter threshold
+// (node_sticky_only_enter_percent, or tier-aware login default; 0 for env Cells without node threshold).
+func PhysicalCellStickyFloorEnter(extra map[string]any) float64 {
+	return PhysicalCellStickyFloorEnterWithConcurrency(extra, 0)
+}
+
+// ResolveIntrinsicStickyPolicyWithConcurrency implements Query 1 (Intrinsic Cell Lifecycle Projection)
+// with maxMainFallback for legacy tier inference.
+func ResolveIntrinsicStickyPolicyWithConcurrency(extra map[string]any, maxMainFallback int) StickyPolicy {
+	policy, exitIsExplicit := resolvePhysicalNodeStickyPolicyState(extra, maxMainFallback)
+	return applyAdminStickyOverride(policy, extra, exitIsExplicit)
 }
 
 // ResolveIntrinsicStickyPolicy implements Query 1 (Intrinsic Cell Lifecycle Projection):
 // precedence: admin override > node_sticky_only_* (or legacy unstamped sticky_only_*) > default 85/75.
 func ResolveIntrinsicStickyPolicy(extra map[string]any) StickyPolicy {
-	policy := ResolvePhysicalNodeStickyPolicy(extra)
-	return applyAdminStickyOverride(policy, extra)
+	return ResolveIntrinsicStickyPolicyWithConcurrency(extra, 0)
 }
 
-// ResolveTrafficGroupStickyPolicy implements Query 2 (Traffic-Group New-Session Admission):
-// precedence: admin override > group StickyPolicy > node_sticky_only_* > default 85/75,
-// clamped to the physical Cell floor:
-//
-//	if nodeEnter > 0: effectiveEnter = min(resolvedEnter, nodeEnter)
-//	effectiveExit = min(resolvedExit, effectiveEnter - 1)
-func ResolveTrafficGroupStickyPolicy(extra map[string]any, groupPolicy *StickyPolicy) StickyPolicy {
-	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
+// ResolveTrafficGroupStickyPolicyWithConcurrency implements Query 2 (Traffic-Group New-Session Admission)
+// with maxMainFallback for legacy tier inference and physical Cell floor clamping.
+func ResolveTrafficGroupStickyPolicyWithConcurrency(extra map[string]any, maxMainFallback int, groupPolicy *StickyPolicy) StickyPolicy {
+	physPolicy, exitIsExplicit := resolvePhysicalNodeStickyPolicyState(extra, maxMainFallback)
 	policy := physPolicy
 	if groupPolicy != nil {
 		if isValidGroupStickyEnter(groupPolicy.EnterPercent) {
-			policy = applyStickyEnter(policy, groupPolicy.EnterPercent)
+			policy = applyExplicitStickyEnter(policy, groupPolicy.EnterPercent, exitIsExplicit)
 		}
 		if isValidStickyExit(groupPolicy.ExitPercent, policy.EnterPercent) {
 			policy.ExitPercent = groupPolicy.ExitPercent
+			exitIsExplicit = true
 		}
 	}
-	policy = applyAdminStickyOverride(policy, extra)
+	policy = applyAdminStickyOverride(policy, extra, exitIsExplicit)
 
-	nodeEnter := PhysicalCellStickyFloorEnter(extra)
+	nodeEnter := PhysicalCellStickyFloorEnterWithConcurrency(extra, maxMainFallback)
 	if nodeEnter > 0 {
 		if policy.EnterPercent <= 0 {
 			policy = physPolicy
@@ -456,6 +489,16 @@ func ResolveTrafficGroupStickyPolicy(extra map[string]any, groupPolicy *StickyPo
 		policy.ExitPercent = policy.EnterPercent - 1
 	}
 	return policy
+}
+
+// ResolveTrafficGroupStickyPolicy implements Query 2 (Traffic-Group New-Session Admission):
+// precedence: admin override > group StickyPolicy > node_sticky_only_* > default 85/75,
+// clamped to the physical Cell floor:
+//
+//	if nodeEnter > 0: effectiveEnter = min(resolvedEnter, nodeEnter)
+//	effectiveExit = min(resolvedExit, effectiveEnter - 1)
+func ResolveTrafficGroupStickyPolicy(extra map[string]any, groupPolicy *StickyPolicy) StickyPolicy {
+	return ResolveTrafficGroupStickyPolicyWithConcurrency(extra, 0, groupPolicy)
 }
 
 // StickySeed derives the deterministic per-Cell reset jitter seed.
@@ -827,12 +870,13 @@ func stringFromAny(v any) string {
 	return s
 }
 
-// EvaluateIntrinsicStickyOnly evaluates Query 1 (Intrinsic Cell Lifecycle Projection).
-func EvaluateIntrinsicStickyOnly(accountID int64, extra map[string]any, now time.Time) bool {
+// EvaluateIntrinsicStickyOnlyWithConcurrency evaluates Query 1 (Intrinsic Cell Lifecycle Projection)
+// with maxMainFallback for legacy tier inference.
+func EvaluateIntrinsicStickyOnlyWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time) bool {
 	if len(extra) == 0 {
 		return false
 	}
-	policy := ResolveIntrinsicStickyPolicy(extra)
+	policy := ResolveIntrinsicStickyPolicyWithConcurrency(extra, maxMainFallback)
 	if policy.EnterPercent <= 0 {
 		return false
 	}
@@ -841,14 +885,18 @@ func EvaluateIntrinsicStickyOnly(accountID int64, extra map[string]any, now time
 	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, policy, wasSticky)
 }
 
-// HasFreshPhysicalUpstreamStickyVeto reports whether the physical Cell currently holds a
-// same-generation fresh upstream_health.sticky_only == true veto that has not expired past
-// resets_at + jitter or been superseded by a newer low-utilization quota_snapshot.
-func HasFreshPhysicalUpstreamStickyVeto(accountID int64, extra map[string]any, now time.Time) bool {
+// EvaluateIntrinsicStickyOnly evaluates Query 1 (Intrinsic Cell Lifecycle Projection).
+func EvaluateIntrinsicStickyOnly(accountID int64, extra map[string]any, now time.Time) bool {
+	return EvaluateIntrinsicStickyOnlyWithConcurrency(accountID, extra, 0, now)
+}
+
+// HasFreshPhysicalUpstreamStickyVetoWithConcurrency reports whether the physical Cell currently
+// holds a same-generation fresh upstream_health.sticky_only == true veto with maxMainFallback.
+func HasFreshPhysicalUpstreamStickyVetoWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time) bool {
 	if len(extra) == 0 {
 		return false
 	}
-	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
+	physPolicy := ResolvePhysicalNodeStickyPolicyWithConcurrency(extra, maxMainFallback)
 	if physPolicy.EnterPercent <= 0 {
 		return false
 	}
@@ -872,24 +920,36 @@ func HasFreshPhysicalUpstreamStickyVeto(accountID int64, extra map[string]any, n
 	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, physPolicy, true)
 }
 
+// HasFreshPhysicalUpstreamStickyVeto reports whether the physical Cell currently holds a
+// same-generation fresh upstream_health.sticky_only == true veto that has not expired past
+// resets_at + jitter or been superseded by a newer low-utilization quota_snapshot.
+func HasFreshPhysicalUpstreamStickyVeto(accountID int64, extra map[string]any, now time.Time) bool {
+	return HasFreshPhysicalUpstreamStickyVetoWithConcurrency(accountID, extra, 0, now)
+}
+
+// EvaluateTrafficGroupStickyOnlyWithConcurrency evaluates Query 2 (Traffic-Group New-Session Admission)
+// with maxMainFallback for legacy tier inference.
+func EvaluateTrafficGroupStickyOnlyWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) bool {
+	if len(extra) == 0 {
+		return false
+	}
+	if HasFreshPhysicalUpstreamStickyVetoWithConcurrency(accountID, extra, maxMainFallback, now) {
+		return true
+	}
+	policy := ResolveTrafficGroupStickyPolicyWithConcurrency(extra, maxMainFallback, groupPolicy)
+	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, policy, wasGroupSticky)
+}
+
 // EvaluateTrafficGroupStickyOnly evaluates Query 2 (Traffic-Group New-Session Admission),
 // combining the group's clamped StickyPolicy + Redis tg_sticky:<acc>:<grp> latch state
 // with the physical Cell's fresh upstream_health.sticky_only == true unconditional veto.
 func EvaluateTrafficGroupStickyOnly(accountID int64, extra map[string]any, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) bool {
-	if len(extra) == 0 {
-		return false
-	}
-	if HasFreshPhysicalUpstreamStickyVeto(accountID, extra, now) {
-		return true
-	}
-	policy := ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
-	return EvaluateStickyWindows(extra, StickySeed(accountID, extra), now, policy, wasGroupSticky)
+	return EvaluateTrafficGroupStickyOnlyWithConcurrency(accountID, extra, 0, now, groupPolicy, wasGroupSticky)
 }
 
-// StickyOnlyRetryUntil computes a strictly positive recovery deadline (> now) for a
-// Sticky-only new-subagent rejection from active five_hour/seven_day windows (including
-// [resets_at, resets_at+jitter) holds), falling back to defaultSchedulingThresholdCooldown.
-func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) time.Time {
+// StickyOnlyRetryUntilWithConcurrency computes a strictly positive recovery deadline (> now)
+// for a Sticky-only new-subagent rejection with maxMainFallback for legacy tier inference.
+func StickyOnlyRetryUntilWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) time.Time {
 	fallback := now.Add(defaultSchedulingThresholdCooldown)
 	if len(extra) == 0 {
 		return fallback
@@ -900,8 +960,8 @@ func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, 
 		return fallback
 	}
 
-	policy := ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
-	physPolicy := ResolvePhysicalNodeStickyPolicy(extra)
+	policy := ResolveTrafficGroupStickyPolicyWithConcurrency(extra, maxMainFallback, groupPolicy)
+	physPolicy := ResolvePhysicalNodeStickyPolicyWithConcurrency(extra, maxMainFallback)
 	effectiveEnter := policy.EnterPercent
 	effectiveExit := policy.ExitPercent
 	if physPolicy.EnterPercent > 0 && (effectiveEnter <= 0 || physPolicy.EnterPercent < effectiveEnter) {
@@ -913,7 +973,7 @@ func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, 
 	if effectiveEnter <= 0 {
 		return fallback
 	}
-	wasSticky := wasGroupSticky || HasFreshPhysicalUpstreamStickyVeto(accountID, extra, now)
+	wasSticky := wasGroupSticky || HasFreshPhysicalUpstreamStickyVetoWithConcurrency(accountID, extra, maxMainFallback, now)
 	jitter := StickyResetJitter(StickySeed(accountID, extra))
 
 	var triggeringUntil time.Time
@@ -991,19 +1051,32 @@ func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, 
 	return fallback
 }
 
-// ComputeGroupStickyLatchState evaluates ONLY the per-(account, group) hysteresis latch
-// transition (to be persisted at tg_sticky:<acc>:<grp>) during quota sync.
-func ComputeGroupStickyLatchState(accountID int64, extra map[string]any, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) (latched bool, ttl time.Duration) {
+// StickyOnlyRetryUntil computes a strictly positive recovery deadline (> now) for a
+// Sticky-only new-subagent rejection from active five_hour/seven_day windows (including
+// [resets_at, resets_at+jitter) holds), falling back to defaultSchedulingThresholdCooldown.
+func StickyOnlyRetryUntil(accountID int64, extra map[string]any, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) time.Time {
+	return StickyOnlyRetryUntilWithConcurrency(accountID, extra, 0, now, groupPolicy, wasGroupSticky)
+}
+
+// ComputeGroupStickyLatchStateWithConcurrency evaluates ONLY the per-(account, group) hysteresis latch
+// transition (to be persisted at tg_sticky:<acc>:<grp>) with maxMainFallback for legacy tier inference.
+func ComputeGroupStickyLatchStateWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) (latched bool, ttl time.Duration) {
 	if len(extra) == 0 {
 		return false, StickyLatchMinTTL
 	}
-	policy := ResolveTrafficGroupStickyPolicy(extra, groupPolicy)
+	policy := ResolveTrafficGroupStickyPolicyWithConcurrency(extra, maxMainFallback, groupPolicy)
 	seed := StickySeed(accountID, extra)
 	latched = EvaluateStickyWindows(extra, seed, now, policy, wasGroupSticky)
-	if !latched && HasFreshPhysicalUpstreamStickyVeto(accountID, extra, now) {
+	if !latched && HasFreshPhysicalUpstreamStickyVetoWithConcurrency(accountID, extra, maxMainFallback, now) {
 		latched = true
 	}
 	return latched, StickyLatchTTL(extra, seed, now)
+}
+
+// ComputeGroupStickyLatchState evaluates ONLY the per-(account, group) hysteresis latch
+// transition (to be persisted at tg_sticky:<acc>:<grp>) during quota sync.
+func ComputeGroupStickyLatchState(accountID int64, extra map[string]any, now time.Time, groupPolicy *StickyPolicy, wasGroupSticky bool) (latched bool, ttl time.Duration) {
+	return ComputeGroupStickyLatchStateWithConcurrency(accountID, extra, 0, now, groupPolicy, wasGroupSticky)
 }
 
 // StickyLatchKey returns the canonical Redis key tg_sticky:<acc>:<grp>.
@@ -1313,9 +1386,10 @@ func appendLifecycleToken(state, token string) (string, bool) {
 	return state + "+" + token, true
 }
 
-// LifecycleState evaluates Query 1 intrinsic Cell lifecycle state and reason.
-func LifecycleState(accountID int64, extra map[string]any, now time.Time) (state, reason string) {
-	state, reason = StateAndReason(accountID, extra, now)
+// LifecycleStateWithConcurrency evaluates Query 1 intrinsic Cell lifecycle state and reason
+// with maxMainFallback for legacy tier inference.
+func LifecycleStateWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time) (state, reason string) {
+	state, reason = StateAndReasonWithConcurrency(accountID, extra, maxMainFallback, now)
 	health, _ := extra["upstream_health"].(map[string]any)
 	if value, _ := health["state"].(string); value == "action_required" {
 		state, _ = appendLifecycleToken(state, value)
@@ -1329,7 +1403,7 @@ func LifecycleState(accountID int64, extra map[string]any, now time.Time) (state
 			reason = SafeCode(NodeReason(extra))
 		}
 	}
-	if EvaluateIntrinsicStickyOnly(accountID, extra, now) {
+	if EvaluateIntrinsicStickyOnlyWithConcurrency(accountID, extra, maxMainFallback, now) {
 		state, _ = appendLifecycleToken(state, "sticky_only")
 	}
 	models, _ := health["model_cooldowns"].(map[string]any)
@@ -1351,8 +1425,14 @@ func LifecycleState(accountID int64, extra map[string]any, now time.Time) (state
 	return state, reason
 }
 
-// StateAndReason evaluates Query 1 primary Cell state and reason.
-func StateAndReason(accountID int64, extra map[string]any, now time.Time) (string, string) {
+// LifecycleState evaluates Query 1 intrinsic Cell lifecycle state and reason.
+func LifecycleState(accountID int64, extra map[string]any, now time.Time) (state, reason string) {
+	return LifecycleStateWithConcurrency(accountID, extra, 0, now)
+}
+
+// StateAndReasonWithConcurrency evaluates Query 1 primary Cell state and reason
+// with maxMainFallback for legacy tier inference.
+func StateAndReasonWithConcurrency(accountID int64, extra map[string]any, maxMainFallback int, now time.Time) (string, string) {
 	if ExtraBool(extra, "route_auth_failed") {
 		return "route_auth_failed", "cell_key"
 	}
@@ -1376,10 +1456,15 @@ func StateAndReason(accountID int64, extra map[string]any, now time.Time) (strin
 		return "cooldown", SafeCode(reason)
 	case !NodeSchedulable(extra):
 		return "node_unschedulable", SafeCode(NodeReason(extra))
-	case EvaluateIntrinsicStickyOnly(accountID, extra, now):
+	case EvaluateIntrinsicStickyOnlyWithConcurrency(accountID, extra, maxMainFallback, now):
 		return "sticky_only", "sticky_only"
 	}
 	return "available", ""
+}
+
+// StateAndReason evaluates Query 1 primary Cell state and reason.
+func StateAndReason(accountID int64, extra map[string]any, now time.Time) (string, string) {
+	return StateAndReasonWithConcurrency(accountID, extra, 0, now)
 }
 
 // NodeSchedulable reports whether node_schedulable is unset or true.

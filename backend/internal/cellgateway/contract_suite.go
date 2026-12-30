@@ -958,5 +958,108 @@ func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) Cell
 		if len(snapB.WarmAffinity) != 1 || snapB.WarmAffinity[0].AccountID != max20ID || !snapB.WarmAffinity[0].HasActiveUserHold || snapB.WarmAffinity[0].LastSeenAt.IsZero() || snapB.WarmAffinity[0].Rank != 0 {
 			t.Fatalf("expected userB WarmAffinity=[{AccountID:%d, HasActiveUserHold:true, non-zero LastSeenAt, Rank:0}], got %+v", max20ID, snapB.WarmAffinity)
 		}
+
+		// 4. R2-F1 dual-ledger parity: legacy login Cell (subscription_type="max", no subscription_tier,
+		// MaxMainSessions=0 so extra["max_main_sessions"] is unset, Concurrency=4 -> effective max_20x 93%/88%).
+		legacySubType := "max"
+		legacyRec, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			Cells: []NodeSyncCellInput{{
+				CellID:           "cell-legacy-max4",
+				Name:             nodeID + "/cell-legacy-max4",
+				APIKey:           "agw_tist05_legacymax4_" + NewFenceUUID()[:8],
+				Revision:         1,
+				Concurrency:      4,
+				MaxScopes:        4,
+				MaxMainSessions:  0,
+				AuthMode:         &authLogin,
+				SubscriptionType: &legacySubType,
+				NodeSchedulable:  &ready,
+				FreshEmptyVolume: true,
+				QuotaSnapshot: map[string]any{
+					"observed_at": obs,
+					"windows": []any{
+						map[string]any{"kind": "five_hour", "utilization": 91.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+					},
+				},
+			}},
+		}, h.Cipher)
+		if err != nil {
+			t.Fatalf("SyncNodeBatch legacy max4 failed: %v", err)
+		}
+		legacyID := legacyRec.Items[0].AccountID
+		h.BindAccountGroups(ctx, legacyID, []int64{gid})
+		if _, err := h.Ledger.AdmitCell(ctx, legacyID); err != nil {
+			t.Fatalf("AdmitCell legacy max4 failed: %v", err)
+		}
+		legacyLatched91, err := h.Ledger.IsGroupStickyLatched(ctx, legacyID, gid)
+		if err != nil || legacyLatched91 {
+			t.Fatalf("legacy max Concurrency=4 at 91%% must NOT latch under max_20x 93%% default, got %v err=%v", legacyLatched91, err)
+		}
+		legacyAcc, err := h.Ledger.GetAccount(ctx, legacyID)
+		if err != nil {
+			t.Fatalf("GetAccount legacy max4 failed: %v", err)
+		}
+		if ExtraBool(legacyAcc.Extra, "sticky_only_active") {
+			t.Fatalf("legacy max Concurrency=4 at 91%% must NOT set sticky_only_active")
+		}
+		if err := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: gid, User: userA, ID: "sess-legacy-max4-91-" + NewFenceUUID()},
+				Account: legacyID,
+				Target:  legacyAcc.TargetDigest(),
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		}); err != nil {
+			t.Fatalf("legacy max Concurrency=4 at 91%% must admit new session under max_20x 93%% default, got %v", err)
+		}
+
+		// Push 93.0% snapshot-only update (zero capacity fields!) -> must latch & reject new session!
+		obs93 := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+		if _, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			SnapshotOnly:   true,
+			Cells: []NodeSyncCellInput{{
+				CellID:   "cell-legacy-max4",
+				Revision: 2,
+				QuotaSnapshot: map[string]any{
+					"observed_at": obs93,
+					"windows": []any{
+						map[string]any{"kind": "five_hour", "utilization": 93.0, "freshness": "fresh", "observed_at": obs93, "resets_at": futureReset},
+					},
+				},
+			}},
+		}, nil); err != nil {
+			t.Fatalf("SnapshotOnly 93%% sync for legacy max4 failed: %v", err)
+		}
+		legacyLatched93, err := h.Ledger.IsGroupStickyLatched(ctx, legacyID, gid)
+		if err != nil || !legacyLatched93 {
+			t.Fatalf("legacy max Concurrency=4 at 93%% must latch under max_20x 93%% default, got %v err=%v", legacyLatched93, err)
+		}
+		errLegacy93 := h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: gid, User: userA, ID: "sess-legacy-max4-93-" + NewFenceUUID()},
+				Account: legacyID,
+				Target:  legacyAcc.TargetDigest(),
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(_ context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			return seg.AbortBeforeSend(), nil
+		})
+		if !errors.Is(errLegacy93, ErrCellUnavailable) {
+			t.Fatalf("legacy max Concurrency=4 at 93%% must reject new session, got %v", errLegacy93)
+		}
 	})
 }
