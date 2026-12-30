@@ -88,6 +88,7 @@ type memTransition struct {
 type MemCellLedgerAdapter struct {
 	mu                           sync.Mutex
 	nowFn                        func() time.Time
+	customClock                  bool
 	nextAccountID                int64
 	nextGroupID                  int64
 	nextPostOrdinal              int64
@@ -141,6 +142,7 @@ func (m *MemCellLedgerAdapter) SetNow(fn func() time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nowFn = fn
+	m.customClock = fn != nil
 }
 
 // SetUpdateProjectionError injects an optional error on UpdateCellProjection for failure testing.
@@ -320,6 +322,13 @@ func (m *MemCellLedgerAdapter) SeedSessionBinding(groupID, userID int64, session
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
+	if !m.customClock {
+		for _, existing := range m.bindings {
+			if existing.GroupID == groupID && existing.UserID == userID && !existing.UpdatedAt.Before(now) {
+				now = existing.UpdatedAt.Add(time.Nanosecond)
+			}
+		}
+	}
 	var target [32]byte
 	if acc, ok := m.accounts[accountID]; ok {
 		target = acc.TargetDigest()
@@ -683,7 +692,15 @@ func (m *MemCellLedgerAdapter) SnapshotFleet(ctx context.Context, req FleetSnaps
 		snap.Activity[id] = m.activityForAccountLocked(id, req.GroupID, now)
 	}
 	if req.GroupID > 0 && req.UserID > 0 {
-		snap.TenantAffinity = m.tenantAffinityLocked(req.GroupID, req.UserID, now)
+		warm := m.tenantWarmAffinityLocked(req.GroupID, req.UserID, now)
+		snap.WarmAffinity = warm
+		if len(warm) > 0 {
+			ids := make([]int64, len(warm))
+			for i := range warm {
+				ids[i] = warm[i].AccountID
+			}
+			snap.TenantAffinity = ids
+		}
 	}
 	return snap, nil
 }
@@ -710,9 +727,14 @@ func (m *MemCellLedgerAdapter) isHoldStaleLocked(h *memRunHold, now time.Time) b
 
 func (m *MemCellLedgerAdapter) activityForAccountLocked(accountID, groupID int64, now time.Time) ActivitySnapshot {
 	activeHolds := 0
+	totalHolds := 0
 	users := make(map[int64]struct{})
 	for _, h := range m.holds {
-		if h.AccountID != accountID || h.TerminalSeen || m.isHoldStaleLocked(h, now) {
+		if h.AccountID != accountID || m.isHoldStaleLocked(h, now) {
+			continue
+		}
+		totalHolds++
+		if h.TerminalSeen {
 			continue
 		}
 		activeHolds++
@@ -731,11 +753,12 @@ func (m *MemCellLedgerAdapter) activityForAccountLocked(accountID, groupID int64
 	}
 	return ActivitySnapshot{
 		ActiveHolds:           activeHolds,
+		TotalHolds:            totalHolds,
 		Recent2hDistinctUsers: len(users),
 	}
 }
 
-func (m *MemCellLedgerAdapter) tenantAffinityLocked(groupID, userID int64, now time.Time) []int64 {
+func (m *MemCellLedgerAdapter) tenantWarmAffinityLocked(groupID, userID int64, now time.Time) []WarmAffinityEntry {
 	type affScore struct {
 		id   int64
 		tier int
@@ -746,15 +769,22 @@ func (m *MemCellLedgerAdapter) tenantAffinityLocked(groupID, userID int64, now t
 		if h.GroupID == groupID && h.UserID == userID && !h.TerminalSeen && !m.isHoldStaleLocked(h, now) {
 			cur := byAcc[h.AccountID]
 			if cur.tier < 2 || h.UpdatedAt.After(cur.last) {
-				byAcc[h.AccountID] = affScore{id: h.AccountID, tier: 2, last: h.UpdatedAt}
+				last := cur.last
+				if h.UpdatedAt.After(last) {
+					last = h.UpdatedAt
+				}
+				byAcc[h.AccountID] = affScore{id: h.AccountID, tier: 2, last: last}
 			}
 		}
 	}
 	for _, b := range m.bindings {
 		if b.GroupID == groupID && b.UserID == userID && b.ExpiresAt.After(now) {
 			cur := byAcc[b.AccountID]
-			if cur.tier == 0 || (cur.tier == 1 && b.UpdatedAt.After(cur.last)) {
+			if cur.tier == 0 {
 				byAcc[b.AccountID] = affScore{id: b.AccountID, tier: 1, last: b.UpdatedAt}
+			} else if b.UpdatedAt.After(cur.last) {
+				cur.last = b.UpdatedAt
+				byAcc[b.AccountID] = cur
 			}
 		}
 	}
@@ -774,9 +804,14 @@ func (m *MemCellLedgerAdapter) tenantAffinityLocked(groupID, userID int64, now t
 	if len(scores) > 16 {
 		scores = scores[:16]
 	}
-	out := make([]int64, len(scores))
-	for i := range scores {
-		out[i] = scores[i].id
+	out := make([]WarmAffinityEntry, len(scores))
+	for i, s := range scores {
+		out[i] = WarmAffinityEntry{
+			AccountID:         s.id,
+			HasActiveUserHold: s.tier >= 2,
+			LastSeenAt:        s.last,
+			Rank:              i,
+		}
 	}
 	return out
 }
@@ -818,21 +853,7 @@ func (m *MemCellLedgerAdapter) SelectAndLease(
 }
 
 func (m *MemCellLedgerAdapter) maxMainSessionsLocked(acc *CellAccount) int {
-	maxScopes := int(ExtraInt64(acc.Extra, "max_scopes"))
-	if maxScopes < 1 {
-		maxScopes = 1
-	}
-	if maxScopes > 64 {
-		maxScopes = 64
-	}
-	maxMain := int(ExtraInt64(acc.Extra, "max_main_sessions"))
-	if maxMain <= 0 {
-		return maxScopes
-	}
-	if maxMain > 64 {
-		maxMain = 64
-	}
-	return min(maxScopes, maxMain)
+	return EffectiveMaxMainSessions(acc.Extra)
 }
 
 func (m *MemCellLedgerAdapter) beginLease(p CellPost, bound bool) (CellPost, CellAccount, error) {

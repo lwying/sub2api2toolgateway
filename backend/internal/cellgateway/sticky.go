@@ -26,6 +26,11 @@ const (
 	DefaultStickyExitPercent = 75.0
 	MinStickyExitPercent     = 0.0
 
+	Max5xDefaultStickyEnterPercent  = 90.0
+	Max5xDefaultStickyExitPercent   = 82.0
+	Max20xDefaultStickyEnterPercent = 93.0
+	Max20xDefaultStickyExitPercent  = 88.0
+
 	StickyResetJitterMin = 60 * time.Second
 	StickyResetJitterMax = 300 * time.Second
 
@@ -63,6 +68,39 @@ func DefaultStickyPolicy() StickyPolicy {
 		EnterPercent: DefaultStickyEnterPercent,
 		ExitPercent:  DefaultStickyExitPercent,
 	}
+}
+
+// DefaultStickyPolicyForTier returns the tier-aware unoverridden default Sticky-only thresholds
+// (pro: 85/75, max_5x: 90/82, max_20x: 93/88).
+func DefaultStickyPolicyForTier(tier string) StickyPolicy {
+	switch NormalizeCellSubscriptionTier(tier) {
+	case SubscriptionTierMax5x:
+		return StickyPolicy{
+			EnterPercent: Max5xDefaultStickyEnterPercent,
+			ExitPercent:  Max5xDefaultStickyExitPercent,
+		}
+	case SubscriptionTierMax20x:
+		return StickyPolicy{
+			EnterPercent: Max20xDefaultStickyEnterPercent,
+			ExitPercent:  Max20xDefaultStickyExitPercent,
+		}
+	default:
+		return DefaultStickyPolicy()
+	}
+}
+
+// DefaultStickyPolicyForExtra returns the tier-aware unoverridden default Sticky-only policy
+// strictly for login Cells (auth_mode == "login"); env and unset auth_mode Cells always use
+// the baseline 85% / 75% policy.
+func DefaultStickyPolicyForExtra(extra map[string]any) StickyPolicy {
+	if len(extra) == 0 {
+		return DefaultStickyPolicy()
+	}
+	authMode, _ := extra["auth_mode"].(string)
+	if !strings.EqualFold(strings.TrimSpace(authMode), "login") {
+		return DefaultStickyPolicy()
+	}
+	return DefaultStickyPolicyForTier(ResolveCellSubscriptionTier(extra, 0))
 }
 
 func defaultStickyExitForEnter(enter float64) float64 {
@@ -320,7 +358,7 @@ func resolveNodeStickyValues(extra map[string]any) (enter float64, hasEnter bool
 		}
 	}
 
-	effEnterForExit := DefaultStickyEnterPercent
+	effEnterForExit := DefaultStickyPolicyForExtra(extra).EnterPercent
 	if hasEnter {
 		effEnterForExit = enter
 	}
@@ -348,9 +386,10 @@ func applyAdminStickyOverride(policy StickyPolicy, extra map[string]any) StickyP
 }
 
 // ResolvePhysicalNodeStickyPolicy resolves the physical Cell's own baseline threshold
-// (node_sticky_only_* or legacy unstamped sticky_only_* > default 85/75), ignoring admin and group overrides.
+// (node_sticky_only_* or legacy unstamped sticky_only_* > tier-aware login default > 85/75),
+// ignoring admin and group overrides.
 func ResolvePhysicalNodeStickyPolicy(extra map[string]any) StickyPolicy {
-	policy := DefaultStickyPolicy()
+	policy := DefaultStickyPolicyForExtra(extra)
 	enter, hasEnter, exit, hasExit := resolveNodeStickyValues(extra)
 	if hasEnter {
 		policy = applyStickyEnter(policy, enter)
@@ -362,7 +401,7 @@ func ResolvePhysicalNodeStickyPolicy(extra map[string]any) StickyPolicy {
 }
 
 // PhysicalCellStickyFloorEnter returns the physical Cell's local Sticky-only floor enter threshold
-// (node_sticky_only_enter_percent, or 85% for login Cells; 0 for env Cells without node threshold).
+// (node_sticky_only_enter_percent, or tier-aware login default; 0 for env Cells without node threshold).
 func PhysicalCellStickyFloorEnter(extra map[string]any) float64 {
 	if enter, hasEnter, _, _ := resolveNodeStickyValues(extra); hasEnter {
 		return enter
@@ -371,7 +410,7 @@ func PhysicalCellStickyFloorEnter(extra map[string]any) float64 {
 	if strings.EqualFold(strings.TrimSpace(authMode), "env") {
 		return 0
 	}
-	return DefaultStickyEnterPercent
+	return DefaultStickyPolicyForExtra(extra).EnterPercent
 }
 
 // ResolveIntrinsicStickyPolicy implements Query 1 (Intrinsic Cell Lifecycle Projection):

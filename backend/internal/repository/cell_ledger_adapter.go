@@ -215,6 +215,7 @@ func (a *PostgresRedisCellLedgerAdapter) SnapshotFleet(ctx context.Context, req 
 				for id, act := range actMap {
 					snap.Activity[id] = cellgateway.ActivitySnapshot{
 						ActiveHolds:           act.ActiveHolds,
+						TotalHolds:            act.TotalHolds,
 						Recent2hDistinctUsers: act.Recent2hDistinctUsers,
 					}
 				}
@@ -222,9 +223,16 @@ func (a *PostgresRedisCellLedgerAdapter) SnapshotFleet(ctx context.Context, req 
 		}
 	}
 	if req.GroupID > 0 && req.UserID > 0 {
-		aff, affErr := a.pins.TenantAffinityCells(ctx, req.GroupID, req.UserID)
+		warm, affErr := a.pins.TenantWarmAffinityCells(ctx, req.GroupID, req.UserID)
 		if affErr == nil {
-			snap.TenantAffinity = aff
+			snap.WarmAffinity = warm
+			if len(warm) > 0 {
+				ids := make([]int64, len(warm))
+				for i := range warm {
+					ids[i] = warm[i].AccountID
+				}
+				snap.TenantAffinity = ids
+			}
 		}
 	}
 	return snap, nil

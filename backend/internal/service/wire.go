@@ -989,7 +989,8 @@ var ProviderSet = wire.NewSet(
 	ProvideBillingCacheService,
 	NewAnnouncementService,
 	ProvideAdminService,
-	NewGatewayService,
+	ProvideUserIntensityResolver,
+	ProvideGatewayService,
 	wire.Bind(new(AvailableModelsCacheInvalidator), new(*GatewayService)),
 	NewOpenAIGatewayService,
 	ProvideImageStorageSettingService,
@@ -1104,6 +1105,81 @@ var ProviderSet = wire.NewSet(
 	NewUsageBillingLaneCombiner,
 	ProvideUsageBillingRepository,
 )
+
+// ProvideUserIntensityResolver creates the TIS-01 user scheduling intensity profiler.
+func ProvideUserIntensityResolver(
+	usageRepo UserIntensityUsageRepository,
+	cache UserIntensityCache,
+	settingRepo SettingRepository,
+) *UserIntensityResolver {
+	return NewUserIntensityResolver(usageRepo, cache, settingRepo)
+}
+
+// ProvideGatewayService constructs GatewayService and wires the TIS-01 UserIntensityResolver.
+func ProvideGatewayService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	identityService *IdentityService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	claudeTokenProvider *ClaudeTokenProvider,
+	sessionLimitCache SessionLimitCache,
+	rpmCache RPMCache,
+	digestStore *DigestSessionStore,
+	settingService *SettingService,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	channelService *ChannelService,
+	resolver *ModelPricingResolver,
+	compositeResolver *CompositeRouteResolver,
+	balanceNotifyService *BalanceNotifyService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	userIntensityResolver *UserIntensityResolver,
+) *GatewayService {
+	svc := NewGatewayService(
+		accountRepo,
+		groupRepo,
+		usageLogRepo,
+		usageBillingRepo,
+		userRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		schedulerSnapshot,
+		concurrencyService,
+		billingService,
+		rateLimitService,
+		billingCacheService,
+		identityService,
+		httpUpstream,
+		deferredService,
+		claudeTokenProvider,
+		sessionLimitCache,
+		rpmCache,
+		digestStore,
+		settingService,
+		tlsFPProfileService,
+		channelService,
+		resolver,
+		compositeResolver,
+		balanceNotifyService,
+		userPlatformQuotaRepo,
+	)
+	svc.SetUserIntensityResolver(userIntensityResolver)
+	return svc
+}
 
 // ProvideUsageBillingRepository 以按用户合并结算的通道作为各服务使用的计费仓储。
 func ProvideUsageBillingRepository(lanes *UsageBillingLaneCombiner) UsageBillingRepository {

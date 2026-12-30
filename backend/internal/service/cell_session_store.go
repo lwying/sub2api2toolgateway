@@ -31,9 +31,14 @@ const (
 	CellGroupMixed
 )
 
-// CellActivitySnapshot summarizes current active holds and recent (2h) distinct
+// CellActivitySnapshot summarizes current active holds, total non-expired physical
+// holds (including terminal_seen 5-minute short fences), and recent (2h) distinct
 // users for a single Cell account (zero PostgreSQL schema migrations).
 type CellActivitySnapshot struct {
 	ActiveHolds           int
+	TotalHolds            int
 	Recent2hDistinctUsers int
 }
+
+// CellWarmAffinityEntry describes one candidate Cell in a user's affinity history.
+type CellWarmAffinityEntry = cellgateway.WarmAffinityEntry

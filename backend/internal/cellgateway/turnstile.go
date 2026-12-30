@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -308,7 +309,7 @@ func (g *Gateway) selectAndRunAttempt(
 		}
 
 		if first {
-			candidates, snap, cErr := g.loadOrderedCandidates(waitCtx, req, post)
+			candidates, snap, userIntensity, orderMeta, cErr := g.loadOrderedCandidates(waitCtx, req, post)
 			if cErr != nil {
 				return nil, false, ErrCellUnavailable
 			}
@@ -405,6 +406,20 @@ func (g *Gateway) selectAndRunAttempt(
 				freshPost.New = true
 				freshPost.Account = latest.ID
 				freshPost.Target = latest.TargetDigest()
+
+				if slog.Default().Enabled(ctx, slog.LevelDebug) {
+					cm := orderMeta[latest.ID]
+					slog.Debug("tool_gateway_fresh_candidate_selected",
+						"group_id", post.Key.Group,
+						"user_id", post.Key.User,
+						"user_intensity", userIntensity,
+						"selected_account_id", latest.ID,
+						"subscription_tier", cm.SubscriptionTier,
+						"pressure_bucket", cm.PressureBucket,
+						"warm_affinity_honored", cm.WarmAffinityHonored,
+						"physically_full", cm.PhysicallyFull,
+					)
+				}
 
 				if shortWrote, shortErr := g.tryShortCircuitCountTokens(ctx, req, latest, closeWaiter, false); shortWrote || shortErr != nil {
 					if slotRelease != nil {
@@ -671,8 +686,18 @@ func (g *Gateway) findCappedCandidateCooldown(
 		}
 	}
 
-	for i := range candidates {
-		inspectID(candidates[i].ID)
+	// Attribute unavailable/capped fallbacks in deterministic (Priority ASC, ID ASC)
+	// order so Ops error attribution does not flap across 5-minute hash buckets.
+	orderedFallback := make([]CellAccount, len(candidates))
+	copy(orderedFallback, candidates)
+	sort.SliceStable(orderedFallback, func(i, j int) bool {
+		if orderedFallback[i].Priority != orderedFallback[j].Priority {
+			return orderedFallback[i].Priority < orderedFallback[j].Priority
+		}
+		return orderedFallback[i].ID < orderedFallback[j].ID
+	})
+	for i := range orderedFallback {
+		inspectID(orderedFallback[i].ID)
 	}
 	if snap != nil {
 		for i := range snap.Accounts {
@@ -1561,13 +1586,13 @@ func (g *Gateway) loadOrderedCandidates(
 	ctx context.Context,
 	req SegmentRequest,
 	post CellPost,
-) ([]CellAccount, *FleetSnapshot, error) {
+) ([]CellAccount, *FleetSnapshot, string, map[int64]CandidateOrderMeta, error) {
 	var hostCandidates []CellAccount
 	var hasHostCandidates bool
 	if req.Hooks.ListCandidateAccounts != nil {
 		cands, ok, err := req.Hooks.ListCandidateAccounts(ctx, post.Key.Group, post.Model)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, UserIntensityMedium, nil, err
 		}
 		if ok {
 			hostCandidates = cands
@@ -1592,7 +1617,7 @@ func (g *Gateway) loadOrderedCandidates(
 	})
 	if err != nil {
 		if !hasHostCandidates {
-			return nil, nil, err
+			return nil, nil, UserIntensityMedium, nil, err
 		}
 		snap = nil
 	}
@@ -1603,23 +1628,38 @@ func (g *Gateway) loadOrderedCandidates(
 	}
 
 	var affinity []int64
+	var warmAffinity []WarmAffinityEntry
 	var activity map[int64]ActivitySnapshot
 	if snap != nil {
 		affinity = snap.TenantAffinity
+		warmAffinity = snap.WarmAffinity
 		activity = snap.Activity
 	}
+
+	userIntensity := UserIntensityMedium
+	if req.Hooks.ResolveUserIntensity != nil && post.Key.User > 0 && hasLoginCandidate(rows) {
+		userIntensity = NormalizeUserIntensity(req.Hooks.ResolveUserIntensity(ctx, post.Key.User))
+	}
+
 	now := g.now()
-	ordered := OrderCandidates(
-		rows,
-		affinity,
-		activity,
-		func(id int64) (RecentEcosystem, bool) {
+	ordered, orderMeta := OrderCandidatesWithOptions(rows, CandidateOrderOptions{
+		UserID:         post.Key.User,
+		UserIntensity:  userIntensity,
+		RequestedModel: post.Model,
+		PreferredIDs:   affinity,
+		WarmAffinity:   warmAffinity,
+		Activity:       activity,
+		EcoLookup: func(id int64) (RecentEcosystem, bool) {
 			return g.GetEcosystem(id, now)
 		},
-		post.ClientEcosystem,
-		now,
-	)
-	return ordered, snap, nil
+		ReqEco: post.ClientEcosystem,
+		IsAdmissible: func(a *CellAccount) bool {
+			wasSticky := snap != nil && snap.StickyLatches[a.ID]
+			return g.isCandidateEligible(ctx, req, a, post, wasSticky, now)
+		},
+		Now: now,
+	})
+	return ordered, snap, userIntensity, orderMeta, nil
 }
 
 func (g *Gateway) resolveAuthoritativeAccount(

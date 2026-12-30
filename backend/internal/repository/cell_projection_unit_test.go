@@ -6,8 +6,10 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -204,4 +206,45 @@ func TestCellAdminProjectionGuardsRecoverPendingSyncUnderRowLock(t *testing.T) {
 		require.NoError(t, repo.UpdateCellProjection(t.Context(), expected, recoverPatch(), "admin", "op-rec-2"))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestTIST05_MergeCellProjectionTierAwareStickyDefaultsAndOverride(t *testing.T) {
+	now := time.Now().UTC()
+	obs := now.Add(-time.Minute).Format(time.RFC3339Nano)
+	futureReset := now.Add(2 * time.Hour).Format(time.RFC3339Nano)
+	makeQuotaPatch := func(util float64) map[string]any {
+		return map[string]any{
+			"quota_snapshot": map[string]any{
+				"observed_at": obs,
+				"windows": []any{
+					map[string]any{"kind": "five_hour", "utilization": util, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+				},
+			},
+		}
+	}
+
+	// Unoverridden Max 20x login Cell: NOT sticky at 91%, IS sticky at 93%.
+	extra20 := map[string]any{"auth_mode": "login", "subscription_tier": cellgateway.SubscriptionTierMax20x}
+	_ = mergeCellProjection(101, extra20, makeQuotaPatch(91.0), "nodeadm", "op-1")
+	require.Nil(t, extra20["sticky_only_active"], "Max 20x at 91% must not set sticky_only_active under 93% default")
+	_ = mergeCellProjection(101, extra20, makeQuotaPatch(93.0), "nodeadm", "op-2")
+	require.Equal(t, true, extra20["sticky_only_active"], "Max 20x at 93% must set sticky_only_active")
+
+	// Unoverridden Max 5x login Cell: NOT sticky at 88%, IS sticky at 90%.
+	extra5 := map[string]any{"auth_mode": "login", "subscription_tier": cellgateway.SubscriptionTierMax5x}
+	_ = mergeCellProjection(102, extra5, makeQuotaPatch(88.0), "nodeadm", "op-3")
+	require.Nil(t, extra5["sticky_only_active"], "Max 5x at 88% must not set sticky_only_active under 90% default")
+	_ = mergeCellProjection(102, extra5, makeQuotaPatch(90.0), "nodeadm", "op-4")
+	require.Equal(t, true, extra5["sticky_only_active"], "Max 5x at 90% must set sticky_only_active")
+
+	// Admin explicit 85/75 override on Max 20x: IS sticky at 86%.
+	extraAdmin := map[string]any{
+		"auth_mode":                              "login",
+		"subscription_tier":                      cellgateway.SubscriptionTierMax20x,
+		cellgateway.StickyOverrideSourceExtraKey: cellgateway.StickyOverrideSourceAdmin,
+		cellgateway.AdminStickyEnterExtraKey:     85.0,
+		cellgateway.AdminStickyExitExtraKey:      75.0,
+	}
+	_ = mergeCellProjection(103, extraAdmin, makeQuotaPatch(86.0), "nodeadm", "op-5")
+	require.Equal(t, true, extraAdmin["sticky_only_active"], "Admin 85/75 override on Max 20x must set sticky_only_active at 86%")
 }

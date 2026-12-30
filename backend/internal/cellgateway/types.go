@@ -669,10 +669,20 @@ func (a *CellAccount) admitsPost(p CellPost, now time.Time, wasGroupSticky bool)
 	return true
 }
 
-// ActivitySnapshot summarizes active holds and recent (2h) distinct users for one Cell.
+// ActivitySnapshot summarizes active holds, total non-expired physical holds
+// (including terminal_seen 5-minute short fences), and recent (2h) distinct users for one Cell.
 type ActivitySnapshot struct {
 	ActiveHolds           int
+	TotalHolds            int
 	Recent2hDistinctUsers int
+}
+
+// WarmAffinityEntry describes one Cell in a user's affinity history.
+type WarmAffinityEntry struct {
+	AccountID         int64
+	HasActiveUserHold bool
+	LastSeenAt        time.Time
+	Rank              int
 }
 
 // FleetSnapshotRequest specifies parameters for reading a point-in-time fleet view.
@@ -689,6 +699,7 @@ type FleetSnapshot struct {
 	BoundAccountID int64
 	Accounts       []CellAccount
 	TenantAffinity []int64
+	WarmAffinity   []WarmAffinityEntry
 	Activity       map[int64]ActivitySnapshot
 	StickyLatches  map[int64]bool
 }
@@ -1052,6 +1063,7 @@ type SegmentHooks struct {
 	ValidateGroupAndPlatform      func(ctx context.Context, groupID int64, model string) (context.Context, error)
 	GroupStickyPolicy             func(ctx context.Context, groupID int64) *StickyPolicy
 	PlatformSchedulingThreshold   func(ctx context.Context) int
+	ResolveUserIntensity          func(ctx context.Context, userID int64) string
 	ListCandidateAccounts         func(ctx context.Context, groupID int64, model string) ([]CellAccount, bool, error)
 	ResolveAuthoritativeAccount   func(ctx context.Context, accountID int64) (*CellAccount, bool, error)
 	IsAccountHostEligible         func(ctx context.Context, account *CellAccount, groupID int64, model string, isNew bool) bool

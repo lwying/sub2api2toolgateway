@@ -1,6 +1,8 @@
 package cellgateway
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -2131,6 +2133,186 @@ func ExtractClientEcosystem(header http.Header, body []byte) ClientEcosystem {
 	return eco
 }
 
+const (
+	UserIntensityLight  = "light"
+	UserIntensityMedium = "medium"
+	UserIntensityHeavy  = "heavy"
+
+	warmAffinityMaxAge   = 6 * time.Hour
+	recentUserSelfMaxAge = 2 * time.Hour
+	weeklyWindowDuration = 168 * time.Hour
+)
+
+// NormalizeUserIntensity validates and canonicalizes a user intensity string
+// ("light" | "medium" | "heavy"), defaulting to "medium" for empty/unknown values.
+func NormalizeUserIntensity(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case UserIntensityLight:
+		return UserIntensityLight
+	case UserIntensityHeavy:
+		return UserIntensityHeavy
+	default:
+		return UserIntensityMedium
+	}
+}
+
+// EffectiveMaxMainSessions returns the effective main-session capacity enforced by Begin
+// (min(clamp(max_scopes, 1, 64), clamp(max_main_sessions, 1, 64)) when max_main_sessions > 0).
+func EffectiveMaxMainSessions(extra map[string]any) int {
+	maxScopes := int(ExtraInt64(extra, "max_scopes"))
+	if maxScopes < 1 {
+		maxScopes = 1
+	}
+	if maxScopes > 64 {
+		maxScopes = 64
+	}
+	maxMain := int(ExtraInt64(extra, "max_main_sessions"))
+	if maxMain <= 0 {
+		return maxScopes
+	}
+	if maxMain > 64 {
+		maxMain = 64
+	}
+	return min(maxScopes, maxMain)
+}
+
+// EffectiveMaxMainSessions returns the effective main-session capacity for a CellAccount.
+func (a *CellAccount) EffectiveMaxMainSessions() int {
+	if a == nil {
+		return 1
+	}
+	return EffectiveMaxMainSessions(a.Extra)
+}
+
+// EffectiveSubscriptionTier returns the authoritative subscription tier for a CellAccount
+// ("env" | "pro" | "max_5x" | "max_20x").
+func (a *CellAccount) EffectiveSubscriptionTier() string {
+	if a == nil {
+		return SubscriptionTierPro
+	}
+	maxMain := int(ExtraInt64(a.Extra, "max_main_sessions"))
+	if maxMain <= 0 {
+		maxMain = a.Concurrency
+	}
+	return ResolveCellSubscriptionTier(a.Extra, maxMain)
+}
+
+type quotaWindowReading struct {
+	Utilization float64
+	ResetsAt    time.Time
+	Found       bool
+}
+
+func clampQuotaUtil(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0.0
+	}
+	if v > 100.0 {
+		return 100.0
+	}
+	return v
+}
+
+func parseQuotaWindowReading(w map[string]any, now time.Time) quotaWindowReading {
+	if w == nil {
+		return quotaWindowReading{}
+	}
+	util, hasUtil := ToFloat64(w["utilization"])
+	status := strings.ToLower(strings.TrimSpace(stringFromAny(w["status"])))
+	if status == "rejected" && (!hasUtil || util < 100.0) {
+		util = 100.0
+		hasUtil = true
+	}
+	if !hasUtil {
+		return quotaWindowReading{}
+	}
+	util = clampQuotaUtil(util)
+	resetsAt := parseRFC3339Time(w["resets_at"])
+	if !resetsAt.IsZero() && !resetsAt.After(now) {
+		observedAt := parseRFC3339Time(w["observed_at"])
+		if observedAt.IsZero() || observedAt.Before(resetsAt) {
+			return quotaWindowReading{Utilization: 0.0, Found: true}
+		}
+		// Post-reset observation with past resets_at has no unexpired reset timestamp.
+		return quotaWindowReading{Utilization: util, Found: true}
+	}
+	return quotaWindowReading{
+		Utilization: util,
+		ResetsAt:    resetsAt,
+		Found:       true,
+	}
+}
+
+func iterQuotaWindows(quota map[string]any, fn func(map[string]any)) {
+	if quota == nil {
+		return
+	}
+	switch windows := quota["windows"].(type) {
+	case []any:
+		for _, item := range windows {
+			if w, ok := item.(map[string]any); ok && w != nil {
+				fn(w)
+			}
+		}
+	case []map[string]any:
+		for _, w := range windows {
+			if w != nil {
+				fn(w)
+			}
+		}
+	}
+}
+
+func (a *CellAccount) effectiveWeeklyModelFamily(requestedModel string) string {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" {
+		return ""
+	}
+	if mapped, ok := a.ResolveMappedModelNormalized(trimmed); ok && strings.TrimSpace(mapped) != "" {
+		if fam := modelFamily(mapped); fam != "" {
+			return fam
+		}
+	}
+	return modelFamily(trimmed)
+}
+
+func extractQuotaWindow(quota map[string]any, targetKind string, targetFamily string, now time.Time) quotaWindowReading {
+	var best quotaWindowReading
+	iterQuotaWindows(quota, func(w map[string]any) {
+		kind := strings.ToLower(strings.TrimSpace(stringFromAny(w["kind"])))
+		if kind != targetKind {
+			return
+		}
+		scope := strings.ToLower(strings.TrimSpace(stringFromAny(w["scope"])))
+		if targetKind == "model_weekly" {
+			if targetFamily == "" || modelWeeklyScopeFamily(scope) != targetFamily {
+				return
+			}
+		} else if scope != "" {
+			return
+		}
+		r := parseQuotaWindowReading(w, now)
+		if !r.Found {
+			return
+		}
+		if !best.Found || r.Utilization > best.Utilization ||
+			(r.Utilization == best.Utilization && !r.ResetsAt.IsZero() && (best.ResetsAt.IsZero() || r.ResetsAt.Before(best.ResetsAt))) {
+			best = r
+		}
+	})
+	if best.Found {
+		return best
+	}
+	if targetKind == "five_hour" || targetKind == "seven_day" {
+		if direct, ok := quota[targetKind].(map[string]any); ok && direct != nil {
+			if r := parseQuotaWindowReading(direct, now); r.Found {
+				return r
+			}
+		}
+	}
+	return quotaWindowReading{}
+}
+
 // FiveHourUtilization returns the synced five_hour window utilization percentage in [0.0, 100.0].
 func (a *CellAccount) FiveHourUtilization(now time.Time) float64 {
 	if a == nil || a.Extra == nil {
@@ -2140,68 +2322,231 @@ func (a *CellAccount) FiveHourUtilization(now time.Time) float64 {
 	if !ok || quota == nil {
 		return 0.0
 	}
-	if util, found := extractFiveHourUtilization(quota, now); found {
-		if math.IsNaN(util) || math.IsInf(util, 0) || util < 0 {
-			return 0.0
-		}
-		if util > 100.0 {
-			return 100.0
-		}
-		return util
+	if r := extractQuotaWindow(quota, "five_hour", "", now); r.Found {
+		return r.Utilization
 	}
 	return 0.0
 }
 
-func extractFiveHourUtilization(quota map[string]any, now time.Time) (float64, bool) {
-	checkWindow := func(w map[string]any) (float64, bool) {
-		if w == nil {
-			return 0, false
-		}
-		kind, _ := w["kind"].(string)
-		if kind != "five_hour" {
-			return 0, false
-		}
-		util, ok := ToFloat64(w["utilization"])
-		if !ok {
-			return 0, false
-		}
-		if rawReset, ok := w["resets_at"].(string); ok && strings.TrimSpace(rawReset) != "" {
-			if resetsAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawReset)); err == nil && !resetsAt.After(now) {
-				var observedAt time.Time
-				if rawObs, ok := w["observed_at"].(string); ok && strings.TrimSpace(rawObs) != "" {
-					if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawObs)); err == nil {
-						observedAt = parsed
-					}
-				}
-				if observedAt.IsZero() || observedAt.Before(resetsAt) {
-					return 0.0, true
-				}
+// SevenDayUtilization returns the synced seven_day window utilization percentage in [0.0, 100.0].
+func (a *CellAccount) SevenDayUtilization(now time.Time) float64 {
+	if a == nil || a.Extra == nil {
+		return 0.0
+	}
+	quota, ok := a.Extra["quota_snapshot"].(map[string]any)
+	if !ok || quota == nil {
+		return 0.0
+	}
+	if r := extractQuotaWindow(quota, "seven_day", "", now); r.Found {
+		return r.Utilization
+	}
+	return 0.0
+}
+
+// ModelWeeklyUtilization returns the synced model_weekly utilization percentage in [0.0, 100.0]
+// for requestedModel (honoring account-level ResolveMappedModelNormalized).
+func (a *CellAccount) ModelWeeklyUtilization(requestedModel string, now time.Time) float64 {
+	if a == nil || a.Extra == nil {
+		return 0.0
+	}
+	fam := a.effectiveWeeklyModelFamily(requestedModel)
+	if fam == "" {
+		return 0.0
+	}
+	quota, ok := a.Extra["quota_snapshot"].(map[string]any)
+	if !ok || quota == nil {
+		return 0.0
+	}
+	if r := extractQuotaWindow(quota, "model_weekly", fam, now); r.Found {
+		return r.Utilization
+	}
+	return 0.0
+}
+
+func (a *CellAccount) computeBaseUtilization(requestedModel string, now time.Time) float64 {
+	if a == nil || a.Extra == nil {
+		return 0.0
+	}
+	quota, ok := a.Extra["quota_snapshot"].(map[string]any)
+	if !ok || quota == nil {
+		return 0.0
+	}
+	u5h := 0.0
+	if r5h := extractQuotaWindow(quota, "five_hour", "", now); r5h.Found {
+		u5h = r5h.Utilization
+	}
+	governing := extractQuotaWindow(quota, "seven_day", "", now)
+	if fam := a.effectiveWeeklyModelFamily(requestedModel); fam != "" {
+		if rMW := extractQuotaWindow(quota, "model_weekly", fam, now); rMW.Found {
+			if !governing.Found || rMW.Utilization > governing.Utilization ||
+				(rMW.Utilization == governing.Utilization && !rMW.ResetsAt.IsZero() && (governing.ResetsAt.IsZero() || rMW.ResetsAt.Before(governing.ResetsAt))) {
+				governing = rMW
 			}
 		}
-		return util, true
 	}
-	switch windows := quota["windows"].(type) {
-	case []any:
-		for _, item := range windows {
-			if w, ok := item.(map[string]any); ok {
-				if util, found := checkWindow(w); found {
-					return util, true
-				}
+	u7d := 0.0
+	if governing.Found {
+		u7d = governing.Utilization
+	}
+	if u7d >= 75.0 {
+		return math.Max(u5h, u7d)
+	}
+	u7dAdj := u7d
+	if !governing.ResetsAt.IsZero() {
+		deltaT := governing.ResetsAt.Sub(now)
+		if deltaT > 0 && deltaT <= weeklyWindowDuration {
+			e7d := 1.0 - float64(deltaT)/float64(weeklyWindowDuration)
+			if e7d < 0 {
+				e7d = 0
+			} else if e7d > 1 {
+				e7d = 1
 			}
+			relief := 15.0 * e7d * (1.0 - u7d/75.0)
+			u7dAdj = math.Max(0.0, u7d-relief)
 		}
-	case []map[string]any:
-		for _, w := range windows {
-			if util, found := checkWindow(w); found {
-				return util, true
+	}
+	return math.Max(u5h, 0.85*u7dAdj)
+}
+
+func holdDeltaForTier(tier string) float64 {
+	switch tier {
+	case SubscriptionTierMax20x:
+		return 3.0
+	case SubscriptionTierMax5x:
+		return 6.0
+	default:
+		return 15.0
+	}
+}
+
+func tierMatchBias(userIntensity, tier string) float64 {
+	switch userIntensity {
+	case UserIntensityHeavy:
+		switch tier {
+		case SubscriptionTierMax20x:
+			return -15.0
+		case SubscriptionTierMax5x:
+			return -8.0
+		default:
+			return 0.0
+		}
+	case UserIntensityLight:
+		switch tier {
+		case SubscriptionTierPro:
+			return -8.0
+		case SubscriptionTierMax5x:
+			return -3.0
+		default:
+			return 0.0
+		}
+	default: // medium
+		switch tier {
+		case SubscriptionTierMax5x:
+			return -5.0
+		case SubscriptionTierMax20x:
+			return -3.0
+		default:
+			return 0.0
+		}
+	}
+}
+
+func tierPreferenceRank(userIntensity, tier string) int {
+	switch userIntensity {
+	case UserIntensityHeavy:
+		switch tier {
+		case SubscriptionTierMax20x:
+			return 0
+		case SubscriptionTierMax5x:
+			return 1
+		default:
+			return 2
+		}
+	case UserIntensityLight:
+		switch tier {
+		case SubscriptionTierPro:
+			return 0
+		case SubscriptionTierMax5x:
+			return 1
+		default:
+			return 2
+		}
+	default: // medium
+		switch tier {
+		case SubscriptionTierMax5x:
+			return 0
+		case SubscriptionTierMax20x:
+			return 1
+		default:
+			return 2
+		}
+	}
+}
+
+func shouldHonorWarmAffinity(
+	tier string,
+	userIntensity string,
+	physicallyFull bool,
+	activeHolds int,
+	baseUtil float64,
+	poolHasIdleLowUtilSibling bool,
+	hasOtherNonFullAdmissible bool,
+) bool {
+	if physicallyFull {
+		return false
+	}
+	switch tier {
+	case SubscriptionTierMax20x:
+		switch userIntensity {
+		case UserIntensityLight:
+			return baseUtil < 80.0
+		default:
+			return baseUtil < 75.0
+		}
+	case SubscriptionTierMax5x:
+		switch userIntensity {
+		case UserIntensityHeavy:
+			return baseUtil < 60.0
+		case UserIntensityLight:
+			return baseUtil < 75.0
+		default:
+			return baseUtil < 65.0
+		}
+	default: // pro
+		switch userIntensity {
+		case UserIntensityHeavy:
+			if !hasOtherNonFullAdmissible {
+				return true
 			}
+			return baseUtil < 25.0 && activeHolds == 0
+		case UserIntensityLight:
+			return baseUtil < 70.0
+		default: // medium
+			return baseUtil < 50.0 && (activeHolds == 0 || !poolHasIdleLowUtilSibling)
 		}
 	}
-	if direct, ok := quota["five_hour"].(map[string]any); ok && direct != nil {
-		if util, ok := ToFloat64(direct["utilization"]); ok {
-			return util, true
-		}
-	}
-	return 0, false
+}
+
+// CandidateOrderOptions carries the full 3D smart-scheduling context for OrderCandidatesWithOptions.
+type CandidateOrderOptions struct {
+	UserID         int64
+	UserIntensity  string
+	RequestedModel string
+	PreferredIDs   []int64
+	WarmAffinity   []WarmAffinityEntry
+	Activity       map[int64]ActivitySnapshot
+	EcoLookup      func(int64) (RecentEcosystem, bool)
+	ReqEco         ClientEcosystem
+	IsAdmissible   func(*CellAccount) bool
+	Now            time.Time
+}
+
+// CandidateOrderMeta captures safe scheduling telemetry for debug logging.
+type CandidateOrderMeta struct {
+	SubscriptionTier    string
+	PressureBucket      int
+	WarmAffinityHonored bool
+	PhysicallyFull      bool
 }
 
 func isLoginCandidate(a *CellAccount) bool {
@@ -2215,16 +2560,6 @@ func hasLoginCandidate(rows []CellAccount) bool {
 		}
 	}
 	return false
-}
-
-func idleTier(act ActivitySnapshot) int {
-	if act.ActiveHolds == 0 && act.Recent2hDistinctUsers == 0 {
-		return 0
-	}
-	if act.ActiveHolds == 0 {
-		return 1
-	}
-	return 2
 }
 
 func ecosystemMatchRank(reqEco ClientEcosystem, cellEco RecentEcosystem, hasCellEco bool) int {
@@ -2292,8 +2627,9 @@ func orderCandidatesWithAffinity(rows []CellAccount, preferredIDs []int64) []Cel
 	return ordered
 }
 
-// OrderCandidates deterministically orders Cell candidates by Priority, tenant history affinity,
-// idle tier, client ecosystem match, five_hour utilization, recent distinct users, active holds, and ID.
+// OrderCandidates deterministically orders Cell candidates by Priority, warm affinity,
+// 3D pressure bucket, ecosystem match, and tie-breakers. Retained as a backward-compatible wrapper
+// around OrderCandidatesWithOptions.
 func OrderCandidates(
 	rows []CellAccount,
 	preferredIDs []int64,
@@ -2302,57 +2638,116 @@ func OrderCandidates(
 	reqEco ClientEcosystem,
 	now time.Time,
 ) []CellAccount {
-	if len(rows) <= 1 {
-		return rows
+	ordered, _ := OrderCandidatesWithOptions(rows, CandidateOrderOptions{
+		UserIntensity: UserIntensityMedium,
+		PreferredIDs:  preferredIDs,
+		Activity:      activity,
+		EcoLookup:     ecoLookup,
+		ReqEco:        reqEco,
+		Now:           now,
+	})
+	return ordered
+}
+
+// OrderCandidatesWithOptions implements TIS-01 §6.2(3) same-Priority 3D smart scheduling
+// while preserving strict cross-Priority ordering and env-mode candidate ordering.
+func OrderCandidatesWithOptions(
+	rows []CellAccount,
+	opts CandidateOrderOptions,
+) ([]CellAccount, map[int64]CandidateOrderMeta) {
+	if len(rows) == 0 {
+		return rows, nil
 	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	intensity := NormalizeUserIntensity(opts.UserIntensity)
 	ordered := make([]CellAccount, len(rows))
 	copy(ordered, rows)
+	meta := make(map[int64]CandidateOrderMeta, len(ordered))
 
-	// Key 1: strictly bucket by Account.Priority ascending (stable within tier).
+	// Strict outer bucketing by Account.Priority ascending (stable within tier).
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return ordered[i].Priority < ordered[j].Priority
 	})
 
-	if !hasLoginCandidate(ordered) {
-		return orderCandidatesWithAffinity(ordered, preferredIDs)
+	// Build warm affinity and 2h self-activity lookup maps.
+	warmByID := make(map[int64]WarmAffinityEntry)
+	recentSelf2h := make(map[int64]bool)
+	warmCutoff := now.Add(-warmAffinityMaxAge)
+	recent2hCutoff := now.Add(-recentUserSelfMaxAge)
+	if len(opts.WarmAffinity) > 0 {
+		for idx, e := range opts.WarmAffinity {
+			if e.AccountID <= 0 {
+				continue
+			}
+			if e.HasActiveUserHold || (!e.LastSeenAt.IsZero() && !e.LastSeenAt.Before(recent2hCutoff)) {
+				recentSelf2h[e.AccountID] = true
+			}
+			if e.HasActiveUserHold || (!e.LastSeenAt.IsZero() && !e.LastSeenAt.Before(warmCutoff)) {
+				if _, exists := warmByID[e.AccountID]; !exists {
+					entry := e
+					if entry.Rank == 0 && idx > 0 {
+						entry.Rank = idx
+					}
+					warmByID[e.AccountID] = entry
+				}
+			}
+		}
+	} else if len(opts.PreferredIDs) > 0 {
+		for idx, id := range opts.PreferredIDs {
+			if id <= 0 {
+				continue
+			}
+			if _, exists := warmByID[id]; !exists {
+				warmByID[id] = WarmAffinityEntry{
+					AccountID:  id,
+					LastSeenAt: now,
+					Rank:       idx,
+				}
+				recentSelf2h[id] = true
+			}
+		}
 	}
 
-	affinityRank := make(map[int64]int, len(preferredIDs))
-	for i, id := range preferredIDs {
-		if id <= 0 {
-			continue
+	if !hasLoginCandidate(ordered) {
+		for i := range ordered {
+			meta[ordered[i].ID] = CandidateOrderMeta{
+				SubscriptionTier: ordered[i].EffectiveSubscriptionTier(),
+			}
 		}
-		if _, exists := affinityRank[id]; !exists {
-			affinityRank[id] = i
+		// Preserve Priority bucketing while applying affinity within each env Priority tier.
+		for start := 0; start < len(ordered); {
+			prio := ordered[start].Priority
+			end := start + 1
+			for end < len(ordered) && ordered[end].Priority == prio {
+				end++
+			}
+			if end-start > 1 {
+				reordered := orderCandidatesWithAffinity(ordered[start:end], opts.PreferredIDs)
+				copy(ordered[start:end], reordered)
+			}
+			start = end
 		}
+		return ordered, meta
 	}
+
+	timeBucket := now.UTC().Unix() / 300
 
 	type loginSortKey struct {
-		idleTier    int
-		ecoRank     int
-		fiveHrUtil  float64
-		recentUsers int
-		activeHolds int
-		accountID   int64
-	}
-	buildKey := func(a *CellAccount) loginSortKey {
-		var act ActivitySnapshot
-		if activity != nil {
-			act = activity[a.ID]
-		}
-		var cellEco RecentEcosystem
-		var hasEco bool
-		if ecoLookup != nil {
-			cellEco, hasEco = ecoLookup(a.ID)
-		}
-		return loginSortKey{
-			idleTier:    idleTier(act),
-			ecoRank:     ecosystemMatchRank(reqEco, cellEco, hasEco),
-			fiveHrUtil:  a.FiveHourUtilization(now),
-			recentUsers: act.Recent2hDistinctUsers,
-			activeHolds: act.ActiveHolds,
-			accountID:   a.ID,
-		}
+		physicallyFull      bool
+		warmAffinityHonored bool
+		affinityRank        int
+		pressureBucket      int
+		otherUsersIdleRank  int
+		ecoRank             int
+		otherDistinctUsers  int
+		tierPrefRank        int
+		freeSlots           int
+		maxMain             int
+		slotHash            [32]byte
+		accountID           int64
 	}
 
 	for start := 0; start < len(ordered); {
@@ -2361,65 +2756,203 @@ func OrderCandidates(
 		for end < len(ordered) && ordered[end].Priority == prio {
 			end++
 		}
-		tier := ordered[start:end]
-		if len(tier) > 1 {
-			preferred := make([]CellAccount, 0, len(tier))
-			others := make([]CellAccount, 0, len(tier))
-			for i := range tier {
-				if _, ok := affinityRank[tier[i].ID]; ok {
-					preferred = append(preferred, tier[i])
-				} else {
-					others = append(others, tier[i])
+		tierSlice := ordered[start:end]
+
+		type loginPrep struct {
+			slotIdx        int
+			acc            CellAccount
+			tier           string
+			act            ActivitySnapshot
+			maxMain        int
+			physicallyFull bool
+			baseUtil       float64
+			admissible     bool
+		}
+		preps := make([]loginPrep, 0, len(tierSlice))
+		for idx := range tierSlice {
+			a := &tierSlice[idx]
+			if !isLoginCandidate(a) {
+				meta[a.ID] = CandidateOrderMeta{
+					SubscriptionTier: a.EffectiveSubscriptionTier(),
+				}
+				continue
+			}
+			var act ActivitySnapshot
+			if opts.Activity != nil {
+				act = opts.Activity[a.ID]
+			}
+			maxMain := a.EffectiveMaxMainSessions()
+			if maxMain < 1 {
+				maxMain = 1
+			}
+			totalHolds := act.TotalHolds
+			if act.ActiveHolds > totalHolds {
+				totalHolds = act.ActiveHolds
+			}
+			admissible := true
+			if opts.IsAdmissible != nil {
+				admissible = opts.IsAdmissible(a)
+			}
+			preps = append(preps, loginPrep{
+				slotIdx:        idx,
+				acc:            *a,
+				tier:           a.EffectiveSubscriptionTier(),
+				act:            act,
+				maxMain:        maxMain,
+				physicallyFull: totalHolds >= maxMain,
+				baseUtil:       a.computeBaseUtilization(opts.RequestedModel, now),
+				admissible:     admissible,
+			})
+		}
+
+		if len(preps) == 0 {
+			start = end
+			continue
+		}
+
+		// Precompute counts of admissible non-full and idle-low-util login candidates in this Priority tier.
+		nonFullAdmissibleCount := 0
+		idleLowUtilCount := 0
+		for i := range preps {
+			if preps[i].admissible && !preps[i].physicallyFull {
+				nonFullAdmissibleCount++
+				if preps[i].act.ActiveHolds == 0 && preps[i].baseUtil < 25.0 {
+					idleLowUtilCount++
 				}
 			}
-			if len(preferred) > 1 {
-				sort.SliceStable(preferred, func(i, j int) bool {
-					return affinityRank[preferred[i].ID] < affinityRank[preferred[j].ID]
-				})
+		}
+
+		keys := make([]loginSortKey, len(preps))
+		for i := range preps {
+			p := &preps[i]
+			selfNonFull := p.admissible && !p.physicallyFull
+			selfIdleLow := selfNonFull && p.act.ActiveHolds == 0 && p.baseUtil < 25.0
+			hasOtherNonFull := nonFullAdmissibleCount > 1 || (nonFullAdmissibleCount == 1 && !selfNonFull)
+			poolHasIdleLowSibling := idleLowUtilCount > 1 || (idleLowUtilCount == 1 && !selfIdleLow)
+
+			warmHonored := false
+			affRank := 0
+			if entry, isWarm := warmByID[p.acc.ID]; isWarm {
+				if shouldHonorWarmAffinity(
+					p.tier,
+					intensity,
+					p.physicallyFull,
+					p.act.ActiveHolds,
+					p.baseUtil,
+					poolHasIdleLowSibling,
+					hasOtherNonFull,
+				) {
+					warmHonored = true
+					affRank = entry.Rank
+				}
 			}
 
-			loginSlots := make([]int, 0, len(others))
-			loginAccounts := make([]CellAccount, 0, len(others))
-			loginKeys := make([]loginSortKey, 0, len(others))
-			for idx := range others {
-				if isLoginCandidate(&others[idx]) {
-					loginSlots = append(loginSlots, idx)
-					loginAccounts = append(loginAccounts, others[idx])
-					loginKeys = append(loginKeys, buildKey(&others[idx]))
-				}
+			inFlightPenalty := float64(p.act.ActiveHolds) * holdDeltaForTier(p.tier)
+			bias := tierMatchBias(intensity, p.tier)
+			effectivePressure := math.Max(0.0, p.baseUtil+inFlightPenalty+bias)
+			pressureBucket := int(math.Floor(effectivePressure / 5.0))
+
+			otherUsers := p.act.Recent2hDistinctUsers
+			if recentSelf2h[p.acc.ID] {
+				otherUsers--
 			}
-			if len(loginAccounts) > 1 {
-				orderIdx := make([]int, len(loginAccounts))
-				for i := range orderIdx {
-					orderIdx[i] = i
-				}
-				sort.SliceStable(orderIdx, func(i, j int) bool {
-					ka, kb := loginKeys[orderIdx[i]], loginKeys[orderIdx[j]]
-					if ka.idleTier != kb.idleTier {
-						return ka.idleTier < kb.idleTier
-					}
-					if ka.ecoRank != kb.ecoRank {
-						return ka.ecoRank < kb.ecoRank
-					}
-					if ka.fiveHrUtil != kb.fiveHrUtil {
-						return ka.fiveHrUtil < kb.fiveHrUtil
-					}
-					if ka.recentUsers != kb.recentUsers {
-						return ka.recentUsers < kb.recentUsers
-					}
-					if ka.activeHolds != kb.activeHolds {
-						return ka.activeHolds < kb.activeHolds
-					}
-					return ka.accountID < kb.accountID
-				})
-				for pos, slot := range loginSlots {
-					others[slot] = loginAccounts[orderIdx[pos]]
-				}
+			if otherUsers < 0 {
+				otherUsers = 0
 			}
-			copy(tier[:len(preferred)], preferred)
-			copy(tier[len(preferred):], others)
+			otherUsersIdleRank := 1
+			if otherUsers == 0 {
+				otherUsersIdleRank = 0
+			}
+
+			var cellEco RecentEcosystem
+			var hasEco bool
+			if opts.EcoLookup != nil {
+				cellEco, hasEco = opts.EcoLookup(p.acc.ID)
+			}
+
+			freeSlots := p.maxMain - p.act.ActiveHolds
+			if freeSlots < 0 {
+				freeSlots = 0
+			}
+
+			slotHash := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d", opts.UserID, timeBucket, p.acc.ID)))
+
+			keys[i] = loginSortKey{
+				physicallyFull:      p.physicallyFull,
+				warmAffinityHonored: warmHonored,
+				affinityRank:        affRank,
+				pressureBucket:      pressureBucket,
+				otherUsersIdleRank:  otherUsersIdleRank,
+				ecoRank:             ecosystemMatchRank(opts.ReqEco, cellEco, hasEco),
+				otherDistinctUsers:  otherUsers,
+				tierPrefRank:        tierPreferenceRank(intensity, p.tier),
+				freeSlots:           freeSlots,
+				maxMain:             p.maxMain,
+				slotHash:            slotHash,
+				accountID:           p.acc.ID,
+			}
+			meta[p.acc.ID] = CandidateOrderMeta{
+				SubscriptionTier:    p.tier,
+				PressureBucket:      pressureBucket,
+				WarmAffinityHonored: warmHonored,
+				PhysicallyFull:      p.physicallyFull,
+			}
 		}
+
+		if len(preps) > 1 {
+			orderIdx := make([]int, len(preps))
+			for i := range orderIdx {
+				orderIdx[i] = i
+			}
+			sort.SliceStable(orderIdx, func(i, j int) bool {
+				ka, kb := keys[orderIdx[i]], keys[orderIdx[j]]
+				// 1. physicallyFull (false < true)
+				if ka.physicallyFull != kb.physicallyFull {
+					return !ka.physicallyFull
+				}
+				// 2. warmAffinityHonored (true < false, tiebreak by affinity Rank ASC)
+				if ka.warmAffinityHonored != kb.warmAffinityHonored {
+					return ka.warmAffinityHonored
+				}
+				if ka.warmAffinityHonored && ka.affinityRank != kb.affinityRank {
+					return ka.affinityRank < kb.affinityRank
+				}
+				// 3. pressureBucket ASC
+				if ka.pressureBucket != kb.pressureBucket {
+					return ka.pressureBucket < kb.pressureBucket
+				}
+				// 4. otherDistinctUsers == 0 soft exclusivity + ecosystemMatchRank (+ fewer other users)
+				if ka.otherUsersIdleRank != kb.otherUsersIdleRank {
+					return ka.otherUsersIdleRank < kb.otherUsersIdleRank
+				}
+				if ka.ecoRank != kb.ecoRank {
+					return ka.ecoRank < kb.ecoRank
+				}
+				if ka.otherDistinctUsers != kb.otherDistinctUsers {
+					return ka.otherDistinctUsers < kb.otherDistinctUsers
+				}
+				// 5. Tier preference rank
+				if ka.tierPrefRank != kb.tierPrefRank {
+					return ka.tierPrefRank < kb.tierPrefRank
+				}
+				// 6. Free main-session slot ratio (freeSlots / maxMain) DESC via exact cross-product
+				lhs := ka.freeSlots * kb.maxMain
+				rhs := kb.freeSlots * ka.maxMain
+				if lhs != rhs {
+					return lhs > rhs
+				}
+				// 7. Deterministic 5-minute time-bucket SHA-256 hash lexicographic ASC
+				if cmp := bytes.Compare(ka.slotHash[:], kb.slotHash[:]); cmp != 0 {
+					return cmp < 0
+				}
+				return ka.accountID < kb.accountID
+			})
+			for pos, idx := range orderIdx {
+				tierSlice[preps[pos].slotIdx] = preps[idx].acc
+			}
+		}
+
 		start = end
 	}
-	return ordered
+	return ordered, meta
 }

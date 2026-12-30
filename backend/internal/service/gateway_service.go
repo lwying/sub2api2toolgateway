@@ -930,6 +930,7 @@ type GatewayService struct {
 	cellGatewayMu         sync.RWMutex
 	cellGateway           cellgateway.Turnstile
 	cellLedger            cellgateway.CellLedgerPort
+	userIntensityResolver *UserIntensityResolver
 	accountRepo           AccountRepository
 	groupRepo             GroupRepository
 	usageLogRepo          UsageLogRepository

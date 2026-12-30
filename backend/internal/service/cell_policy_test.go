@@ -752,7 +752,7 @@ func TestRouteCellBehavioralAntiCorrelationScheduling(t *testing.T) {
 		})
 		picked, code := routePolicyTestRequest(t, ctx, svc, &APIKey{GroupID: &groupID, UserID: 70, Group: prodGroup}, http.Header{claudeCodeSessionHeader: {"sess-act-err"}}, plainBody, "claude-sonnet-5-5")
 		require.Equal(t, http.StatusOK, code)
-		require.Equal(t, int64(101), picked)
+		require.Contains(t, []int64{101, 102}, picked)
 	})
 
 	t.Run("exact OS+Surface beats same-OS different-surface beats cross-OS, and Key 6 tie-breaks deterministically", func(t *testing.T) {

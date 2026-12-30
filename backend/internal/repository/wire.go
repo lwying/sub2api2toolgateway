@@ -110,6 +110,8 @@ var ProviderSet = wire.NewSet(
 	NewAffiliateRepository,
 	NewUserPlatformQuotaRepository,     // T14: user × platform quota
 	NewUserPlatformQuotaServiceAdapter, // T14: adapter → service.UserPlatformQuotaRepository
+	NewUserIntensityRepository,         // TIS-01: user intensity usage_logs repository
+	NewUserIntensityCache,              // TIS-01: user intensity Redis L2 cache
 
 	// Cache implementations
 	NewGatewayCache,

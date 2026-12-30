@@ -398,6 +398,56 @@ func (s *cellPinStore) HasToolWait(ctx context.Context, k service.CellSessionKey
 	return waiting, err
 }
 
+// TenantWarmAffinityCells returns candidate Cell affinity entries ordered by
+// descending soft affinity for (group_id, user_id), carrying HasActiveUserHold,
+// LastSeenAt, and Rank (0-based). Reuses existing tables with zero schema migrations.
+func (s *cellPinStore) TenantWarmAffinityCells(ctx context.Context, groupID, userID int64) ([]service.CellWarmAffinityEntry, error) {
+	if s == nil || s.db == nil || groupID <= 0 || userID <= 0 {
+		return nil, nil
+	}
+	provSec := int64(cellProvisionalHoldTTL / time.Second)
+	termSec := int64(cellTerminalHoldTTL / time.Second)
+	activeSec := int64(cellActiveHoldTTL / time.Second)
+	rows, err := s.db.QueryContext(ctx, `WITH affinity AS (
+		SELECT h.account_id, 2 AS tier, MAX(h.updated_at) AS last_at
+		FROM tool_gateway_run_holds h
+		WHERE h.group_id = $4 AND h.user_id = $5
+		  AND NOT h.terminal_seen
+		  AND NOT `+sqlStaleRunHoldPredicate+`
+		GROUP BY h.account_id
+		UNION ALL
+		SELECT b.account_id, 1 AS tier, MAX(b.updated_at) AS last_at
+		FROM tool_gateway_session_bindings b
+		WHERE b.group_id = $4 AND b.user_id = $5
+		  AND b.expires_at > clock_timestamp()
+		GROUP BY b.account_id
+	)
+	SELECT account_id,
+	       (MAX(tier) >= 2) AS has_active_user_hold,
+	       MAX(last_at) AS last_seen_at
+	FROM affinity
+	GROUP BY account_id
+	ORDER BY MAX(tier) DESC, MAX(last_at) DESC, account_id ASC
+	LIMIT 16`, provSec, termSec, activeSec, groupID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var entries []service.CellWarmAffinityEntry
+	for rows.Next() {
+		var entry service.CellWarmAffinityEntry
+		if err := rows.Scan(&entry.AccountID, &entry.HasActiveUserHold, &entry.LastSeenAt); err != nil {
+			return nil, err
+		}
+		entry.Rank = len(entries)
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
 // TenantAffinityCells returns candidate Cell account IDs ordered by descending
 // soft affinity for (group_id, user_id), prioritizing active non-expired
 // tool_gateway_run_holds ahead of recent unexpired tool_gateway_session_bindings.
@@ -447,9 +497,9 @@ func (s *cellPinStore) TenantAffinityCells(ctx context.Context, groupID, userID 
 }
 
 // CellActivitySnapshots returns a batched per-Cell map of active non-expired
-// run holds (tool_gateway_run_holds) and recent 2h distinct users
-// (tool_gateway_session_bindings union active holds) with zero PostgreSQL
-// schema migrations.
+// run holds (NOT terminal_seen), total non-expired physical run holds (including
+// terminal_seen 5-minute short fences, 1:1 with Begin capacity), and recent 2h
+// distinct users with zero PostgreSQL schema migrations.
 func (s *cellPinStore) CellActivitySnapshots(ctx context.Context, groupID int64, accountIDs []int64) (map[int64]service.CellActivitySnapshot, error) {
 	out := make(map[int64]service.CellActivitySnapshot)
 	if len(accountIDs) == 0 {
@@ -477,14 +527,15 @@ func (s *cellPinStore) CellActivitySnapshots(ctx context.Context, groupID int64,
 	termSec := int64(cellTerminalHoldTTL / time.Second)
 	activeSec := int64(cellActiveHoldTTL / time.Second)
 	rows, err := s.db.QueryContext(ctx, `WITH live_holds AS (
-		SELECT h.account_id, h.group_id, h.user_id
+		SELECT h.account_id, h.group_id, h.user_id, h.terminal_seen
 		FROM tool_gateway_run_holds h
 		WHERE h.account_id = ANY($4)
-		  AND NOT h.terminal_seen
 		  AND NOT `+sqlStaleRunHoldPredicate+`
 	),
-	active_holds AS (
-		SELECT account_id, COUNT(*)::int AS active_holds
+	hold_counts AS (
+		SELECT account_id,
+		       COUNT(*) FILTER (WHERE NOT terminal_seen)::int AS active_holds,
+		       COUNT(*)::int AS total_holds
 		FROM live_holds
 		GROUP BY account_id
 	),
@@ -500,14 +551,16 @@ func (s *cellPinStore) CellActivitySnapshots(ctx context.Context, groupID int64,
 			UNION
 			SELECT lh.account_id, lh.user_id
 			FROM live_holds lh
-			WHERE ($5::bigint = 0 OR lh.group_id = $5)
+			WHERE NOT lh.terminal_seen
+			  AND ($5::bigint = 0 OR lh.group_id = $5)
 		) u
 		GROUP BY account_id
 	)
 	SELECT COALESCE(a.account_id, r.account_id) AS account_id,
 	       COALESCE(a.active_holds, 0)::int AS active_holds,
+	       COALESCE(a.total_holds, 0)::int AS total_holds,
 	       COALESCE(r.recent_distinct_users, 0)::int AS recent_distinct_users
-	FROM active_holds a
+	FROM hold_counts a
 	FULL OUTER JOIN recent_users r ON r.account_id = a.account_id`, provSec, termSec, activeSec, pq.Array(ids), groupID)
 	if err != nil {
 		return nil, err
@@ -516,7 +569,7 @@ func (s *cellPinStore) CellActivitySnapshots(ctx context.Context, groupID int64,
 	for rows.Next() {
 		var id int64
 		var snap service.CellActivitySnapshot
-		if err := rows.Scan(&id, &snap.ActiveHolds, &snap.Recent2hDistinctUsers); err != nil {
+		if err := rows.Scan(&id, &snap.ActiveHolds, &snap.TotalHolds, &snap.Recent2hDistinctUsers); err != nil {
 			return nil, err
 		}
 		out[id] = snap

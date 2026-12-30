@@ -285,17 +285,17 @@ func TestCellPinStoreCellActivitySnapshots(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
 
-		mock.ExpectQuery("WITH live_holds AS \\(.*tool_gateway_run_holds.*tool_gateway_session_bindings.*interval '2 hours'.*FULL OUTER JOIN recent_users").
+		mock.ExpectQuery("WITH live_holds AS \\(.*tool_gateway_run_holds.*hold_counts AS \\(.*tool_gateway_session_bindings.*interval '2 hours'.*FULL OUTER JOIN recent_users").
 			WithArgs(provSec, termSec, activeSec, pq.Array([]int64{101, 102}), int64(42)).
-			WillReturnRows(sqlmock.NewRows([]string{"account_id", "active_holds", "recent_distinct_users"}).
-				AddRow(int64(101), 1, 2).
-				AddRow(int64(102), 0, 1))
+			WillReturnRows(sqlmock.NewRows([]string{"account_id", "active_holds", "total_holds", "recent_distinct_users"}).
+				AddRow(int64(101), 1, 2, 2).
+				AddRow(int64(102), 0, 1, 1))
 
 		store := &cellPinStore{db: db}
 		got, err := store.CellActivitySnapshots(t.Context(), 42, []int64{101, 0, -3, 102, 101})
 		require.NoError(t, err)
-		require.Equal(t, service.CellActivitySnapshot{ActiveHolds: 1, Recent2hDistinctUsers: 2}, got[101])
-		require.Equal(t, service.CellActivitySnapshot{ActiveHolds: 0, Recent2hDistinctUsers: 1}, got[102])
+		require.Equal(t, service.CellActivitySnapshot{ActiveHolds: 1, TotalHolds: 2, Recent2hDistinctUsers: 2}, got[101])
+		require.Equal(t, service.CellActivitySnapshot{ActiveHolds: 0, TotalHolds: 1, Recent2hDistinctUsers: 1}, got[102])
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -560,4 +560,31 @@ func TestSQDT01_PostgresBeginStrictThresholdZeroPenetration(t *testing.T) {
 		require.True(t, p.PenetratesHardCooldown)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestCellPinStoreTenantWarmAffinityCells(t *testing.T) {
+	provSec := int64(cellProvisionalHoldTTL.Seconds())
+	termSec := int64(cellTerminalHoldTTL.Seconds())
+	activeSec := int64(cellActiveHoldTTL.Seconds())
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(-2 * time.Hour)
+	mock.ExpectQuery("WITH affinity AS \\(.*has_active_user_hold.*last_seen_at.*ORDER BY MAX\\(tier\\) DESC, MAX\\(last_at\\) DESC, account_id ASC").
+		WithArgs(provSec, termSec, activeSec, int64(42), int64(7001)).
+		WillReturnRows(sqlmock.NewRows([]string{"account_id", "has_active_user_hold", "last_seen_at"}).
+			AddRow(int64(101), true, t1).
+			AddRow(int64(102), false, t2))
+
+	store := &cellPinStore{db: db}
+	entries, err := store.TenantWarmAffinityCells(t.Context(), 42, 7001)
+	require.NoError(t, err)
+	require.Equal(t, []service.CellWarmAffinityEntry{
+		{AccountID: 101, HasActiveUserHold: true, LastSeenAt: t1, Rank: 0},
+		{AccountID: 102, HasActiveUserHold: false, LastSeenAt: t2, Rank: 1},
+	}, entries)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -800,4 +800,163 @@ func RunCellLedgerContractSuite(t *testing.T, newHarness func(t *testing.T) Cell
 			t.Fatalf("single-session concurrency = %d, want 1", singleAcc.Concurrency)
 		}
 	})
+
+	t.Run("TIST05_TotalHoldsWarmAffinityAndTierDefaultStickyParity", func(t *testing.T) {
+		h := newHarness(t)
+		ctx := t.Context()
+		gid := h.CreateGroup(ctx, "tg-tist05-parity-"+NewFenceUUID()[:8], "[non-prod]", domain.PlatformAnthropic)
+		nodeID := "node-tist05-" + NewFenceUUID()[:8]
+		origin := "https://" + nodeID + ".example"
+		ready := true
+		authLogin := "login"
+		tierMax20x := SubscriptionTierMax20x
+		tierPro := SubscriptionTierPro
+		obs := time.Now().UTC().Format(time.RFC3339Nano)
+		futureReset := time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339Nano)
+
+		rec, err := h.Ledger.SyncNodeBatch(ctx, &NodeSyncBatch{
+			SchemaVersion:  SyncSchemaVersion,
+			NodeID:         nodeID,
+			IngressBaseURL: origin,
+			TargetGroupID:  gid,
+			Cells: []NodeSyncCellInput{
+				{
+					CellID:           "cell-pro-full",
+					Name:             nodeID + "/cell-pro-full",
+					APIKey:           "agw_tist05_pro_" + NewFenceUUID()[:8],
+					Revision:         1,
+					Concurrency:      2,
+					MaxScopes:        4,
+					MaxMainSessions:  2,
+					AuthMode:         &authLogin,
+					SubscriptionTier: &tierPro,
+					NodeSchedulable:  &ready,
+					FreshEmptyVolume: true,
+					QuotaSnapshot: map[string]any{
+						"observed_at": obs,
+						"windows": []any{
+							map[string]any{"kind": "five_hour", "utilization": 86.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+						},
+					},
+				},
+				{
+					CellID:           "cell-max20x-open",
+					Name:             nodeID + "/cell-max20x-open",
+					APIKey:           "agw_tist05_max20_" + NewFenceUUID()[:8],
+					Revision:         1,
+					Concurrency:      2,
+					MaxScopes:        4,
+					MaxMainSessions:  2,
+					AuthMode:         &authLogin,
+					SubscriptionTier: &tierMax20x,
+					NodeSchedulable:  &ready,
+					FreshEmptyVolume: true,
+					QuotaSnapshot: map[string]any{
+						"observed_at": obs,
+						"windows": []any{
+							map[string]any{"kind": "five_hour", "utilization": 91.0, "freshness": "fresh", "observed_at": obs, "resets_at": futureReset},
+						},
+					},
+				},
+			},
+		}, h.Cipher)
+		if err != nil {
+			t.Fatalf("SyncNodeBatch failed: %v", err)
+		}
+		if len(rec.Items) != 2 {
+			t.Fatalf("expected 2 synced items, got %d", len(rec.Items))
+		}
+		proID := rec.Items[0].AccountID
+		max20ID := rec.Items[1].AccountID
+		h.BindAccountGroups(ctx, proID, []int64{gid})
+		h.BindAccountGroups(ctx, max20ID, []int64{gid})
+		if _, err := h.Ledger.AdmitCell(ctx, proID); err != nil {
+			t.Fatalf("AdmitCell pro failed: %v", err)
+		}
+		if _, err := h.Ledger.AdmitCell(ctx, max20ID); err != nil {
+			t.Fatalf("AdmitCell max20 failed: %v", err)
+		}
+
+		// 1. Tier-aware default Sticky-only latch parity: Pro latched at 86% (default 85%), Max 20x NOT latched at 91% (default 93%)!
+		proLatched, err := h.Ledger.IsGroupStickyLatched(ctx, proID, gid)
+		if err != nil || !proLatched {
+			t.Fatalf("Pro at 86%% must be sticky-latched under default 85%%, got %v err=%v", proLatched, err)
+		}
+		max20Latched, err := h.Ledger.IsGroupStickyLatched(ctx, max20ID, gid)
+		if err != nil || max20Latched {
+			t.Fatalf("Max 20x at 91%% must NOT be sticky-latched under default 93%%, got %v err=%v", max20Latched, err)
+		}
+
+		max20Acc, err := h.Ledger.GetAccount(ctx, max20ID)
+		if err != nil {
+			t.Fatalf("GetAccount max20 failed: %v", err)
+		}
+		max20Target := max20Acc.TargetDigest()
+
+		// 2. Create 1 terminal_seen=true short fence + 1 active tool_wait hold on Max 20x -> ActiveHolds=1, TotalHolds=2!
+		const userA int64 = 8501
+		const userB int64 = 8502
+		sessTerm := "sess-tist05-term-" + NewFenceUUID()
+		err = h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: gid, User: userA, ID: sessTerm},
+				Account: max20ID,
+				Target:  max20Target,
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(c context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			active, aErr := seg.MarkDispatched().Accept(c)
+			if aErr != nil {
+				return nil, aErr
+			}
+			return active.MarkDisconnectFenced(c)
+		})
+		if err != nil {
+			t.Fatalf("Max 20x at 91%% must admit new session and create short fence, got %v", err)
+		}
+
+		sessActive := "sess-tist05-active-" + NewFenceUUID()
+		err = h.Ledger.SelectAndLease(ctx, LeaseRequest{
+			Post: CellPost{
+				Key:     SessionKey{Group: gid, User: userB, ID: sessActive},
+				Account: max20ID,
+				Target:  max20Target,
+				Fence:   NewFenceUUID(),
+				Model:   "claude-sonnet-5-5",
+			},
+			Bound: false,
+		}, func(c context.Context, seg *ProvisionalSegment) (LeaseDisposition, error) {
+			active, aErr := seg.MarkDispatched().Accept(c)
+			if aErr != nil {
+				return nil, aErr
+			}
+			return active.CompleteToolWait(c)
+		})
+		if err != nil {
+			t.Fatalf("Max 20x second session failed: %v", err)
+		}
+
+		// 3. SnapshotFleet must report ActiveHolds=1, TotalHolds=2, and WarmAffinity parity for both users!
+		snapA, err := h.Ledger.SnapshotFleet(ctx, FleetSnapshotRequest{GroupID: gid, UserID: userA})
+		if err != nil {
+			t.Fatalf("SnapshotFleet userA failed: %v", err)
+		}
+		act := snapA.Activity[max20ID]
+		if act.ActiveHolds != 1 || act.TotalHolds != 2 {
+			t.Fatalf("expected ActiveHolds=1, TotalHolds=2 (1 active + 1 terminal_seen short fence), got %+v", act)
+		}
+		if len(snapA.WarmAffinity) != 1 || snapA.WarmAffinity[0].AccountID != max20ID || snapA.WarmAffinity[0].HasActiveUserHold || snapA.WarmAffinity[0].LastSeenAt.IsZero() || snapA.WarmAffinity[0].Rank != 0 {
+			t.Fatalf("expected userA WarmAffinity=[{AccountID:%d, HasActiveUserHold:false, non-zero LastSeenAt, Rank:0}], got %+v", max20ID, snapA.WarmAffinity)
+		}
+
+		snapB, err := h.Ledger.SnapshotFleet(ctx, FleetSnapshotRequest{GroupID: gid, UserID: userB})
+		if err != nil {
+			t.Fatalf("SnapshotFleet userB failed: %v", err)
+		}
+		if len(snapB.WarmAffinity) != 1 || snapB.WarmAffinity[0].AccountID != max20ID || !snapB.WarmAffinity[0].HasActiveUserHold || snapB.WarmAffinity[0].LastSeenAt.IsZero() || snapB.WarmAffinity[0].Rank != 0 {
+			t.Fatalf("expected userB WarmAffinity=[{AccountID:%d, HasActiveUserHold:true, non-zero LastSeenAt, Rank:0}], got %+v", max20ID, snapB.WarmAffinity)
+		}
+	})
 }

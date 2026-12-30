@@ -116,6 +116,26 @@ func (s *GatewayService) CellLedger() cellgateway.CellLedgerPort {
 	return s.cellLedger
 }
 
+// SetUserIntensityResolver wires the TIS-01 UserIntensityResolver into GatewayService.
+func (s *GatewayService) SetUserIntensityResolver(r *UserIntensityResolver) {
+	if s == nil {
+		return
+	}
+	s.cellGatewayMu.Lock()
+	s.userIntensityResolver = r
+	s.cellGatewayMu.Unlock()
+}
+
+// UserIntensityResolver returns the configured UserIntensityResolver, or nil when unset.
+func (s *GatewayService) UserIntensityResolver() *UserIntensityResolver {
+	if s == nil {
+		return nil
+	}
+	s.cellGatewayMu.RLock()
+	defer s.cellGatewayMu.RUnlock()
+	return s.userIntensityResolver
+}
+
 func cellTarget(a *Account) [32]byte {
 	id, _ := a.Extra["cell_id"].(string)
 	if a.GetCredential("cell_key_ciphertext") != "" && a.GetCredential("api_key") == "" {
@@ -374,6 +394,15 @@ func (s *GatewayService) BuildCellSegmentHooks(
 				return 0
 			}
 			return s.settingService.GetAccountSchedulingThresholds(ctx)[PlatformAnthropic]
+		},
+		ResolveUserIntensity: func(ctx context.Context, userID int64) string {
+			if s == nil {
+				return UserIntensityMedium
+			}
+			if r := s.UserIntensityResolver(); r != nil {
+				return r.Resolve(ctx, userID)
+			}
+			return UserIntensityMedium
 		},
 		ListCandidateAccounts: func(ctx context.Context, groupID int64, _ string) ([]cellgateway.CellAccount, bool, error) {
 			if s == nil || (s.schedulerSnapshot == nil && s.accountRepo == nil) {
