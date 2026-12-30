@@ -896,39 +896,48 @@ func TestToolGatewayMessagesAntiCorrelationSchedulingAndWirePassthrough(t *testi
 		var wireHashes [][32]byte
 		h, _ := newCellRoutingTestHandler(t, group, []*service.Account{cellA, cellB}, ledger, okReply(&hitKeys, &wireHashes))
 
-		// 1. User 1 (Windows Desktop) takes Cell A (lowest ID among two pure-idle Priority=1 Cells).
+		// 1. User 1 (Windows Desktop) takes whichever pure-idle Priority=1 Cell wins the 5-minute SHA-256 hash bucket.
 		w := postAsUser(h, group, 1, "u1-sess-1", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1])
+		firstKey := hitKeys[len(hitKeys)-1]
+		require.Contains(t, []string{"key-cell-a", "key-cell-b"}, firstKey)
+		var firstID, otherID int64
+		var otherKey string
+		if firstKey == "key-cell-a" {
+			firstID, otherKey, otherID = cellA.ID, "key-cell-b", cellB.ID
+		} else {
+			firstID, otherKey, otherID = cellB.ID, "key-cell-a", cellA.ID
+		}
+		require.NotEqual(t, firstID, otherID)
 		require.Equal(t, sha256.Sum256([]byte(winDesktopBody)), wireHashes[len(wireHashes)-1], "forwarded body SHA-256 must match inbound bytes")
 
-		// 2. Returning User 1 starts a 2nd new session -> MUST stay on Cell A (not steal pure-idle Cell B).
+		// 2. Returning User 1 starts a 2nd new session -> MUST stay on firstKey (not steal pure-idle otherKey).
 		w = postAsUser(h, group, 1, "u1-sess-2", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "returning User 1 must stay on own Cell A")
+		require.Equal(t, firstKey, hitKeys[len(hitKeys)-1], "returning User 1 must stay on own Cell")
 
-		// 3. Brand-new User 2 (macOS CLI) -> MUST route 100% to pure-idle Cell B.
+		// 3. Brand-new User 2 (macOS CLI) -> MUST route 100% to pure-idle otherKey.
 		w = postAsUser(h, group, 2, "u2-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, "key-cell-b", hitKeys[len(hitKeys)-1], "brand-new User 2 must route to pure-idle Cell B")
+		require.Equal(t, otherKey, hitKeys[len(hitKeys)-1], "brand-new User 2 must route to pure-idle sibling Cell")
 		require.Equal(t, sha256.Sum256([]byte(macCLIBody)), wireHashes[len(wireHashes)-1], "forwarded macOS body SHA-256 must match inbound bytes")
 
-		// Now BOTH Cell A (windows+desktop, 1 user) and Cell B (macos+cli, 1 user) have recent activity (no pure-idle cells left).
-		// 4. Brand-new User 3 (macOS CLI) -> prefers macOS Cell B over Windows Cell A.
+		// Now BOTH firstKey (windows+desktop, 1 user) and otherKey (macos+cli, 1 user) have recent activity (no pure-idle cells left).
+		// 4. Brand-new User 3 (macOS CLI) -> prefers macOS otherKey over Windows firstKey.
 		w = postAsUser(h, group, 3, "u3-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, "key-cell-b", hitKeys[len(hitKeys)-1], "macOS request must prefer macOS Cell B")
+		require.Equal(t, otherKey, hitKeys[len(hitKeys)-1], "macOS request must prefer macOS Cell")
 
-		// 5. Brand-new User 4 (Windows Desktop) -> prefers Windows Desktop Cell A over macOS Cell B.
+		// 5. Brand-new User 4 (Windows Desktop) -> prefers Windows Desktop firstKey over macOS otherKey.
 		w = postAsUser(h, group, 4, "u4-sess-1", "claude-cli/2.1.76 (external, claude-desktop)", winDesktopBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "Windows Desktop request must prefer Windows Desktop Cell A")
+		require.Equal(t, firstKey, hitKeys[len(hitKeys)-1], "Windows Desktop request must prefer Windows Desktop Cell")
 
-		// 6. When Cell B is at max_main_sessions (ErrCellBusy), brand-new User 5 (macOS) smoothly falls back to Cell A (200 OK, zero false rejection).
-		seedMaxMainSessionsBusy(ledger, group.ID, cellB.ID)
+		// 6. When otherID is at max_main_sessions (ErrCellBusy), brand-new User 5 (macOS) smoothly falls back to firstKey (200 OK, zero false rejection).
+		seedMaxMainSessionsBusy(ledger, group.ID, otherID)
 		w = postAsUser(h, group, 5, "u5-sess-1", "claude-cli/2.1.76 (external, cli)", macCLIBody)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, "key-cell-a", hitKeys[len(hitKeys)-1], "busy Cell B must gracefully fall back to Cell A with 200 OK")
+		require.Equal(t, firstKey, hitKeys[len(hitKeys)-1], "busy Cell must gracefully fall back to sibling Cell with 200 OK")
 	})
 
 	t.Run("AC3+AC4: five_hour low-watermark balancing and strict cross-Priority primary/standby ordering", func(t *testing.T) {
