@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -404,18 +405,34 @@ func loadEmbeddedBaselineRaw() map[string]json.RawMessage {
 	return raw
 }
 
+const maxPricingDriftLogSamples = 5
+
 func logPricingDrifts(drifts []pricingDrift) {
 	if len(drifts) == 0 {
 		return
 	}
+	distinctModels := make(map[string]struct{}, len(drifts))
 	for _, d := range drifts {
-		logger.LegacyPrintf(
-			"service.pricing",
-			"[Pricing] Warning: remote catalog drift kept embedded baseline model=%s field=%s embedded_value=%v remote_value=%v",
-			d.Model,
-			d.Field,
-			d.EmbeddedValue,
-			d.RemoteValue,
-		)
+		distinctModels[d.Model] = struct{}{}
 	}
+	sampleCount := len(drifts)
+	if sampleCount > maxPricingDriftLogSamples {
+		sampleCount = maxPricingDriftLogSamples
+	}
+	samples := make([]string, 0, sampleCount)
+	for i := 0; i < sampleCount; i++ {
+		d := drifts[i]
+		samples = append(samples, fmt.Sprintf("%s.%s(%v->%v)", d.Model, d.Field, d.EmbeddedValue, d.RemoteValue))
+	}
+	sampleSummary := strings.Join(samples, ", ")
+	if remaining := len(drifts) - sampleCount; remaining > 0 {
+		sampleSummary += fmt.Sprintf(", ... +%d more", remaining)
+	}
+	logger.LegacyPrintf(
+		"service.pricing",
+		"[Pricing] Warning: remote catalog drift kept embedded baseline drifts=%d models=%d sample=[%s]",
+		len(drifts),
+		len(distinctModels),
+		sampleSummary,
+	)
 }

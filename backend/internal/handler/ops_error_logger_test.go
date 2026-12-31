@@ -2344,3 +2344,247 @@ func TestOpsErrorLoggerMiddleware_UpstreamStreamTransportErrorsAttributedToProvi
 		})
 	}
 }
+
+func TestOpsErrorLoggerMiddleware_ConflictNotFoundTooLargeTimeout(t *testing.T) {
+	t.Run("in_stream_sse_conflict_error_session_interrupted", func(t *testing.T) {
+		setupOpsErrorLogTestQueue(t, 2)
+		gin.SetMode(gin.TestMode)
+
+		const msg = "The previous turn was interrupted with an unresolved tool state. Please start a new conversation."
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			setOpsRequestContext(c, "claude-sonnet-5", true)
+			c.Header("Content-Type", "text/event-stream")
+			c.Status(http.StatusOK)
+			service.MarkOpsStreamError(c, "conflict_error", msg, http.StatusConflict)
+			_, _ = c.Writer.WriteString(
+				"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"conflict_error\",\"message\":\"" + msg + "\"}}\n\n",
+			)
+		})
+
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.NotNil(t, job.entry)
+		require.Equal(t, http.StatusConflict, job.entry.StatusCode)
+		require.Equal(t, "conflict_error", job.entry.ErrorType)
+		require.Equal(t, "request", job.entry.ErrorPhase)
+		require.Equal(t, "client", job.entry.ErrorOwner)
+		require.NotEqual(t, "platform", job.entry.ErrorOwner)
+		require.Equal(t, "client_request", job.entry.ErrorSource)
+		require.Equal(t, "P3", job.entry.Severity)
+		require.Equal(t, msg, job.entry.ErrorMessage)
+		require.NotNil(t, job.entry.UpstreamStatusCode)
+		require.Equal(t, http.StatusConflict, *job.entry.UpstreamStatusCode)
+	})
+
+	t.Run("pre_stream_http_409_conflict_error_session_busy", func(t *testing.T) {
+		setupOpsErrorLogTestQueue(t, 2)
+		gin.SetMode(gin.TestMode)
+
+		const msg = "session_busy: Another request is currently in progress for this conversation."
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			setOpsRequestContext(c, "claude-sonnet-5", true)
+			c.JSON(http.StatusConflict, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    "conflict_error",
+					"message": msg,
+				},
+			})
+		})
+
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+
+		require.Equal(t, http.StatusConflict, recorder.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.NotNil(t, job.entry)
+		require.Equal(t, http.StatusConflict, job.entry.StatusCode)
+		require.Equal(t, "conflict_error", job.entry.ErrorType)
+		require.Equal(t, "request", job.entry.ErrorPhase)
+		require.Equal(t, "client", job.entry.ErrorOwner)
+		require.Equal(t, "client_request", job.entry.ErrorSource)
+		require.Equal(t, "P3", job.entry.Severity)
+		require.Equal(t, msg, job.entry.ErrorMessage)
+	})
+
+	t.Run("pre_stream_http_409_conflict_error_with_upstream_context_preserves_type", func(t *testing.T) {
+		setupOpsErrorLogTestQueue(t, 2)
+		gin.SetMode(gin.TestMode)
+
+		const msg = "session_busy: Another request is currently in progress for this conversation."
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			setOpsRequestContext(c, "claude-sonnet-5", true)
+			service.SetOpsUpstreamError(c, http.StatusConflict, msg, "")
+			c.JSON(http.StatusConflict, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    "conflict_error",
+					"message": msg,
+				},
+			})
+		})
+
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+
+		require.Equal(t, http.StatusConflict, recorder.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.NotNil(t, job.entry)
+		require.Equal(t, http.StatusConflict, job.entry.StatusCode)
+		require.Equal(t, "conflict_error", job.entry.ErrorType)
+		require.NotEqual(t, "internal", job.entry.ErrorPhase)
+		require.NotEqual(t, "platform", job.entry.ErrorOwner)
+		require.Equal(t, "P3", job.entry.Severity)
+	})
+
+	inStreamCases := []struct {
+		name         string
+		errType      string
+		message      string
+		wantStatus   int
+		wantPhase    string
+		wantOwner    string
+		wantSource   string
+		wantSeverity string
+	}{
+		{
+			name:         "in_stream_not_found_error_404",
+			errType:      "not_found_error",
+			message:      "model_not_found",
+			wantStatus:   http.StatusNotFound,
+			wantPhase:    "request",
+			wantOwner:    "client",
+			wantSource:   "client_request",
+			wantSeverity: "P3",
+		},
+		{
+			name:         "in_stream_request_too_large_413",
+			errType:      "request_too_large",
+			message:      "Request exceeds maximum allowed size",
+			wantStatus:   http.StatusRequestEntityTooLarge,
+			wantPhase:    "request",
+			wantOwner:    "client",
+			wantSource:   "client_request",
+			wantSeverity: "P3",
+		},
+		{
+			name:         "in_stream_timeout_error_504",
+			errType:      "timeout_error",
+			message:      "Gateway timed out waiting for upstream response. Please retry.",
+			wantStatus:   http.StatusGatewayTimeout,
+			wantPhase:    "upstream",
+			wantOwner:    "provider",
+			wantSource:   "upstream_http",
+			wantSeverity: "P1",
+		},
+	}
+
+	for _, tc := range inStreamCases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 2)
+			gin.SetMode(gin.TestMode)
+
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.Use(OpsErrorLoggerMiddleware(ops))
+			router.POST("/v1/messages", func(c *gin.Context) {
+				setOpsRequestContext(c, "claude-sonnet-5", true)
+				c.Header("Content-Type", "text/event-stream")
+				c.Status(http.StatusOK)
+				_, _ = c.Writer.WriteString(
+					"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"" + tc.errType + "\",\"message\":\"" + tc.message + "\"}}\n\n",
+				)
+			})
+
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Equal(t, int64(1), OpsErrorLogQueueLength())
+			job := <-opsErrorLogQueue
+			require.NotNil(t, job.entry)
+			require.Equal(t, tc.wantStatus, job.entry.StatusCode)
+			require.Equal(t, tc.errType, job.entry.ErrorType)
+			require.Equal(t, tc.wantPhase, job.entry.ErrorPhase)
+			require.Equal(t, tc.wantOwner, job.entry.ErrorOwner)
+			require.Equal(t, tc.wantSource, job.entry.ErrorSource)
+			require.Equal(t, tc.wantSeverity, job.entry.Severity)
+			require.NotNil(t, job.entry.UpstreamStatusCode)
+			require.Equal(t, tc.wantStatus, *job.entry.UpstreamStatusCode)
+		})
+	}
+
+	t.Run("in_stream_code_only_mappings", func(t *testing.T) {
+		codeCases := []struct {
+			code       string
+			wantType   string
+			wantStatus int
+		}{
+			{code: "conflict", wantType: "conflict_error", wantStatus: http.StatusConflict},
+			{code: "session_busy", wantType: "conflict_error", wantStatus: http.StatusConflict},
+			{code: "session_interrupted", wantType: "conflict_error", wantStatus: http.StatusConflict},
+			{code: "not_found", wantType: "not_found_error", wantStatus: http.StatusNotFound},
+			{code: "request_too_large", wantType: "request_too_large", wantStatus: http.StatusRequestEntityTooLarge},
+			{code: "timeout", wantType: "timeout_error", wantStatus: http.StatusGatewayTimeout},
+		}
+		for _, cc := range codeCases {
+			body := "event: error\ndata: {\"type\":\"error\",\"code\":\"" + cc.code + "\",\"message\":\"msg\"}\n\n"
+			parsed := parseOpsErrorResponse([]byte(body))
+			require.True(t, parsed.StreamFailure, cc.code)
+			require.Equal(t, cc.wantType, parsed.ErrorType, cc.code)
+			require.Equal(t, cc.wantStatus, inferStreamFailureStatus(nil, parsed), cc.code)
+		}
+	})
+
+	t.Run("in_stream_generic_type_falls_back_to_marked_stream_error_status", func(t *testing.T) {
+		setupOpsErrorLogTestQueue(t, 2)
+		gin.SetMode(gin.TestMode)
+
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			setOpsRequestContext(c, "claude-sonnet-5", true)
+			c.Header("Content-Type", "text/event-stream")
+			c.Status(http.StatusOK)
+			service.MarkOpsStreamError(c, "api_error", "Service temporarily unavailable", http.StatusServiceUnavailable)
+			_, _ = c.Writer.WriteString(
+				"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Service temporarily unavailable\"}}\n\n",
+			)
+		})
+
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.NotNil(t, job.entry)
+		require.Equal(t, http.StatusServiceUnavailable, job.entry.StatusCode)
+	})
+
+	t.Run("garbage_error_type_still_rejected", func(t *testing.T) {
+		for _, known := range []string{"conflict_error", "not_found_error", "request_too_large", "timeout_error"} {
+			require.True(t, isKnownOpsErrorType(known), "expected known: %s", known)
+		}
+		for _, garbage := range []string{"<nil>", "null", "", "totally_unknown_error"} {
+			require.False(t, isKnownOpsErrorType(garbage), "expected rejected: %q", garbage)
+			require.Equal(t, "api_error", normalizeOpsErrorType(garbage, ""), "expected normalized to api_error: %q", garbage)
+		}
+	})
+}

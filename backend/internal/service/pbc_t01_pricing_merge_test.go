@@ -101,11 +101,14 @@ func TestPBCT01_RemoteDriftLocksClaudeSonnet5AndPreservesOpusPriorityAndLogsWarn
 		require.InDelta(t, 0.0412, fastCost.ActualCost, 1e-10, opusModel)
 	}
 
-	// 3. Structured WARN drift log MUST contain model, field, embedded value, remote value.
-	require.True(t, logSink.ContainsMessageAtLevel("claude-sonnet-5", "warn"), "expected WARN drift log for claude-sonnet-5")
-	require.True(t, logSink.ContainsMessageAtLevel("cache_read_input_token_cost", "warn"), "expected WARN drift log field name")
-	require.True(t, logSink.ContainsMessageAtLevel("claude-opus-5-6", "warn"), "expected WARN drift log for claude-opus-5-6")
-	require.True(t, logSink.ContainsMessageAtLevel("input_cost_per_token_priority", "warn"), "expected WARN drift log for missing priority field")
+	// 3. Structured WARN drift log MUST aggregate all drifts into a single summary line.
+	warns := countPricingDriftWarnLogs(logSink)
+	require.Len(t, warns, 1, "expected a single aggregated WARN drift summary log")
+	require.Contains(t, warns[0], "remote catalog drift kept embedded baseline")
+	require.Contains(t, warns[0], "drifts=15")
+	require.Contains(t, warns[0], "models=3")
+	require.Contains(t, warns[0], "input_cost_per_token_priority")
+	require.Contains(t, warns[0], "... +10 more")
 }
 
 func TestPBCT01_EmbeddedBaselineProtectsAll11CoreModelsAndAliasesWithoutFallbackFile(t *testing.T) {

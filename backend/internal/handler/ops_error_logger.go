@@ -2191,6 +2191,16 @@ func inferResponsesFailedOpsErrorType(code string) string {
 		return "permission_error"
 	case "invalid_request", "context_length_exceeded":
 		return "invalid_request_error"
+	case "conflict", "conflict_error", "session_busy", "session_interrupted", "turn_interrupted", "conversation_history_diverged":
+		return "conflict_error"
+	case "not_found", "not_found_error":
+		return "not_found_error"
+	case "model_not_found":
+		return "model_not_found"
+	case "request_too_large", "payload_too_large":
+		return "request_too_large"
+	case "timeout", "timeout_error", "gateway_timeout", "deadline_exceeded":
+		return "timeout_error"
 	case "server_is_overloaded":
 		return "overloaded_error"
 	case "service_unavailable", "service_unavailable_error", "server_error":
@@ -2206,7 +2216,7 @@ func inferResponsesFailedOpsErrorType(code string) string {
 	}
 }
 
-func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
+func inferStreamFailureStatus(c *gin.Context, parsed parsedOpsError) int {
 	if parsed.StatusCode >= 400 && parsed.StatusCode <= 599 {
 		return parsed.StatusCode
 	}
@@ -2217,6 +2227,14 @@ func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
 		return http.StatusForbidden
 	case "invalid_request", "context_length_exceeded":
 		return http.StatusBadRequest
+	case "conflict", "conflict_error", "session_busy", "session_interrupted", "turn_interrupted", "conversation_history_diverged":
+		return http.StatusConflict
+	case "not_found", "not_found_error", "model_not_found":
+		return http.StatusNotFound
+	case "request_too_large", "payload_too_large":
+		return http.StatusRequestEntityTooLarge
+	case "timeout", "timeout_error", "gateway_timeout", "deadline_exceeded":
+		return http.StatusGatewayTimeout
 	case "server_is_overloaded":
 		return http.StatusServiceUnavailable
 	case "service_unavailable", "service_unavailable_error", "server_error":
@@ -2234,8 +2252,22 @@ func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
 		return http.StatusUnauthorized
 	case "invalid_request_error":
 		return http.StatusBadRequest
+	case "conflict_error":
+		return http.StatusConflict
+	case "not_found_error", "model_not_found":
+		return http.StatusNotFound
+	case "request_too_large":
+		return http.StatusRequestEntityTooLarge
+	case "timeout_error":
+		return http.StatusGatewayTimeout
 	case "overloaded_error", "service_unavailable_error":
 		return http.StatusServiceUnavailable
+	}
+
+	if c != nil {
+		if streamErr, ok := service.GetOpsStreamError(c); ok && streamErr.IntendedStatus >= 400 && streamErr.IntendedStatus <= 599 {
+			return streamErr.IntendedStatus
+		}
 	}
 
 	return http.StatusBadGateway
@@ -2298,7 +2330,10 @@ func isKnownOpsErrorType(t string) bool {
 		"service_unavailable_error",
 		"api_error",
 		"not_found_error",
-		"forbidden_error":
+		"forbidden_error",
+		"conflict_error",
+		"timeout_error",
+		"request_too_large":
 		return true
 	}
 	return false
@@ -2343,9 +2378,9 @@ func classifyOpsPhase(errType, message, code string) string {
 			return "request"
 		}
 		return "upstream"
-	case "invalid_request_error", "permission_error", "forbidden_error", "not_found_error", "model_not_found":
+	case "invalid_request_error", "permission_error", "forbidden_error", "not_found_error", "model_not_found", "conflict_error", "request_too_large":
 		return "request"
-	case "upstream_error", "overloaded_error":
+	case "upstream_error", "overloaded_error", "timeout_error":
 		return "upstream"
 	case "api_error":
 		if isOpsNoAvailableAccountMessage(msg) {
@@ -2369,7 +2404,7 @@ func isOpsGatewayPolicyRateLimit(c *gin.Context, status int) bool {
 
 func classifyOpsSeverity(errType string, status int) string {
 	switch errType {
-	case "invalid_request_error", "authentication_error", "permission_error", "forbidden_error", "not_found_error", "model_not_found", "billing_error", "subscription_error":
+	case "invalid_request_error", "authentication_error", "permission_error", "forbidden_error", "not_found_error", "model_not_found", "billing_error", "subscription_error", "conflict_error", "request_too_large":
 		return "P3"
 	}
 	if status >= 500 {
