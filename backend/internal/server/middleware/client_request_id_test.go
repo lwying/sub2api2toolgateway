@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -65,4 +66,36 @@ func TestClientRequestIDPreservesExistingContextID(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, "existing-client-request-id", w.Body.String())
 	require.Equal(t, "existing-client-request-id", w.Header().Get(clientRequestIDHeader))
+}
+
+func TestClientRequestIDStandaloneUpdatesContextLoggerOnInvalidRegeneration(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sink := initMiddlewareTestLogger(t)
+
+	router := gin.New()
+	router.Use(ClientRequestID())
+	router.GET("/", func(c *gin.Context) {
+		logger.FromContext(c.Request.Context()).Info("standalone.cid_regenerated")
+		value, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+		c.String(http.StatusOK, value)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req = req.WithContext(context.WithValue(req.Context(), ctxkey.ClientRequestID, strings.Repeat("x", 200)))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	regenerated := w.Body.String()
+	require.Len(t, regenerated, 36)
+
+	var found *logger.LogEvent
+	for _, ev := range sink.list() {
+		if ev != nil && ev.Message == "standalone.cid_regenerated" {
+			found = ev
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, regenerated, found.Fields["client_request_id"])
 }

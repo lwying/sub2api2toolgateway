@@ -23,24 +23,31 @@ func ClientRequestID() gin.HandlerFunc {
 			return
 		}
 
-		if v, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(v) != "" {
-			var valid bool
-			v, valid = normalizeCorrelationID(v)
-			if !valid {
-				v = uuid.New().String()
-			}
-			c.Header(clientRequestIDHeader, v)
-			ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, v)
-			c.Request = c.Request.WithContext(ctx)
-			c.Next()
-			return
+		ctx := c.Request.Context()
+		rawID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
+		id, valid := normalizeCorrelationID(rawID)
+		if !valid {
+			id = uuid.New().String()
 		}
 
-		id := uuid.New().String()
 		c.Header(clientRequestIDHeader, id)
-		ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, id)
-		requestLogger := logger.FromContext(ctx).With(zap.String("client_request_id", strings.TrimSpace(id)))
-		ctx = logger.IntoContext(ctx, requestLogger)
+		ctx = context.WithValue(ctx, ctxkey.ClientRequestID, id)
+
+		if managed, _ := ctx.Value(requestLoggerManagedKey).(bool); managed {
+			requestID, _ := ctx.Value(ctxkey.RequestID).(string)
+			requestID, validRequestID := normalizeCorrelationID(requestID)
+			if !validRequestID {
+				requestID = ""
+			}
+			reqLogger, boundKeys := buildRequestContextLogger(c, requestID, id)
+			ctx = withRequestLoggerBoundKeys(ctx, boundKeys)
+			ctx = logger.IntoContext(ctx, reqLogger)
+		} else if !RequestLoggerHasBoundKey(ctx, "client_request_id") {
+			reqLogger := logger.FromContext(ctx).With(zap.String("client_request_id", strings.TrimSpace(id)))
+			ctx = appendRequestLoggerBoundKey(ctx, "client_request_id")
+			ctx = logger.IntoContext(ctx, reqLogger)
+		}
+
 		c.Request = c.Request.WithContext(ctx)
 		c.Next()
 	}

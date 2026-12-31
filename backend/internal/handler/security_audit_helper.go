@@ -108,6 +108,7 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 	request := buildSecurityAuditRequestFromLegacy(apiKey, legacyInput, body, stage)
 	request.AccountID = legacyInput.AccountID
 	request.SkipLegacy = deferredLegacy
+	includeRequestID := !middleware2.RequestLoggerHasBoundKey(c.Request.Context(), "request_id")
 	if isSecurityAuditWebSocketStage(request.Stage) {
 		if turnNo, ok := securityAuditWSTurn(c); ok {
 			bodyHash := sha256.Sum256(body)
@@ -115,50 +116,69 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 				if entry, ok := cached.(securityAuditWSDedupeEntry); ok &&
 					entry.stage == request.Stage && entry.turn == turnNo && entry.bodyHash == bodyHash {
 					decision := entry.decision
-					logSecurityAuditDone(reqLog, request, decision, true)
+					logSecurityAuditDone(reqLog, request, decision, true, includeRequestID)
 					return &decision
 				}
 			}
-			logSecurityAuditStart(reqLog, request, len(body), false)
+			logSecurityAuditStart(reqLog, request, len(body), false, includeRequestID)
 			decision := coordinator.Check(c.Request.Context(), request)
 			if decision.Kind == securityaudit.DecisionAllow {
 				c.Set(securityAuditWSDedupeContextKey, securityAuditWSDedupeEntry{
 					stage: request.Stage, turn: turnNo, bodyHash: bodyHash, decision: decision,
 				})
 			}
-			logSecurityAuditDone(reqLog, request, decision, false)
+			logSecurityAuditDone(reqLog, request, decision, false, includeRequestID)
 			return &decision
 		}
 	}
-	logSecurityAuditStart(reqLog, request, len(body), false)
+	logSecurityAuditStart(reqLog, request, len(body), false, includeRequestID)
 	decision := coordinator.Check(c.Request.Context(), request)
 	if decision.AllowNextStage && cacheCompletion {
 		c.Set(securityAuditCompletedContextKey, true)
 	}
-	logSecurityAuditDone(reqLog, request, decision, false)
+	logSecurityAuditDone(reqLog, request, decision, false, includeRequestID)
 	return &decision
 }
 
-func logSecurityAuditStart(reqLog *zap.Logger, request securityaudit.Request, bodyBytes int, cached bool) {
+func logSecurityAuditStart(reqLog *zap.Logger, request securityaudit.Request, bodyBytes int, cached, includeRequestID bool) {
 	if reqLog == nil {
 		return
 	}
-	reqLog.Info("security_audit.gateway_check_start",
-		zap.String("request_id", request.RequestID), zap.Int64("user_id", request.UserID),
-		zap.Int64("api_key_id", request.APIKeyID), zap.Int64p("group_id", request.GroupID),
-		zap.String("endpoint", request.Endpoint), zap.String("provider", request.Provider),
-		zap.String("protocol", request.Protocol), zap.String("model", request.Model), zap.String("stage", request.Stage),
-		zap.Int("body_bytes", bodyBytes), zap.Bool("cached", cached))
+	fields := make([]zap.Field, 0, 11)
+	if includeRequestID {
+		fields = append(fields, zap.String("request_id", request.RequestID))
+	}
+	fields = append(fields,
+		zap.Int64("user_id", request.UserID),
+		zap.Int64("api_key_id", request.APIKeyID),
+		zap.Int64p("group_id", request.GroupID),
+		zap.String("endpoint", request.Endpoint),
+		zap.String("provider", request.Provider),
+		zap.String("protocol", request.Protocol),
+		zap.String("model", request.Model),
+		zap.String("stage", request.Stage),
+		zap.Int("body_bytes", bodyBytes),
+		zap.Bool("cached", cached),
+	)
+	reqLog.Info("security_audit.gateway_check_start", fields...)
 }
 
-func logSecurityAuditDone(reqLog *zap.Logger, request securityaudit.Request, decision securityaudit.Decision, cached bool) {
+func logSecurityAuditDone(reqLog *zap.Logger, request securityaudit.Request, decision securityaudit.Decision, cached, includeRequestID bool) {
 	if reqLog == nil {
 		return
 	}
-	reqLog.Info("security_audit.gateway_check_done",
-		zap.String("request_id", request.RequestID), zap.String("decision", string(decision.Kind)),
-		zap.String("error_code", decision.ErrorCode), zap.Bool("allow_next_stage", decision.AllowNextStage),
-		zap.String("stage", request.Stage), zap.Bool("cached", cached))
+	fields := make([]zap.Field, 0, 6)
+	if includeRequestID {
+		fields = append(fields, zap.String("request_id", request.RequestID))
+	}
+	fields = append(fields,
+		zap.String("decision", string(decision.Kind)),
+		zap.String("error_code", decision.ErrorCode),
+		zap.Bool("allow_next_stage", decision.AllowNextStage),
+		zap.String("stage", request.Stage),
+		zap.Bool("cached", cached),
+	)
+	reqLog.Info("security_audit.gateway_check_done", fields...)
 }
 
 func securityAuditWSTurn(c *gin.Context) (int, bool) {

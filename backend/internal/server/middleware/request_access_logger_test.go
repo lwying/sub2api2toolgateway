@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 type testLogSink struct {
@@ -461,4 +464,216 @@ func TestLogger_AttachesRequestIDWithoutDuplicateJSONKeys(t *testing.T) {
 			t.Fatalf("request_id=%v, want rid-standalone-77", got)
 		}
 	})
+}
+
+func assertNoDuplicateJSONKeys(t *testing.T, line string) map[string]any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewBufferString(line))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		t.Fatalf("decode json token: %v (line=%s)", err, line)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		t.Fatalf("expected JSON object start, got %v (line=%s)", tok, line)
+	}
+	var walkObject func() map[string]any
+	var walkValue func(tok json.Token) any
+	walkObject = func() map[string]any {
+		obj := make(map[string]any)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				t.Fatalf("decode key: %v (line=%s)", err, line)
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				t.Fatalf("expected string key, got %T (line=%s)", keyTok, line)
+			}
+			if _, dup := obj[key]; dup {
+				t.Fatalf("duplicate JSON key %q in log line: %s", key, line)
+			}
+			valTok, err := dec.Token()
+			if err != nil {
+				t.Fatalf("decode val for %q: %v (line=%s)", key, err, line)
+			}
+			obj[key] = walkValue(valTok)
+		}
+		if endTok, err := dec.Token(); err != nil || endTok != json.Delim('}') {
+			t.Fatalf("expected object end, got %v err=%v (line=%s)", endTok, err, line)
+		}
+		return obj
+	}
+	walkValue = func(tok json.Token) any {
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				return walkObject()
+			case '[':
+				var arr []any
+				for dec.More() {
+					elemTok, err := dec.Token()
+					if err != nil {
+						t.Fatalf("decode array elem: %v (line=%s)", err, line)
+					}
+					arr = append(arr, walkValue(elemTok))
+				}
+				if endTok, err := dec.Token(); err != nil || endTok != json.Delim(']') {
+					t.Fatalf("expected array end, got %v err=%v (line=%s)", endTok, err, line)
+				}
+				return arr
+			}
+		}
+		return tok
+	}
+	return walkObject()
+}
+
+func TestRequestLoggerClientRequestID_ZeroDuplicateJSONKeysAndInvalidRegeneration(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name           string
+		preExistingCID string
+		wantPreserved  bool
+	}{
+		{name: "generated fresh client_request_id", preExistingCID: "", wantPreserved: false},
+		{name: "invalid pre-existing client_request_id regenerated", preExistingCID: strings.Repeat("z", 200), wantPreserved: false},
+		{name: "valid pre-existing client_request_id preserved", preExistingCID: "valid-client-req-42", wantPreserved: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origStdout := os.Stdout
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			readDone := make(chan []byte, 1)
+			go func() {
+				b, _ := io.ReadAll(pr)
+				readDone <- b
+			}()
+			os.Stdout = pw
+			t.Cleanup(func() {
+				os.Stdout = origStdout
+				_ = pw.Close()
+				_ = pr.Close()
+				logger.SetSink(nil)
+				_ = logger.Init(logger.InitOptions{
+					Level:       "info",
+					Format:      "json",
+					ServiceName: "sub2api",
+					Environment: "test",
+					Output:      logger.OutputOptions{ToStdout: false, ToFile: false},
+				})
+			})
+
+			if err := logger.Init(logger.InitOptions{
+				Level:       "info",
+				Format:      "json",
+				ServiceName: "sub2api",
+				Environment: "test",
+				Output:      logger.OutputOptions{ToStdout: true, ToFile: false},
+			}); err != nil {
+				t.Fatalf("init logger: %v", err)
+			}
+			sink := &testLogSink{}
+			logger.SetSink(sink)
+
+			r := gin.New()
+			r.Use(RequestLogger())
+			r.Use(Logger())
+			r.Use(ClientRequestID())
+			r.POST("/v1/messages", func(c *gin.Context) {
+				logger.FromContext(c.Request.Context()).Info("middleware.direct_log")
+				logger.FromContext(c.Request.Context()).With(zap.String("component", "handler.gateway.messages")).Info("handler.component_log")
+				c.Status(http.StatusOK)
+			})
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			req.Header.Set(requestIDHeader, "rid-mw-101")
+			if tc.preExistingCID != "" {
+				req = req.WithContext(context.WithValue(req.Context(), ctxkey.ClientRequestID, tc.preExistingCID))
+			}
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d", w.Code)
+			}
+
+			os.Stdout = origStdout
+			if err := logger.Init(logger.InitOptions{
+				Level:       "info",
+				Format:      "json",
+				ServiceName: "sub2api",
+				Environment: "test",
+				Output:      logger.OutputOptions{ToStdout: false, ToFile: false},
+			}); err != nil {
+				t.Fatalf("reset logger: %v", err)
+			}
+			_ = pw.Close()
+			rawBytes := <-readDone
+
+			wantCID := w.Header().Get(clientRequestIDHeader)
+			if wantCID == "" {
+				t.Fatalf("expected non-empty %s header", clientRequestIDHeader)
+			}
+			if tc.wantPreserved {
+				if wantCID != tc.preExistingCID {
+					t.Fatalf("client_request_id=%q, want %q", wantCID, tc.preExistingCID)
+				}
+			} else if len(wantCID) != 36 || wantCID == tc.preExistingCID {
+				t.Fatalf("expected regenerated UUID client_request_id, got %q", wantCID)
+			}
+
+			objs := make(map[string]map[string]any)
+			for _, line := range strings.Split(strings.TrimSpace(string(rawBytes)), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				obj := assertNoDuplicateJSONKeys(t, line)
+				if msg, _ := obj["msg"].(string); msg != "" {
+					objs[msg] = obj
+				}
+			}
+
+			for _, msg := range []string{"middleware.direct_log", "handler.component_log", "http request completed"} {
+				obj, ok := objs[msg]
+				if !ok {
+					t.Fatalf("missing log %q in output:\n%s", msg, string(rawBytes))
+				}
+				if got := obj["request_id"]; got != "rid-mw-101" {
+					t.Fatalf("%s request_id=%v, want rid-mw-101", msg, got)
+				}
+				if got := obj["client_request_id"]; got != wantCID {
+					t.Fatalf("%s client_request_id=%v, want %q", msg, got, wantCID)
+				}
+			}
+			if got := objs["handler.component_log"]["component"]; got != "handler.gateway.messages" {
+				t.Fatalf("handler.component_log component=%v, want handler.gateway.messages", got)
+			}
+
+			var directEv, handlerEv *logger.LogEvent
+			for _, ev := range sink.list() {
+				if ev == nil {
+					continue
+				}
+				switch ev.Message {
+				case "middleware.direct_log":
+					directEv = ev
+				case "handler.component_log":
+					handlerEv = ev
+				}
+			}
+			if directEv == nil || (directEv.Component != "http" && directEv.Fields["component"] != "http") {
+				t.Fatalf("direct middleware log should still carry http component for ops_system_logs, got %+v", directEv)
+			}
+			if handlerEv == nil || handlerEv.Fields["component"] != "handler.gateway.messages" {
+				t.Fatalf("handler log should carry handler.gateway.messages component for ops_system_logs, got %+v", handlerEv)
+			}
+		})
+	}
 }

@@ -273,6 +273,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	if h.tryFastRejectBoundCellCooldown(c, reqLog, apiKey, subject, cellBody, reqModel, reqStream, subpathSuffix) {
+		return
+	}
+
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.anthropicSecurityAuditError(c, decision)
 		return
@@ -3226,4 +3230,80 @@ func (h *GatewayHandler) getUserMsgQueueMode(account *service.Account, parsed *s
 		mode = h.cfg.Gateway.UserMessageQueue.GetEffectiveMode()
 	}
 	return mode
+}
+
+// tryFastRejectBoundCellCooldown short-circuits already-bound Cell sessions
+// whose pinned account is deterministically rejected by hard cooldown or
+// account_scheduling_threshold before invoking synchronous external moderation.
+func (h *GatewayHandler) tryFastRejectBoundCellCooldown(
+	c *gin.Context,
+	reqLog *zap.Logger,
+	apiKey *service.APIKey,
+	subject middleware2.AuthSubject,
+	cellBody []byte,
+	reqModel string,
+	reqStream bool,
+	subpathSuffix string,
+) bool {
+	if h == nil || h.gatewayService == nil || c == nil || c.Request == nil || apiKey == nil || apiKey.GroupID == nil {
+		return false
+	}
+	// Only run the pre-audit bound-session cooldown check when security audit or
+	// legacy content moderation is configured and has not already completed on
+	// this request; otherwise checkSecurityAudit is a no-op and HandleSegment
+	// performs the single authoritative LookupSession without an extra lookup.
+	if h.securityAuditCoordinator == nil && h.contentModerationService == nil {
+		return false
+	}
+	if completed, exists := c.Get(securityAuditCompletedContextKey); exists && completed == true {
+		return false
+	}
+	if verdict, ok := cellgateway.PreflightFromContext(c.Request.Context()); ok && !verdict.Dedicated {
+		return false
+	}
+	prechecker, ok := h.turnstile().(cellgateway.BoundCooldownPrechecker)
+	if !ok || prechecker == nil {
+		return false
+	}
+
+	var selectedAccount *service.Account
+	hooks := h.gatewayService.BuildCellSegmentHooks(c, apiKey, service.CellSegmentCallbacks{
+		OnAccountSelected: func(account *service.Account) {
+			if account != nil {
+				setOpsSelectedAccount(c, account.ID, account.Platform)
+			}
+		},
+	}, &selectedAccount)
+
+	segReq := cellgateway.SegmentRequest{
+		GroupID:       apiKey.GroupID,
+		UserID:        apiKey.UserID,
+		Path:          c.Request.URL.Path,
+		Subpath:       subpathSuffix,
+		RawQuery:      c.Request.URL.RawQuery,
+		ForceQuery:    c.Request.URL.ForceQuery,
+		ProtoMajor:    c.Request.ProtoMajor,
+		Header:        c.Request.Header,
+		Body:          cellBody,
+		Model:         reqModel,
+		Stream:        reqStream,
+		StreamStarted: false,
+		CountOnly:     false,
+		Response:      c.Writer,
+		Hooks:         hooks,
+	}
+	if segReq.UserID <= 0 && subject.UserID > 0 {
+		segReq.UserID = subject.UserID
+	}
+
+	cdErr, acc, reason := prechecker.PrecheckBoundCooldown(c.Request.Context(), segReq)
+	if cdErr == nil {
+		return false
+	}
+
+	prechecker.WriteBoundCooldownReject(segReq, cdErr, acc, reason)
+	if reqLog != nil {
+		reqLog.Warn("gateway.cell_segment_error", zap.Error(cdErr))
+	}
+	return true
 }
