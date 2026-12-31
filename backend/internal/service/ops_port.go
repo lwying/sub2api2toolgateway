@@ -122,6 +122,10 @@ type OpsInsertErrorLogInput struct {
 	// 有效(未删除)key 报错时快照的 key 脱敏前缀(前 8 位)。
 	// 落库快照而非读时 JOIN:key 之后被删(key 列被 tombstone 覆盖)仍保留当时前缀。
 	APIKeyPrefix string
+
+	// RetryAfterSeconds records the positive Retry-After duration (in seconds)
+	// returned to the client on 429/529/503 responses, if any.
+	RetryAfterSeconds *int
 }
 
 type OpsInsertSystemMetricsInput struct {

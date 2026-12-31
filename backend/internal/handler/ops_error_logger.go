@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"runtime"
@@ -1341,6 +1342,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 
 			CreatedAt: time.Now(),
 		}
+		if c.Writer != nil {
+			entry.RetryAfterSeconds = parseOpsRetryAfterHeader(c.Writer.Header(), entry.CreatedAt)
+		}
 		applyOpsLatencyFieldsFromContext(c, entry)
 		applyOpsUpstreamFieldsFromContext(c, entry)
 		if parsed.StreamFailure && !isOpsGatewayPolicyRateLimit(c, status) {
@@ -1659,6 +1663,9 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 
 		CreatedAt: time.Now(),
 	}
+	if c.Writer != nil {
+		entry.RetryAfterSeconds = parseOpsRetryAfterHeader(c.Writer.Header(), entry.CreatedAt)
+	}
 	applyOpsLatencyFieldsFromContext(c, entry)
 	if !streamErr.RequestScoped {
 		applyOpsUpstreamFieldsFromContext(c, entry)
@@ -1859,6 +1866,49 @@ func suppressOpsUpstreamAttributionForLocalModelConfiguration(c *gin.Context, en
 	entry.UpstreamErrorMessage = nil
 	entry.UpstreamErrorDetail = nil
 	entry.UpstreamErrors = nil
+}
+
+// parseOpsRetryAfterHeader extracts positive integer seconds from an outbound
+// HTTP Retry-After response header (supporting both delta-seconds and HTTP-date
+// per RFC 9110). Non-positive, past, or invalid values return nil; values are
+// clamped to math.MaxInt32 so PostgreSQL INT persistence can never overflow.
+func parseOpsRetryAfterHeader(headers http.Header, now time.Time) *int {
+	if headers == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(headers.Get("Retry-After"))
+	if raw == "" {
+		return nil
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return nil
+		}
+		if secs > math.MaxInt32 {
+			secs = math.MaxInt32
+		}
+		return &secs
+	}
+	if resetAt, err := http.ParseTime(raw); err == nil {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		delay := resetAt.Sub(now)
+		if delay <= 0 {
+			return nil
+		}
+		secFloat := math.Ceil(delay.Seconds())
+		if secFloat <= 0 {
+			return nil
+		}
+		if secFloat > math.MaxInt32 {
+			clamped := math.MaxInt32
+			return &clamped
+		}
+		secs := int(secFloat)
+		return &secs
+	}
+	return nil
 }
 
 func getContextLatencyMs(c *gin.Context, key string) *int64 {

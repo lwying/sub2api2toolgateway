@@ -51,6 +51,9 @@ func (g *Gateway) fallbackMaxWaiting() int {
 }
 
 func (g *Gateway) downstreamRetryAfterMaxSeconds() int {
+	if g != nil && g.cfg != nil && g.cfg.Gateway.RetryAfterMaxSeconds > 0 {
+		return g.cfg.Gateway.RetryAfterMaxSeconds
+	}
 	return defaultRetryAfterMaxSeconds
 }
 

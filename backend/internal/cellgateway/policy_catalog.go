@@ -2228,14 +2228,22 @@ func parseQuotaWindowReading(w map[string]any, now time.Time) quotaWindowReading
 		return quotaWindowReading{}
 	}
 	util = clampQuotaUtil(util)
+	freshness := strings.TrimSpace(stringFromAny(w["freshness"]))
+	isNonFresh := freshness != "" && !strings.EqualFold(freshness, "fresh")
 	resetsAt := parseRFC3339Time(w["resets_at"])
 	if !resetsAt.IsZero() && !resetsAt.After(now) {
 		observedAt := parseRFC3339Time(w["observed_at"])
 		if observedAt.IsZero() || observedAt.Before(resetsAt) {
 			return quotaWindowReading{Utilization: 0.0, Found: true}
 		}
+		if isNonFresh {
+			return quotaWindowReading{}
+		}
 		// Post-reset observation with past resets_at has no unexpired reset timestamp.
 		return quotaWindowReading{Utilization: util, Found: true}
+	}
+	if isNonFresh {
+		return quotaWindowReading{}
 	}
 	return quotaWindowReading{
 		Utilization: util,
@@ -2807,6 +2815,7 @@ func OrderCandidatesWithOptions(
 			tier           string
 			act            ActivitySnapshot
 			maxMain        int
+			totalHolds     int
 			physicallyFull bool
 			baseUtil       float64
 			admissible     bool
@@ -2841,6 +2850,7 @@ func OrderCandidatesWithOptions(
 				tier:           tier,
 				act:            act,
 				maxMain:        maxMain,
+				totalHolds:     totalHolds,
 				physicallyFull: physFull,
 			}
 			if login {
@@ -2916,7 +2926,7 @@ func OrderCandidatesWithOptions(
 				cellEco, hasEco = opts.EcoLookup(c.acc.ID)
 			}
 
-			freeSlots := c.maxMain - c.act.ActiveHolds
+			freeSlots := c.maxMain - c.totalHolds
 			if freeSlots < 0 {
 				freeSlots = 0
 			}
