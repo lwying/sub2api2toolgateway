@@ -295,3 +295,108 @@ func TestCellBillingStructuredLogZeroBillableAndSSEFallback(t *testing.T) {
 		require.Equal(t, "sess-fal", billingEvent.Fields["session_id_prefix"])
 	})
 }
+
+func TestCellBillingStructuredLogEmitsLocalAndAGWFirstTokenMs(t *testing.T) {
+	t.Run("deferred multi-hop logs distinct local_first_token_ms and agw_first_token_ms", func(t *testing.T) {
+		sink := initHandlerBillingTestLogger(t)
+		pr, pw := io.Pipe()
+		go func() {
+			defer func() { _ = pw.Close() }()
+			_, _ = io.WriteString(pw, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_log_p27\",\"model\":\"claude-sonnet-4.5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n")
+			time.Sleep(25 * time.Millisecond)
+			_, _ = io.WriteString(pw, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n")
+			_, _ = io.WriteString(pw, ": agw-billable-usage {\"input_tokens\":120,\"output_tokens\":840,\"duration_ms\":25000,\"first_token_ms\":9206}\n\n")
+			_, _ = io.WriteString(pw, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":90}}\n\n")
+			_, _ = io.WriteString(pw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}()
+
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type":          {"text/event-stream"},
+					"X-AGW-Segment-Outcome": {"accepted"},
+				},
+				Body: pr,
+			}, nil
+		})
+
+		body := `{"model":"claude-sonnet-4.5","stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"go"}]}`
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("Anthropic-Version", "2023-06-01")
+		c.Request.Header.Set(cellgateway.ClaudeCodeSessionHeader, "sess-p27-log-multi")
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+
+		f.handler.Messages(c)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		var billingEvent *logger.LogEvent
+		for _, ev := range sink.list() {
+			if ev != nil && ev.Message == "toolgateway billing settled" {
+				billingEvent = ev
+				break
+			}
+		}
+		require.NotNil(t, billingEvent)
+		require.EqualValues(t, 9206, billingEvent.Fields["first_token_ms"])
+		require.EqualValues(t, 9206, billingEvent.Fields["agw_first_token_ms"])
+		require.Contains(t, billingEvent.Fields, "local_first_token_ms")
+		localFT, ok := billingEvent.Fields["local_first_token_ms"].(int64)
+		require.True(t, ok, "local_first_token_ms type = %T", billingEvent.Fields["local_first_token_ms"])
+		require.GreaterOrEqual(t, localFT, int64(15))
+		require.Less(t, localFT, int64(9206))
+	})
+
+	t.Run("zero_billable hop logs local_first_token_ms and agw_first_token_ms=0", func(t *testing.T) {
+		sink := initHandlerBillingTestLogger(t)
+		pr, pw := io.Pipe()
+		go func() {
+			defer func() { _ = pw.Close() }()
+			_, _ = io.WriteString(pw, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_log_zero\",\"model\":\"claude-sonnet-4.5\",\"usage\":{\"input_tokens\":80,\"output_tokens\":1}}}\n\n")
+			time.Sleep(20 * time.Millisecond)
+			_, _ = io.WriteString(pw, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{}}}\n\n")
+			_, _ = io.WriteString(pw, ": agw-billable-usage {\"input_tokens\":0,\"output_tokens\":0}\n\n")
+			_, _ = io.WriteString(pw, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":150}}\n\n")
+			_, _ = io.WriteString(pw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}()
+
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type":          {"text/event-stream"},
+					"X-AGW-Segment-Outcome": {"accepted"},
+				},
+				Body: pr,
+			}, nil
+		})
+
+		body := `{"model":"claude-sonnet-4.5","stream":true,"max_tokens":1024,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"go"}]}`
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("Anthropic-Version", "2023-06-01")
+		c.Request.Header.Set(cellgateway.ClaudeCodeSessionHeader, "sess-p27-log-zero")
+		c.Set(string(middleware.ContextKeyAPIKey), f.key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+
+		f.handler.Messages(c)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		var billingEvent *logger.LogEvent
+		for _, ev := range sink.list() {
+			if ev != nil && ev.Message == "toolgateway billing settled" {
+				billingEvent = ev
+				break
+			}
+		}
+		require.NotNil(t, billingEvent)
+		require.EqualValues(t, 0, billingEvent.Fields["agw_first_token_ms"])
+		require.EqualValues(t, billingEvent.Fields["first_token_ms"], billingEvent.Fields["local_first_token_ms"])
+	})
+}

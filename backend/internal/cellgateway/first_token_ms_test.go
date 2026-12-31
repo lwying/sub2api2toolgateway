@@ -398,4 +398,34 @@ func TestFirstTokenMs_TurnstileMultiHopPreferenceAndLegacyParity(t *testing.T) {
 		require.NotContains(t, got, ": agw-")
 		require.Contains(t, got, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\nevent: message_stop\n")
 	})
+
+	t.Run("preserves locally measured streaming TTFT in RawUsage when AGW first_token_ms overrides", func(t *testing.T) {
+		gw := newGateway(t)
+		pr, pw := io.Pipe()
+		go func() {
+			defer func() { _ = pw.Close() }()
+			_, _ = io.WriteString(pw, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_p27\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
+			time.Sleep(25 * time.Millisecond)
+			_, _ = io.WriteString(pw, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")
+			_, _ = io.WriteString(pw, ": agw-billable-usage {\"input_tokens\":10,\"output_tokens\":50,\"duration_ms\":18562,\"first_token_ms\":9206}\n\n")
+			_, _ = io.WriteString(pw, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n")
+			_, _ = io.WriteString(pw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}()
+
+		_, handled, receipt, err := dispatch(t, gw, "sess-ft-local-raw", true, `{"model":"claude-opus-5-6","stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"go"}]}`, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     makeHeader("Content-Type", "text/event-stream", SegmentOutcomeHeader, "accepted"),
+				Body:       pr,
+			}, nil
+		})
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.NotNil(t, receipt)
+		require.NotNil(t, receipt.FirstTokenMs)
+		require.Equal(t, 9206, *receipt.FirstTokenMs)
+		require.Equal(t, 9206, receipt.Usage.FirstTokenMs)
+		require.GreaterOrEqual(t, receipt.RawUsage.FirstTokenMs, 15, "expected RawUsage.FirstTokenMs to preserve local streaming TTFT")
+		require.Less(t, receipt.RawUsage.FirstTokenMs, 9206)
+	})
 }

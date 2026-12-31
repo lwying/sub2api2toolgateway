@@ -1432,6 +1432,9 @@ func (g *Gateway) relayStreamingResponse(
 	finalizeOutcome := func() {
 		out.clientDisconnect = clientDisconnected
 		out.rawUsage = accUsage.BillingUsage
+		if out.firstTokenMs != nil && *out.firstTokenMs >= 0 {
+			out.rawUsage.FirstTokenMs = *out.firstTokenMs
+		}
 		out.stopReason = cellReason
 		if agwBillable != nil {
 			out.usage = *agwBillable

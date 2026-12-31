@@ -838,7 +838,8 @@ func TestToolGatewayMessages_PreSelectionB1B2B3AndOrdinaryChannelIsolation(t *te
 			{"output_config_non_object_string", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":"bad","messages":[{"role":"user","content":"hi"}]}`},
 			{"output_config_non_object_array", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":[],"messages":[{"role":"user","content":"hi"}]}`},
 			{"output_config_unknown_key", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"high","unknown":1},"messages":[{"role":"user","content":"hi"}]}`},
-			{"output_config_format_key", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":{"type":"json_schema","schema":{}}},"messages":[{"role":"user","content":"hi"}]}`},
+			{"output_config_format_unsupported_type", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":{"type":"regex","schema":{}}},"messages":[{"role":"user","content":"hi"}]}`},
+			{"output_config_format_non_object", `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":"json"},"messages":[{"role":"user","content":"hi"}]}`},
 			{"thinking_non_object_string", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":"bad","messages":[{"role":"user","content":"hi"}]}`},
 			{"thinking_non_object_array", `{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":[],"messages":[{"role":"user","content":"hi"}]}`},
 		}

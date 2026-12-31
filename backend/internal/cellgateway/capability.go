@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 )
@@ -86,9 +87,10 @@ func CapabilitySpecBytes() []byte {
 }
 
 const (
-	minThinkingBudgetTokens = 1024
-	maxThinkingBudgetTokens = 128000
-	maxOutputTokensCap      = 128000
+	minThinkingBudgetTokens    = 1024
+	maxThinkingBudgetTokens    = 128000
+	maxOutputTokensCap         = 128000
+	maxOutputFormatSchemaBytes = 64 << 10
 )
 
 // IsRetiredModel reports whether requestedModel targets a retired model family
@@ -253,24 +255,87 @@ func parseOutputConfig(raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("output_config must be an object")
 	}
 	for key := range outMap {
-		if key != "effort" {
+		switch key {
+		case "effort", "format":
+		default:
 			return "", fmt.Errorf("unsupported output_config field %q", key)
 		}
 	}
-	rawEffort, hasEffort := outMap["effort"]
-	if !hasEffort || isJSONNull(rawEffort) {
-		return "", nil
+	effortStr := ""
+	if rawEffort, hasEffort := outMap["effort"]; hasEffort && !isJSONNull(rawEffort) {
+		if err := json.Unmarshal(rawEffort, &effortStr); err != nil {
+			return "", fmt.Errorf("output_config.effort must be a string")
+		}
+		switch effortStr {
+		case "low", "medium", "high", "xhigh", "max":
+		default:
+			return "", fmt.Errorf("unsupported output_config.effort %q", effortStr)
+		}
 	}
-	var effortStr string
-	if err := json.Unmarshal(rawEffort, &effortStr); err != nil {
-		return "", fmt.Errorf("output_config.effort must be a string")
+	if rawFormat, hasFormat := outMap["format"]; hasFormat && !isJSONNull(rawFormat) {
+		if err := validateOutputFormat(rawFormat); err != nil {
+			return "", err
+		}
 	}
-	switch effortStr {
-	case "low", "medium", "high", "xhigh", "max":
-		return effortStr, nil
-	default:
-		return "", fmt.Errorf("unsupported output_config.effort %q", effortStr)
+	return effortStr, nil
+}
+
+func validateOutputFormat(raw json.RawMessage) error {
+	var formatMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &formatMap); err != nil || formatMap == nil {
+		return fmt.Errorf("output_config.format must be an object")
 	}
+	for key := range formatMap {
+		switch key {
+		case "type", "schema":
+		default:
+			return fmt.Errorf("unsupported output_config.format field %q", key)
+		}
+	}
+	rawType, hasType := formatMap["type"]
+	if !hasType || isJSONNull(rawType) {
+		return fmt.Errorf("output_config.format.type is required")
+	}
+	var formatType string
+	if err := json.Unmarshal(rawType, &formatType); err != nil {
+		return fmt.Errorf("output_config.format.type must be a string")
+	}
+	if formatType == "" {
+		return fmt.Errorf("output_config.format.type is required")
+	}
+	if formatType != "json_schema" {
+		return fmt.Errorf("unsupported output_config.format.type %q", formatType)
+	}
+	rawSchema, hasSchema := formatMap["schema"]
+	if !hasSchema || isJSONNull(rawSchema) {
+		return fmt.Errorf("output_config.format.schema is required")
+	}
+	if bytes.IndexByte(rawSchema, 0) >= 0 {
+		return fmt.Errorf("output_config.format.schema contains invalid NUL byte")
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawSchema))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return fmt.Errorf("output_config.format.schema must be an object")
+	}
+	if _, ok := parsed.(map[string]any); !ok {
+		return fmt.Errorf("output_config.format.schema must be an object")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("output_config.format.schema must be a single JSON object")
+	}
+	compact, err := json.Marshal(parsed)
+	if err != nil {
+		return fmt.Errorf("output_config.format.schema must be an object")
+	}
+	if len(compact) > maxOutputFormatSchemaBytes {
+		return fmt.Errorf("output_config.format.schema exceeds maximum size of %d bytes", maxOutputFormatSchemaBytes)
+	}
+	if bytes.IndexByte(compact, 0) >= 0 {
+		return fmt.Errorf("output_config.format.schema contains invalid NUL byte")
+	}
+	return nil
 }
 
 func isJSONNull(raw json.RawMessage) bool {

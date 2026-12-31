@@ -432,6 +432,14 @@ func emitToolGatewayBillingSettledLog(
 	if receipt.FirstTokenMs != nil {
 		firstTokenMs = *receipt.FirstTokenMs
 	}
+	agwFirstTokenMs := 0
+	if receipt.Usage.FirstTokenMs > 0 && receipt.Usage.DurationMs > 0 && receipt.Usage.HasObservedTokens() {
+		agwFirstTokenMs = receipt.Usage.FirstTokenMs
+	}
+	localFirstTokenMs := receipt.RawUsage.FirstTokenMs
+	if localFirstTokenMs == 0 && receipt.Stream && agwFirstTokenMs == 0 && receipt.FirstTokenMs != nil {
+		localFirstTokenMs = *receipt.FirstTokenMs
+	}
 
 	logger.L().Named("toolgateway.billing").Info("toolgateway billing settled",
 		zap.String("component", "toolgateway.billing"),
@@ -454,6 +462,8 @@ func emitToolGatewayBillingSettledLog(
 		zap.Int64("elapsed_ms", receipt.Elapsed.Milliseconds()),
 		zap.Int64("billed_duration_ms", receipt.Duration.Milliseconds()),
 		zap.Int("first_token_ms", firstTokenMs),
+		zap.Int("local_first_token_ms", localFirstTokenMs),
+		zap.Int("agw_first_token_ms", agwFirstTokenMs),
 		zap.String("stop_reason", receipt.StopReason),
 		zap.Bool("tool_wait", receipt.ToolWait),
 		zap.Bool("turn_terminal", receipt.TurnTerminal),

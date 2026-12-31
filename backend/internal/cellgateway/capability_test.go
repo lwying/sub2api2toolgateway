@@ -183,8 +183,8 @@ func TestValidateRequest_StrictSemanticOuterOptionSyntaxAndCaseParity(t *testing
 			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"high","unknown":1},"messages":[{"role":"user","content":"hi"}]}`,
 		},
 		{
-			name: "output_config_structured_output_format",
-			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":{"type":"json_schema","schema":{}}},"messages":[{"role":"user","content":"hi"}]}`,
+			name: "output_config_structured_output_format_unsupported_type",
+			body: `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"format":{"type":"regex","schema":{}}},"messages":[{"role":"user","content":"hi"}]}`,
 		},
 		{
 			name: "thinking_string_bad",
@@ -279,4 +279,89 @@ func TestDPRT01CatalogTokenLimitsAndAdmissionIsolation(t *testing.T) {
 	require.False(t, ok, "retired model must never return catalog token limits")
 	require.Equal(t, 0, gotIn)
 	require.Equal(t, 0, gotMax)
+}
+
+func TestValidateRequest_OutputConfigFormatJSONSchema(t *testing.T) {
+	allowCases := []struct {
+		name  string
+		model string
+		body  string
+	}{
+		{
+			name:  "haiku55_json_schema_only",
+			model: "claude-haiku-5-5",
+			body:  `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name:  "sonnet55_effort_and_json_schema",
+			model: "claude-sonnet-5-5",
+			body:  `{"model":"claude-sonnet-5-5","max_tokens":4096,"output_config":{"effort":"medium","format":{"type":"json_schema","schema":{"type":"object"}}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name:  "null_format_in_output_config",
+			model: "claude-haiku-5-5",
+			body:  `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":null},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			raw := []byte(tc.body)
+			before := sha256.Sum256(raw)
+			err := ValidateRequest(raw, tc.model)
+			require.Equal(t, before, sha256.Sum256(raw), "ValidateRequest must never mutate input bytes")
+			require.NoError(t, err)
+		})
+	}
+
+	oversizedSchema := `{"type":"object","description":"` + strings.Repeat("x", 65536) + `"}`
+	rejectCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "format_not_object_string",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":"json"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_missing_type",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"schema":{"type":"object"}}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_unsupported_type",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"regex","schema":{"type":"object"}}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_missing_schema",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema"}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_null_schema",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":null}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_array_schema",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":[]}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_unknown_field",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{},"strict":true}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_oversized_schema",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":` + oversizedSchema + `}},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "output_config_unknown_sibling_with_format",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{}},"extra":1},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			raw := []byte(tc.body)
+			before := sha256.Sum256(raw)
+			err := ValidateRequest(raw, "claude-haiku-5-5")
+			require.Equal(t, before, sha256.Sum256(raw), "ValidateRequest must never mutate input bytes")
+			require.Error(t, err, "expected fail-closed rejection for %s", tc.name)
+		})
+	}
 }
