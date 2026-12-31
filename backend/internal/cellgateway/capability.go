@@ -205,12 +205,19 @@ func ValidateRequest(body []byte, model string) error {
 	normModel := NormalizeCapabilityModel(effectiveRawModel)
 
 	effort := ""
+	hasFormat := false
 	if rawOutCfg, exists := top["output_config"]; exists && !isJSONNull(rawOutCfg) {
-		parsedEffort, err := parseOutputConfig(rawOutCfg)
+		parsedEffort, parsedHasFormat, err := parseOutputConfig(rawOutCfg)
 		if err != nil {
 			return err
 		}
 		effort = parsedEffort
+		hasFormat = parsedHasFormat
+	}
+	if hasFormat {
+		if rawTools, exists := top["tools"]; exists && requestHasWebSearchTool(rawTools) {
+			return fmt.Errorf("output_config.format is not supported with web_search tools")
+		}
 	}
 
 	if rawThinking, exists := top["thinking"]; exists && !isJSONNull(rawThinking) {
@@ -249,35 +256,66 @@ func ValidateRequest(body []byte, model string) error {
 	return nil
 }
 
-func parseOutputConfig(raw json.RawMessage) (string, error) {
+func parseOutputConfig(raw json.RawMessage) (string, bool, error) {
 	var outMap map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &outMap); err != nil || outMap == nil {
-		return "", fmt.Errorf("output_config must be an object")
+		return "", false, fmt.Errorf("output_config must be an object")
 	}
 	for key := range outMap {
 		switch key {
 		case "effort", "format":
 		default:
-			return "", fmt.Errorf("unsupported output_config field %q", key)
+			return "", false, fmt.Errorf("unsupported output_config field %q", key)
 		}
 	}
 	effortStr := ""
 	if rawEffort, hasEffort := outMap["effort"]; hasEffort && !isJSONNull(rawEffort) {
 		if err := json.Unmarshal(rawEffort, &effortStr); err != nil {
-			return "", fmt.Errorf("output_config.effort must be a string")
+			return "", false, fmt.Errorf("output_config.effort must be a string")
 		}
 		switch effortStr {
 		case "low", "medium", "high", "xhigh", "max":
 		default:
-			return "", fmt.Errorf("unsupported output_config.effort %q", effortStr)
+			return "", false, fmt.Errorf("unsupported output_config.effort %q", effortStr)
 		}
 	}
-	if rawFormat, hasFormat := outMap["format"]; hasFormat && !isJSONNull(rawFormat) {
+	hasFormat := false
+	if rawFormat, ok := outMap["format"]; ok && !isJSONNull(rawFormat) {
 		if err := validateOutputFormat(rawFormat); err != nil {
-			return "", err
+			return "", false, err
+		}
+		hasFormat = true
+	}
+	return effortStr, hasFormat, nil
+}
+
+func requestHasWebSearchTool(rawTools json.RawMessage) bool {
+	if isJSONNull(rawTools) {
+		return false
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(rawTools, &rawElems); err != nil {
+		return false
+	}
+	for _, elem := range rawElems {
+		var tool map[string]json.RawMessage
+		if err := json.Unmarshal(elem, &tool); err != nil || tool == nil {
+			continue
+		}
+		rawType, exists := tool["type"]
+		if !exists || isJSONNull(rawType) {
+			continue
+		}
+		var toolType string
+		if err := json.Unmarshal(rawType, &toolType); err != nil {
+			continue
+		}
+		normalized := strings.ToLower(strings.TrimSpace(toolType))
+		if normalized == "web_search" || strings.HasPrefix(normalized, "web_search_") {
+			return true
 		}
 	}
-	return effortStr, nil
+	return false
 }
 
 func validateOutputFormat(raw json.RawMessage) error {

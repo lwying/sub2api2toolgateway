@@ -302,6 +302,16 @@ func TestValidateRequest_OutputConfigFormatJSONSchema(t *testing.T) {
 			model: "claude-haiku-5-5",
 			body:  `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":null},"messages":[{"role":"user","content":"hi"}]}`,
 		},
+		{
+			name:  "haiku55_json_schema_with_client_tool",
+			model: "claude-haiku-5-5",
+			body:  `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name:  "haiku55_null_format_with_web_search_tool",
+			model: "claude-haiku-5-5",
+			body:  `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":null},"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],"messages":[{"role":"user","content":"hi"}]}`,
+		},
 	}
 	for _, tc := range allowCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
@@ -353,6 +363,14 @@ func TestValidateRequest_OutputConfigFormatJSONSchema(t *testing.T) {
 		{
 			name: "output_config_unknown_sibling_with_format",
 			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{}},"extra":1},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_with_web_search_20250305",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "format_with_future_web_search_server_tool",
+			body: `{"model":"claude-haiku-5-5","max_tokens":1024,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"tools":[{"name":"Read","input_schema":{"type":"object"}},{"type":"web_search_20260209","name":"web_search"}],"messages":[{"role":"user","content":"hi"}]}`,
 		},
 	}
 	for _, tc := range rejectCases {
