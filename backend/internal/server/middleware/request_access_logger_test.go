@@ -588,6 +588,17 @@ func TestRequestLoggerClientRequestID_ZeroDuplicateJSONKeysAndInvalidRegeneratio
 			r.Use(ClientRequestID())
 			r.POST("/v1/messages", func(c *gin.Context) {
 				logger.FromContext(c.Request.Context()).Info("middleware.direct_log")
+				logger.FromContext(c.Request.Context()).With(
+					zap.String("component", "service.direct_dup"),
+					zap.String("path", "/override-path"),
+					zap.String("request_id", "override-rid"),
+					zap.String("service", "override-svc"),
+				).Info(
+					"middleware.direct_dup_fields",
+					zap.String("component", "service.direct_dup_second"),
+					zap.String("path", "/override-path-2"),
+					zap.String("client_request_id", "override-cid"),
+				)
 				logger.FromContext(c.Request.Context()).With(zap.String("component", "handler.gateway.messages")).Info("handler.component_log")
 				c.Status(http.StatusOK)
 			})
@@ -640,7 +651,7 @@ func TestRequestLoggerClientRequestID_ZeroDuplicateJSONKeysAndInvalidRegeneratio
 				}
 			}
 
-			for _, msg := range []string{"middleware.direct_log", "handler.component_log", "http request completed"} {
+			for _, msg := range []string{"middleware.direct_log", "middleware.direct_dup_fields", "handler.component_log", "http request completed"} {
 				obj, ok := objs[msg]
 				if !ok {
 					t.Fatalf("missing log %q in output:\n%s", msg, string(rawBytes))
@@ -651,6 +662,12 @@ func TestRequestLoggerClientRequestID_ZeroDuplicateJSONKeysAndInvalidRegeneratio
 				if got := obj["client_request_id"]; got != wantCID {
 					t.Fatalf("%s client_request_id=%v, want %q", msg, got, wantCID)
 				}
+			}
+			if got := objs["middleware.direct_dup_fields"]["path"]; got != "/v1/messages" {
+				t.Fatalf("middleware.direct_dup_fields path=%v, want /v1/messages", got)
+			}
+			if got := objs["middleware.direct_dup_fields"]["component"]; got != "service.direct_dup" {
+				t.Fatalf("middleware.direct_dup_fields component=%v, want service.direct_dup", got)
 			}
 			if got := objs["handler.component_log"]["component"]; got != "handler.gateway.messages" {
 				t.Fatalf("handler.component_log component=%v, want handler.gateway.messages", got)

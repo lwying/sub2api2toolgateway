@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const requestIDHeader = "X-Request-ID"
@@ -43,7 +44,131 @@ func buildRequestContextLogger(c *gin.Context, requestID, clientRequestID string
 	// handlers and services can attach their own single "component" field without
 	// emitting duplicate JSON keys, while ops_system_logs still falls back to
 	// entry.LoggerName ("http") when no explicit component field is attached.
-	return logger.L().Named("http").With(fields...), boundKeys
+	// Wrap with dedupFieldsCore seeded with global logger keys ("service", "env")
+	// so every direct logger.FromContext(ctx) caller also emits zero duplicate keys.
+	base := WrapLoggerDedupFields(logger.L().Named("http"), "service", "env")
+	return base.With(fields...), boundKeys
+}
+
+// WrapLoggerDedupFields wraps l's zapcore.Core with an immutable key-deduplicating
+// core seeded with preboundKeys so subsequent With(...) and Write(...) calls never
+// emit duplicate JSON keys.
+func WrapLoggerDedupFields(l *zap.Logger, preboundKeys ...string) *zap.Logger {
+	if l == nil {
+		return zap.NewNop()
+	}
+	return l.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+		if existing, ok := core.(*dedupFieldsCore); ok {
+			return existing.withSeededKeys(preboundKeys)
+		}
+		keys := make(map[string]struct{}, len(preboundKeys)+8)
+		for _, k := range preboundKeys {
+			if k != "" {
+				keys[k] = struct{}{}
+			}
+		}
+		return &dedupFieldsCore{
+			Core: core,
+			keys: keys,
+		}
+	}))
+}
+
+type dedupFieldsCore struct {
+	zapcore.Core
+	keys map[string]struct{}
+}
+
+func (d *dedupFieldsCore) withSeededKeys(extra []string) *dedupFieldsCore {
+	if len(extra) == 0 {
+		return d
+	}
+	next := make(map[string]struct{}, len(d.keys)+len(extra))
+	for k := range d.keys {
+		next[k] = struct{}{}
+	}
+	for _, k := range extra {
+		if k != "" {
+			next[k] = struct{}{}
+		}
+	}
+	return &dedupFieldsCore{Core: d.Core, keys: next}
+}
+
+func (d *dedupFieldsCore) With(fields []zapcore.Field) zapcore.Core {
+	filtered, added := d.filterFields(fields)
+	if len(filtered) == 0 {
+		return d
+	}
+	nextKeys := make(map[string]struct{}, len(d.keys)+len(added))
+	for k := range d.keys {
+		nextKeys[k] = struct{}{}
+	}
+	for _, k := range added {
+		nextKeys[k] = struct{}{}
+	}
+	return &dedupFieldsCore{
+		Core: d.Core.With(filtered),
+		keys: nextKeys,
+	}
+}
+
+func (d *dedupFieldsCore) Check(entry zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if d.Enabled(entry.Level) {
+		return ce.AddCore(entry, d)
+	}
+	return ce
+}
+
+func (d *dedupFieldsCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
+	filtered, _ := d.filterFields(fields)
+	if ce := d.Core.Check(entry, nil); ce != nil {
+		ce.Write(filtered...)
+	}
+	return nil
+}
+
+func (d *dedupFieldsCore) filterFields(fields []zapcore.Field) ([]zapcore.Field, []string) {
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	var seen map[string]struct{}
+	var filtered []zapcore.Field
+	var added []string
+	for i, f := range fields {
+		key := f.Key
+		duplicate := false
+		if key != "" {
+			if _, ok := d.keys[key]; ok {
+				duplicate = true
+			} else if seen != nil {
+				if _, ok := seen[key]; ok {
+					duplicate = true
+				}
+			}
+		}
+		if duplicate {
+			if filtered == nil {
+				filtered = make([]zapcore.Field, 0, len(fields)-1)
+				filtered = append(filtered, fields[:i]...)
+			}
+			continue
+		}
+		if key != "" {
+			if seen == nil {
+				seen = make(map[string]struct{}, len(fields))
+			}
+			seen[key] = struct{}{}
+			added = append(added, key)
+		}
+		if filtered != nil {
+			filtered = append(filtered, f)
+		}
+	}
+	if filtered == nil {
+		return fields, added
+	}
+	return filtered, added
 }
 
 func withRequestLoggerBoundKeys(ctx context.Context, keys []string) context.Context {

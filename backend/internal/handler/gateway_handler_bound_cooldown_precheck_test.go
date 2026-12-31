@@ -269,4 +269,146 @@ func TestBoundCellCooldownFastRejectsBeforeSecurityAudit(t *testing.T) {
 		require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 		require.Contains(t, w.Body.String(), cellgateway.ClientRateLimitMessage)
 	})
+
+	t.Run("invalid capability or retired model on bound cooled-down session runs security_audit and returns 400 before 429", func(t *testing.T) {
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			t.Fatal("invalid request must not forward upstream")
+			return nil, nil
+		})
+		engine := &turnCountingEngine{mode: securityaudit.ModeBlocking}
+		f.handler.securityAuditCoordinator = securityaudit.NewCoordinator(nil, engine)
+
+		f.account.Extra["upstream_health"] = map[string]any{
+			"state": "rate_limited",
+			"until": time.Now().Add(10 * time.Minute).Format(time.RFC3339Nano),
+		}
+		f.syncAccount()
+		f.ledger.SeedSessionBinding(f.key.Group.ID, f.key.UserID, "bound-invalid-cap", f.account.ID)
+
+		// Unsupported thinking.type fails ValidateRequest / ValidateToolGatewayPreSelection with 400.
+		invalidBody := `{"model":"claude-sonnet-4.5","max_tokens":64,"thinking":{"type":"bogus_mode"},"messages":[{"role":"user","content":"hello"}]}`
+		w, _ := postMessagesWithGinContext(f, "/v1/messages", invalidBody, "bound-invalid-cap", f.key.UserID)
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "invalid_request_error")
+		require.Equal(t, int64(1), engine.evaluates.Load(), "invalid request must fall through to security_audit and return 400, not 429")
+	})
+
+	t.Run("OpsErrorLoggerMiddleware persists fast-rejected 429 and 529 ops_error_logs and strips outbound X-AGW headers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			setupAcc         func(*service.Account)
+			wantStatus       int
+			wantBusinessLim  bool
+			wantErrSubstring string
+		}{
+			{
+				name: "threshold_429",
+				setupAcc: func(acc *service.Account) {
+					now := time.Now().UTC()
+					acc.Extra["auth_mode"] = "login"
+					acc.Credentials["account_scheduling_threshold"] = 90
+					acc.Extra["quota_snapshot"] = map[string]any{
+						"windows": []any{
+							map[string]any{
+								"kind":        "five_hour",
+								"utilization": 97.0,
+								"freshness":   "fresh",
+								"observed_at": now.Format(time.RFC3339Nano),
+								"resets_at":   now.Add(15 * time.Minute).Format(time.RFC3339Nano),
+							},
+						},
+					}
+				},
+				wantStatus:       http.StatusTooManyRequests,
+				wantBusinessLim:  true,
+				wantErrSubstring: cellgateway.ClientRateLimitMessage,
+			},
+			{
+				name: "overloaded_529",
+				setupAcc: func(acc *service.Account) {
+					acc.Extra["upstream_health"] = map[string]any{
+						"state": "overloaded",
+						"until": time.Now().Add(5 * time.Minute).Format(time.RFC3339Nano),
+					}
+				},
+				wantStatus:       529,
+				wantBusinessLim:  false,
+				wantErrSubstring: cellgateway.ClientOverloadedMessage,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setupOpsErrorLogTestQueue(t, 4)
+				settings := &ingressRejectSettingRepo{}
+				repo := &ingressRejectOpsRepo{}
+				opsSvc := service.NewOpsService(repo, settings, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+				f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+					t.Fatal("cooled-down bound cell must not forward upstream")
+					return nil, nil
+				})
+				engine := &turnCountingEngine{mode: securityaudit.ModeBlocking}
+				f.handler.securityAuditCoordinator = securityaudit.NewCoordinator(nil, engine)
+				tc.setupAcc(f.account)
+				f.syncAccount()
+				f.ledger.SeedSessionBinding(f.key.Group.ID, f.key.UserID, "bound-ops-"+tc.name, f.account.ID)
+
+				r := gin.New()
+				r.Use(middleware.RequestLogger())
+				r.Use(middleware.ClientRequestID())
+				r.Use(OpsErrorLoggerMiddleware(opsSvc))
+				r.POST("/v1/messages", func(c *gin.Context) {
+					// Pre-seed a spoofed/internal X-AGW header on ResponseWriter to prove stripping on fast-reject.
+					c.Writer.Header().Set("X-AGW-Internal-Debug", "must-be-stripped")
+					c.Set(string(middleware.ContextKeyAPIKey), f.key)
+					c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: f.key.UserID, Concurrency: 1})
+					f.handler.Messages(c)
+				})
+
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(cellRequest))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Anthropic-Version", "2023-06-01")
+				req.Header.Set("X-Claude-Code-Session-Id", "bound-ops-"+tc.name)
+				r.ServeHTTP(w, req)
+
+				require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+				require.Contains(t, w.Body.String(), tc.wantErrSubstring)
+				require.NotEmpty(t, w.Header().Get("Retry-After"))
+				require.Empty(t, w.Header().Get("X-AGW-Internal-Debug"), "outbound X-AGW-* headers must be stripped on fast-reject")
+				require.Zero(t, engine.evaluates.Load(), "fast-reject must skip external moderation")
+
+				select {
+				case job := <-opsErrorLogQueue:
+					require.NotNil(t, job.entry)
+					require.Equal(t, tc.wantStatus, job.entry.StatusCode)
+					require.NotNil(t, job.entry.AccountID)
+					require.Equal(t, f.account.ID, *job.entry.AccountID)
+					require.Equal(t, tc.wantBusinessLim, job.entry.IsBusinessLimited)
+				default:
+					t.Fatalf("expected ops_error_logs entry to be enqueued for status %d", tc.wantStatus)
+				}
+			})
+		}
+	})
+
+	t.Run("ordinary non-Cell group still invokes security_audit", func(t *testing.T) {
+		f := cellGateway(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)),
+			}, nil
+		})
+		// Replace ledger with an empty ordinary ledger (GroupModeOrdinary).
+		emptyLedger := cellgateway.NewMemCellLedgerAdapter()
+		f.handler.gatewayService.SetCellLedger(emptyLedger)
+		f.handler.SetCellGateway(cellgateway.New(f.handler.cfg, emptyLedger, nil))
+		f.ledger = nil
+
+		engine := &turnCountingEngine{mode: securityaudit.ModeBlocking}
+		f.handler.securityAuditCoordinator = securityaudit.NewCoordinator(nil, engine)
+
+		_, _ = postMessagesWithGinContext(f, "/v1/messages", cellRequest, "ordinary-group-session", f.key.UserID)
+		require.Equal(t, int64(1), engine.evaluates.Load(), "ordinary non-Cell group must always invoke security_audit")
+	})
 }

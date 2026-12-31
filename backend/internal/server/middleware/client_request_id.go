@@ -43,7 +43,9 @@ func ClientRequestID() gin.HandlerFunc {
 			ctx = withRequestLoggerBoundKeys(ctx, boundKeys)
 			ctx = logger.IntoContext(ctx, reqLogger)
 		} else if !RequestLoggerHasBoundKey(ctx, "client_request_id") {
-			reqLogger := logger.FromContext(ctx).With(zap.String("client_request_id", strings.TrimSpace(id)))
+			reqLogger := WrapLoggerDedupFields(logger.FromContext(ctx), "service", "env").With(
+				zap.String("client_request_id", strings.TrimSpace(id)),
+			)
 			ctx = appendRequestLoggerBoundKey(ctx, "client_request_id")
 			ctx = logger.IntoContext(ctx, reqLogger)
 		}

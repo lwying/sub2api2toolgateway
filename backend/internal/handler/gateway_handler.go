@@ -3301,9 +3301,44 @@ func (h *GatewayHandler) tryFastRejectBoundCellCooldown(
 		return false
 	}
 
+	// Only after confirming a bound cooldown reject, verify that higher-precedence
+	// gates (group-level capability/retirement 400 and active non-log-only cyber
+	// session block) would not reject the request first.
+	if err := h.gatewayService.ValidateToolGatewayPreSelection(c.Request.Context(), apiKey, c.GetHeader("X-Claude-Code-Session-Id"), cellBody, reqModel); err != nil {
+		return false
+	}
+	if h.hasActiveGatewayCyberSessionBlock(c, apiKey, cellBody) {
+		return false
+	}
+
 	prechecker.WriteBoundCooldownReject(segReq, cdErr, acc, reason)
 	if reqLog != nil {
 		reqLog.Warn("gateway.cell_segment_error", zap.Error(cdErr))
 	}
 	return true
+}
+
+func (h *GatewayHandler) hasActiveGatewayCyberSessionBlock(c *gin.Context, apiKey *service.APIKey, body []byte) bool {
+	if h == nil || apiKey == nil || c == nil || c.Request == nil {
+		return false
+	}
+	requestCtx := c.Request.Context()
+	if h.openAIHandler != nil && h.openAIHandler.gatewayService != nil {
+		if enabled, _ := h.openAIHandler.gatewayService.CyberSessionBlockRuntime(requestCtx); !enabled {
+			return false
+		}
+		return h.openAIHandler.findBlockedCyberSessionForAPIKey(c, apiKey, body) != ""
+	}
+	if h.gatewayService == nil {
+		return false
+	}
+	if enabled, _ := h.gatewayService.CyberSessionBlockRuntime(requestCtx); !enabled {
+		return false
+	}
+	if h.gatewayCyberPolicyLogOnly(requestCtx, c, apiKey) {
+		return false
+	}
+	clientIP := strings.TrimSpace(ip.GetClientIP(c))
+	userAgent := c.GetHeader("User-Agent")
+	return h.gatewayService.FindCyberSessionBlockedForRequest(requestCtx, apiKey.ID, c, body, clientIP, userAgent) != ""
 }
