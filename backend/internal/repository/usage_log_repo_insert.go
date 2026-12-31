@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 // usageLogInsertArgTypes must stay in the same order as:
@@ -100,6 +103,10 @@ const (
 	usageLogBestEffortBatchWindow   = 20 * time.Millisecond
 	usageLogBestEffortBatchQueueCap = 32768
 	usageLogBestEffortRecentTTL     = 30 * time.Second
+
+	usageLogDeadlockMaxRetries    = 2
+	usageLogDeadlockRetryMinDelay = 10 * time.Millisecond
+	usageLogDeadlockRetryMaxDelay = 30 * time.Millisecond
 )
 
 type usageLogCreateRequest struct {
@@ -303,7 +310,16 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 		RETURNING id, created_at
 	`
 
-	if err := scanSingleRow(ctx, sqlq, query, prepared.args, &log.ID, &log.CreatedAt); err != nil {
+	execInsert := func() error {
+		return scanSingleRow(ctx, sqlq, query, prepared.args, &log.ID, &log.CreatedAt)
+	}
+	var err error
+	if dbent.TxFromContext(ctx) == nil {
+		err = retryOnPGDeadlock(ctx, execInsert)
+	} else {
+		err = execInsert()
+	}
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) && prepared.requestID != "" {
 			selectQuery := "SELECT id, created_at FROM usage_logs WHERE request_id = $1 AND api_key_id = $2"
 			if err := scanSingleRow(ctx, sqlq, selectQuery, []any{prepared.requestID, log.APIKeyID}, &log.ID, &log.CreatedAt); err != nil {
@@ -610,7 +626,10 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 	defer cancel()
 
 	query, args := buildUsageLogBestEffortInsertQuery(preparedList)
-	if _, err := db.ExecContext(ctx, query, args...); err != nil {
+	if err := retryOnPGDeadlock(ctx, func() error {
+		_, execErr := db.ExecContext(ctx, query, args...)
+		return execErr
+	}); err != nil {
 		logger.LegacyPrintf("repository.usage_log", "best-effort batch insert failed: %v", err)
 		for _, group := range groupOrder {
 			singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
@@ -661,7 +680,9 @@ func (r *usageLogRepository) batchInsertUsageLogs(db *sql.DB, keys []string, pre
 
 	query, args := buildUsageLogBatchInsertQuery(keys, preparedByKey)
 	var payload []byte
-	if err := db.QueryRowContext(ctx, query, args...).Scan(&payload); err != nil {
+	if err := retryOnPGDeadlock(ctx, func() error {
+		return db.QueryRowContext(ctx, query, args...).Scan(&payload)
+	}); err != nil {
 		return nil, nil, true, err
 	}
 	var rows []usageLogBatchRow
@@ -755,18 +776,29 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			created_at
 		) AS (VALUES `)
 
-	// Each batch row prepends the synthetic input_index before the 60
-	// usage-log column values.
-	args := make([]any, 0, len(keys)*61)
+	// Deterministically sort VALUES canonically by (request_id, api_key_id, user_id, account_id)
+	// to prevent AB/BA lock-ordering deadlocks across concurrent batchers while preserving
+	// each caller's original index via input_idx.
+	order := make([]int, len(keys))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return compareUsageLogInsertPrepared(preparedByKey[keys[order[i]]], preparedByKey[keys[order[j]]]) < 0
+	})
+
+	// Each batch row prepends the synthetic input_index before the usage-log column values.
+	args := make([]any, 0, len(keys)*(len(usageLogInsertArgTypes)+1))
 	argPos := 1
-	for idx, key := range keys {
-		if idx > 0 {
+	for rowPos, origIdx := range order {
+		key := keys[origIdx]
+		if rowPos > 0 {
 			_, _ = query.WriteString(",")
 		}
 		_, _ = query.WriteString("(")
 		_, _ = query.WriteString("$")
 		_, _ = query.WriteString(strconv.Itoa(argPos))
-		args = append(args, idx)
+		args = append(args, origIdx)
 		argPos++
 		prepared := preparedByKey[key]
 		for i := 0; i < len(prepared.args); i++ {
@@ -1024,10 +1056,22 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			created_at
 		) AS (VALUES `)
 
-	args := make([]any, 0, len(preparedList)*60)
+	// Deterministically sort a copy of the row index order canonically by
+	// (request_id, api_key_id, user_id, account_id) before emitting VALUES
+	// so concurrent batchers acquire index/FK locks in identical order.
+	order := make([]int, len(preparedList))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return compareUsageLogInsertPrepared(preparedList[order[i]], preparedList[order[j]]) < 0
+	})
+
+	args := make([]any, 0, len(preparedList)*len(usageLogInsertArgTypes))
 	argPos := 1
-	for idx, prepared := range preparedList {
-		if idx > 0 {
+	for rowPos, origIdx := range order {
+		prepared := preparedList[origIdx]
+		if rowPos > 0 {
 			_, _ = query.WriteString(",")
 		}
 		_, _ = query.WriteString("(")
@@ -1188,7 +1232,7 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 }
 
 func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared usageLogInsertPrepared) error {
-	_, err := sqlq.ExecContext(ctx, `
+	const query = `
 		INSERT INTO usage_logs (
 			user_id,
 			api_key_id,
@@ -1263,8 +1307,103 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
-	`, prepared.args...)
-	return err
+	`
+	exec := func() error {
+		_, err := sqlq.ExecContext(ctx, query, prepared.args...)
+		return err
+	}
+	if dbent.TxFromContext(ctx) == nil {
+		return retryOnPGDeadlock(ctx, exec)
+	}
+	return exec()
+}
+
+func int64ArgAt(args []any, idx int) int64 {
+	if idx < 0 || idx >= len(args) {
+		return 0
+	}
+	switch v := args[idx].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case int32:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func compareInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// compareUsageLogInsertPrepared orders rows canonically by (request_id, api_key_id, user_id, account_id).
+func compareUsageLogInsertPrepared(a, b usageLogInsertPrepared) int {
+	if cmp := strings.Compare(a.requestID, b.requestID); cmp != 0 {
+		return cmp
+	}
+	if cmp := compareInt64(int64ArgAt(a.args, 1), int64ArgAt(b.args, 1)); cmp != 0 {
+		return cmp
+	}
+	if cmp := compareInt64(int64ArgAt(a.args, 0), int64ArgAt(b.args, 0)); cmp != 0 {
+		return cmp
+	}
+	return compareInt64(int64ArgAt(a.args, 2), int64ArgAt(b.args, 2))
+}
+
+// isPGDeadlockError reports whether err represents PostgreSQL SQLSTATE 40P01 (deadlock_detected).
+func isPGDeadlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && string(pqErr.Code) == "40P01" {
+		return true
+	}
+	var sqlStateErr interface{ SQLState() string }
+	if errors.As(err, &sqlStateErr) && sqlStateErr.SQLState() == "40P01" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "deadlock detected") || strings.Contains(msg, "40p01")
+}
+
+// retryOnPGDeadlock performs bounded jittered retry on PostgreSQL 40P01 deadlocks, respecting ctx.Done().
+func retryOnPGDeadlock(ctx context.Context, fn func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if err == nil || !isPGDeadlockError(err) || attempt >= usageLogDeadlockMaxRetries {
+			return err
+		}
+		delay := usageLogDeadlockRetryMinDelay
+		if span := usageLogDeadlockRetryMaxDelay - usageLogDeadlockRetryMinDelay; span > 0 {
+			delay += time.Duration(rand.Int64N(int64(span) + 1))
+		}
+		timer := time.NewTimer(delay)
+		if ctx == nil {
+			<-timer.C
+			continue
+		}
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return ctx.Err()
+		}
+	}
 }
 
 func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {

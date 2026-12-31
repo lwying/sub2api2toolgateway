@@ -11,6 +11,26 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
+// nonZeroBillableUsagePredicate excludes zero-token, zero-cost deferred tool-hop
+// placeholder rows (0 tokens, $0 cost, no image/video units) from request count
+// and average duration aggregates while preserving normal token rows and
+// non-token billable rows (e.g. image/video or fixed-fee requests).
+func nonZeroBillableUsagePredicate(alias string) string {
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	return "(" +
+		prefix + "input_tokens > 0 OR " +
+		prefix + "output_tokens > 0 OR " +
+		prefix + "cache_creation_tokens > 0 OR " +
+		prefix + "cache_read_tokens > 0 OR " +
+		prefix + "total_cost > 0 OR " +
+		prefix + "actual_cost > 0 OR " +
+		"COALESCE(" + prefix + "image_count, 0) > 0 OR " +
+		"COALESCE(" + prefix + "video_count, 0) > 0)"
+}
+
 // getPerformanceStats 获取 RPM 和 TPM（近5分钟平均值，可选按用户过滤）
 func (r *usageLogRepository) getPerformanceStats(ctx context.Context, userID int64) (rpm, tpm int64, err error) {
 	fiveMinutesAgo := time.Now().Add(-5 * time.Minute)
@@ -19,7 +39,7 @@ func (r *usageLogRepository) getPerformanceStats(ctx context.Context, userID int
 			COUNT(*) as request_count,
 			COALESCE(SUM(input_tokens + output_tokens), 0) as token_count
 		FROM usage_logs
-		WHERE created_at >= $1`
+		WHERE created_at >= $1 AND ` + nonZeroBillableUsagePredicate("")
 	args := []any{fiveMinutesAgo}
 	if userID > 0 {
 		query += " AND user_id = $2"
@@ -55,6 +75,7 @@ func (r *usageLogRepository) GetUserStats(ctx context.Context, userID int64, sta
 			COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens
 		FROM usage_logs
 		WHERE user_id = $1 AND created_at >= $2 AND created_at < $3
+			AND ` + nonZeroBillableUsagePredicate("") + `
 	`
 
 	stats := &UserStats{}
@@ -296,6 +317,7 @@ func (r *usageLogRepository) fillDashboardUsageStatsFromUsageLogs(ctx context.Co
 			FROM usage_logs
 			WHERE created_at >= LEAST($1::timestamptz, $3::timestamptz)
 				AND created_at < GREATEST($2::timestamptz, $4::timestamptz)
+				AND ` + nonZeroBillableUsagePredicate("") + `
 		)
 		SELECT
 			COUNT(*) FILTER (WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz) AS total_requests,
@@ -358,6 +380,7 @@ func (r *usageLogRepository) fillDashboardUsageStatsFromUsageLogs(ctx context.Co
 			FROM usage_logs
 			WHERE created_at >= LEAST($1::timestamptz, $3::timestamptz)
 				AND created_at < GREATEST($2::timestamptz, $4::timestamptz)
+				AND ` + nonZeroBillableUsagePredicate("") + `
 		)
 		SELECT
 			COUNT(DISTINCT CASE WHEN created_at >= $1::timestamptz AND created_at < $2::timestamptz THEN user_id END) AS active_users,
@@ -415,6 +438,7 @@ func (r *usageLogRepository) GetUserDashboardStats(ctx context.Context, userID i
 			COALESCE(AVG(duration_ms), 0) as avg_duration_ms
 		FROM usage_logs
 		WHERE user_id = $1
+			AND ` + nonZeroBillableUsagePredicate("") + `
 	`
 	if err := scanSingleRow(
 		ctx,
@@ -446,6 +470,7 @@ func (r *usageLogRepository) GetUserDashboardStats(ctx context.Context, userID i
 			COALESCE(SUM(actual_cost), 0) as today_actual_cost
 		FROM usage_logs
 		WHERE user_id = $1 AND created_at >= $2
+			AND ` + nonZeroBillableUsagePredicate("") + `
 	`
 	if err := scanSingleRow(
 		ctx,
@@ -534,7 +559,7 @@ func (r *usageLogRepository) getPerformanceStatsByAPIKey(ctx context.Context, ap
 			COUNT(*) as request_count,
 			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as token_count
 		FROM usage_logs
-		WHERE created_at >= $1 AND api_key_id = $2`
+		WHERE created_at >= $1 AND api_key_id = $2 AND ` + nonZeroBillableUsagePredicate("")
 	args := []any{fiveMinutesAgo, apiKeyID}
 
 	var requestCount int64
@@ -567,6 +592,7 @@ func (r *usageLogRepository) GetAPIKeyDashboardStats(ctx context.Context, apiKey
 			COALESCE(AVG(duration_ms), 0) as avg_duration_ms
 		FROM usage_logs
 		WHERE api_key_id = $1
+			AND ` + nonZeroBillableUsagePredicate("") + `
 	`
 	if err := scanSingleRow(
 		ctx,
@@ -598,6 +624,7 @@ func (r *usageLogRepository) GetAPIKeyDashboardStats(ctx context.Context, apiKey
 			COALESCE(SUM(actual_cost), 0) as today_actual_cost
 		FROM usage_logs
 		WHERE api_key_id = $1 AND created_at >= $2
+			AND ` + nonZeroBillableUsagePredicate("") + `
 	`
 	if err := scanSingleRow(
 		ctx,
