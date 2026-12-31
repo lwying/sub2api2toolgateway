@@ -314,12 +314,15 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 		return scanSingleRow(ctx, sqlq, query, prepared.args, &log.ID, &log.CreatedAt)
 	}
 	var err error
-	if dbent.TxFromContext(ctx) == nil {
+	if canRetryUsageLogDeadlock(ctx, sqlq) {
 		err = retryOnPGDeadlock(ctx, execInsert)
 	} else {
 		err = execInsert()
 	}
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) && isPGDeadlockError(err) {
+			return false, service.MarkUsageLogCreateNotPersisted(err)
+		}
 		if errors.Is(err, sql.ErrNoRows) && prepared.requestID != "" {
 			selectQuery := "SELECT id, created_at FROM usage_logs WHERE request_id = $1 AND api_key_id = $2"
 			if err := scanSingleRow(ctx, sqlq, selectQuery, []any{prepared.requestID, log.APIKeyID}, &log.ID, &log.CreatedAt); err != nil {
@@ -1312,10 +1315,20 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 		_, err := sqlq.ExecContext(ctx, query, prepared.args...)
 		return err
 	}
-	if dbent.TxFromContext(ctx) == nil {
+	if canRetryUsageLogDeadlock(ctx, sqlq) {
 		return retryOnPGDeadlock(ctx, exec)
 	}
 	return exec()
+}
+
+// canRetryUsageLogDeadlock returns true only for autocommit *sql.DB calls outside an explicit transaction.
+// Retrying after 40P01 inside an explicit PG transaction would execute against an aborted tx (25P02).
+func canRetryUsageLogDeadlock(ctx context.Context, sqlq sqlExecutor) bool {
+	if dbent.TxFromContext(ctx) != nil {
+		return false
+	}
+	_, ok := sqlq.(*sql.DB)
+	return ok
 }
 
 func int64ArgAt(args []any, idx int) int64 {
@@ -1401,7 +1414,7 @@ func retryOnPGDeadlock(ctx context.Context, fn func() error) error {
 				default:
 				}
 			}
-			return ctx.Err()
+			return fmt.Errorf("usage log deadlock retry canceled after %w: %w", err, ctx.Err())
 		}
 	}
 }

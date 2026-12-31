@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/stretchr/testify/require"
 )
 
@@ -266,8 +267,132 @@ func TestStatsQueries_ExcludeZeroBillableDeferredHops(t *testing.T) {
 		require.Len(t, captured, 5)
 		requireHasNonZeroBillablePredicate(t, captured[0]) // daily history
 		requireHasNonZeroBillablePredicate(t, captured[1]) // avg duration
+		requireHasNonZeroBillablePredicate(t, captured[2]) // models breakdown
 		requireHasNonZeroBillablePredicate(t, captured[3]) // inbound endpoints
 		requireHasNonZeroBillablePredicate(t, captured[4]) // upstream endpoints
+	})
+}
+
+func TestTrendAndDashboardAggregationQueries_ExcludeZeroBillableDeferredHops(t *testing.T) {
+	start := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	t.Run("GetAPIKeyUsageTrend", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"date", "api_key_id", "key_name", "requests", "tokens"}))
+
+		_, err := repo.GetAPIKeyUsageTrend(context.Background(), start, end, "day", 10)
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+		require.Contains(t, captured[0], "u.input_tokens > 0")
+	})
+
+	t.Run("GetUserUsageTrend", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"date", "user_id", "email", "username", "requests", "tokens", "cost", "actual_cost"}))
+
+		_, err := repo.GetUserUsageTrend(context.Background(), start, end, "day", 10, "tokens")
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+		require.Contains(t, captured[0], "u.input_tokens > 0")
+	})
+
+	t.Run("GetUserSpendingRanking", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "username", "actual_cost", "requests", "tokens", "total_actual_cost", "total_requests", "total_tokens"}))
+
+		_, err := repo.GetUserSpendingRanking(context.Background(), start, end, 10)
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+		require.Contains(t, captured[0], "u.input_tokens > 0")
+	})
+
+	t.Run("GetUserUsageTrendByUserID", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"date", "requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "total_tokens", "cost", "actual_cost"}))
+
+		_, err := repo.GetUserUsageTrendByUserID(context.Background(), 7, start, end, "day")
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+	})
+
+	t.Run("GetUsageTrendWithUsageFilters_default_excludes_zero_billable", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"date", "requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "total_tokens", "cost", "actual_cost"}))
+
+		_, err := repo.GetUsageTrendWithUsageFilters(context.Background(), start, end, "day", usagestats.UsageLogFilters{UserID: 7})
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+	})
+
+	t.Run("GetModelStatsWithFilters_default_excludes_zero_billable", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"model", "requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "total_tokens", "cost", "actual_cost", "account_cost"}))
+
+		_, err := repo.GetModelStatsWithFilters(context.Background(), start, end, 7, 0, 0, 0, nil, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+	})
+
+	t.Run("GetGroupStatsWithFilters_default_excludes_zero_billable", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs ul").WillReturnRows(sqlmock.NewRows([]string{"group_id", "group_name", "requests", "total_tokens", "cost", "actual_cost", "account_cost"}))
+
+		_, err := repo.GetGroupStatsWithFilters(context.Background(), start, end, 7, 0, 0, 0, nil, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+		require.Contains(t, captured[0], "ul.input_tokens > 0")
+	})
+
+	t.Run("GetUserBreakdownStats", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+		mock.ExpectQuery("FROM usage_logs ul").WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "cost", "actual_cost", "account_cost"}))
+
+		_, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{}, 10)
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+		require.Contains(t, captured[0], "ul.input_tokens > 0")
+	})
+
+	t.Run("DashboardAggregation_insertHourlyActiveUsers_and_upsertHourlyAggregates", func(t *testing.T) {
+		var captured []string
+		db, mock := newSQLCapturingMock(t, &captured)
+		aggRepo := &dashboardAggregationRepository{sql: db}
+
+		mock.ExpectExec("INSERT INTO usage_dashboard_hourly_users").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO usage_dashboard_hourly").WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, aggRepo.insertHourlyActiveUsers(context.Background(), start, end))
+		require.NoError(t, aggRepo.upsertHourlyAggregates(context.Background(), start, end))
+		require.NoError(t, mock.ExpectationsWereMet())
+
+		require.Len(t, captured, 2)
+		requireHasNonZeroBillablePredicate(t, captured[0])
+		requireHasNonZeroBillablePredicate(t, captured[1])
 	})
 }
 

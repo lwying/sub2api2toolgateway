@@ -4,11 +4,14 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
@@ -285,6 +288,124 @@ func TestRetryOnPGDeadlock_RespectsContextCancelAndBoundsRetries(t *testing.T) {
 			return &pq.Error{Code: "40P01", Message: "deadlock detected"}
 		})
 		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, isPGDeadlockError(err), "backoff cancellation must preserve 40P01 cause: %v", err)
 		require.Equal(t, 1, attempts)
 	})
+
+	t.Run("retries_sqlstate_interface_carrier", func(t *testing.T) {
+		attempts := 0
+		err := retryOnPGDeadlock(context.Background(), func() error {
+			attempts++
+			if attempts == 1 {
+				return sqlStateOnlyDeadlockErr{}
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, attempts)
+	})
+}
+
+type sqlStateOnlyDeadlockErr struct{}
+
+func (sqlStateOnlyDeadlockErr) Error() string    { return "pgx backend error" }
+func (sqlStateOnlyDeadlockErr) SQLState() string { return "40P01" }
+
+// txLikeSQLExecutor mimics a non-*sql.DB transactional executor (such as *sql.Tx or *dbent.Tx).
+type txLikeSQLExecutor struct {
+	inner sqlExecutor
+}
+
+func (e txLikeSQLExecutor) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return e.inner.ExecContext(ctx, query, args...)
+}
+
+func (e txLikeSQLExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return e.inner.QueryContext(ctx, query, args...)
+}
+
+func TestDeadlockRetry_SkipsInsideTransaction(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	deadlockErr := &pq.Error{Code: "40P01", Message: "deadlock detected"}
+
+	t.Run("createSingle_skips_retry_on_non_sqlDB_executor", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		txExec := txLikeSQLExecutor{inner: db}
+		repo := &usageLogRepository{sql: txExec}
+		log := &service.UsageLog{UserID: 1, APIKeyID: 2, AccountID: 3, RequestID: "req-tx-exec", Model: "m", CreatedAt: now}
+
+		mock.ExpectQuery("INSERT INTO usage_logs").WillReturnError(deadlockErr)
+
+		inserted, err := repo.createSingle(context.Background(), txExec, log)
+		require.False(t, inserted)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, deadlockErr))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("createSingle_skips_retry_when_TxFromContext_present", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+		log := &service.UsageLog{UserID: 1, APIKeyID: 2, AccountID: 3, RequestID: "req-tx-ctx", Model: "m", CreatedAt: now}
+		txCtx := dbent.NewTxContext(context.Background(), &dbent.Tx{})
+
+		mock.ExpectQuery("INSERT INTO usage_logs").WillReturnError(deadlockErr)
+
+		inserted, err := repo.createSingle(txCtx, db, log)
+		require.False(t, inserted)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, deadlockErr))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("execUsageLogInsertNoResult_skips_retry_on_non_sqlDB_executor", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		txExec := txLikeSQLExecutor{inner: db}
+		prepared := prepareUsageLogInsert(&service.UsageLog{UserID: 1, APIKeyID: 2, AccountID: 3, RequestID: "req-nores-tx", Model: "m", CreatedAt: now})
+
+		mock.ExpectExec("INSERT INTO usage_logs").WillReturnError(deadlockErr)
+
+		err := execUsageLogInsertNoResult(context.Background(), txExec, prepared)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, deadlockErr))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("execUsageLogInsertNoResult_skips_retry_when_TxFromContext_present", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		prepared := prepareUsageLogInsert(&service.UsageLog{UserID: 1, APIKeyID: 2, AccountID: 3, RequestID: "req-nores-ctx", Model: "m", CreatedAt: now})
+		txCtx := dbent.NewTxContext(context.Background(), &dbent.Tx{})
+
+		mock.ExpectExec("INSERT INTO usage_logs").WillReturnError(deadlockErr)
+
+		err := execUsageLogInsertNoResult(txCtx, db, prepared)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, deadlockErr))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestCreateSingle_DeadlockBackoffCancelMarksNotPersistedAndPreservesCause(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	log := &service.UsageLog{UserID: 1, APIKeyID: 2, AccountID: 3, RequestID: "req-cancel-dl", Model: "m", CreatedAt: now}
+
+	// Cancel ctx during the first attempt's deadlock return so backoff immediately observes ctx.Done().
+	mock.ExpectQuery("INSERT INTO usage_logs").WillDelayFor(0).WillReturnError(&pq.Error{Code: "40P01", Message: "deadlock detected"})
+	// Trigger cancellation shortly after createSingle starts (during 10-30ms backoff window).
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		cancel()
+	}()
+
+	inserted, err := repo.createSingle(ctx, db, log)
+	require.False(t, inserted)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, isPGDeadlockError(err), "must preserve 40P01 cause: %v", err)
+	require.True(t, service.IsUsageLogCreateNotPersisted(err), "must mark backoff-canceled createSingle as NotPersisted")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
