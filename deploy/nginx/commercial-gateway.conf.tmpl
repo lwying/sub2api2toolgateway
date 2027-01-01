@@ -1,0 +1,85 @@
+# Hardened Nginx edge reverse proxy template for Commercial Gateway (sub2api)
+# (PLR-01 Decision 2.2 / US-07 / US-09 / EDGE_SECURITY.md).
+#
+# Shared zones (define once in /etc/nginx/nginx.conf http {} block):
+#   limit_conn_zone $binary_remote_addr zone=sub2api_conn:20m;
+#   limit_req_zone  $binary_remote_addr zone=sub2api_auth:20m rate=5r/s;
+#   limit_req_zone  $binary_remote_addr zone=sub2api_api:40m rate=30r/s;
+#   map $http_upgrade $connection_upgrade {
+#       default upgrade;
+#       ''      close;
+#   }
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name __API_DOMAIN__;
+
+    ssl_certificate     /etc/letsencrypt/live/__API_DOMAIN__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__API_DOMAIN__/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+
+    # Optional: ONLY when behind Cloudflare and host firewall restricts TCP 443
+    # strictly to published Cloudflare egress CIDRs:
+    # set_real_ip_from 173.245.48.0/20;
+    # set_real_ip_from 103.21.244.0/22;
+    # set_real_ip_from 103.22.200.0/22;
+    # real_ip_header CF-Connecting-IP;
+    # real_ip_recursive on;
+
+    client_header_timeout 10s;
+    client_body_timeout   150s;
+    client_max_body_size  256m;
+    large_client_header_buffers 4 16k;
+    limit_conn sub2api_conn 40;
+
+    location ~ ^/(auth|api/auth)/ {
+        limit_req zone=sub2api_auth burst=10 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /v1/ {
+        limit_conn sub2api_conn 40;
+        limit_req zone=sub2api_api burst=60 nodelay;
+        client_header_timeout 10s;
+        client_body_timeout   150s;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        gzip off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location / {
+        limit_req zone=sub2api_api burst=60 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
