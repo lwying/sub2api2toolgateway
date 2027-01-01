@@ -28,7 +28,7 @@ grep -Fq 'client_body_timeout' "$NGINX_GW_TMPL" || fail "gateway nginx template 
 # 2. Verify sysctl template
 grep -Fq 'vm.overcommit_memory = 1' "$SYSCTL_TMPL" || fail "sysctl template must set vm.overcommit_memory = 1"
 
-# 3. Verify sub2api-pg-backup.sh fail-closed + encrypt + sandbox restore verify
+# 3. Verify sub2api-pg-backup.sh fail-closed + encrypt + mandatory MAC + sandbox restore verify
 WORK=$(mktemp -d)
 cleanup() {
   rm -rf -- "$WORK"
@@ -86,6 +86,7 @@ BACKUP_ENCRYPTION_KEY_FILE="$KEY_FILE" \
 bash "$PG_BACKUP_SCRIPT" backup >/dev/null
 
 ENC_FILE=$(ls -1 "$OUT_DIR"/sub2api-pg-*.dump.enc | head -n 1)
+MANIFEST_FILE="${ENC_FILE%.dump.enc}.manifest.sha256"
 [ -f "$ENC_FILE" ] || fail "missing encrypted pg dump"
 if grep -q 'PGDMP' "$ENC_FILE"; then
   fail "encrypted pg dump appears to contain plaintext PGDMP header"
@@ -98,5 +99,20 @@ RESTORE_SANDBOX_PARENT="$SANDBOX_BASE" \
 bash "$PG_BACKUP_SCRIPT" verify "$ENC_FILE" >/dev/null
 
 [ -z "$(ls -A "$SANDBOX_BASE")" ] || fail "verify left behind ephemeral sandbox directory"
+
+# Stripping cipher_hmac_sha256 MUST fail closed
+STRIPPED_DIR="$WORK/stripped"
+mkdir -p "$STRIPPED_DIR"
+cp "$ENC_FILE" "$STRIPPED_DIR/test.dump.enc"
+grep -v '^cipher_hmac_sha256=' "$MANIFEST_FILE" > "$STRIPPED_DIR/test.manifest.sha256"
+set +e
+BACKUP_ENCRYPTION_KEY_FILE="$KEY_FILE" \
+PG_RESTORE_BIN="$STUB_BIN/pg_restore" \
+RESTORE_SANDBOX_PARENT="$SANDBOX_BASE" \
+bash "$PG_BACKUP_SCRIPT" verify "$STRIPPED_DIR/test.dump.enc" >/dev/null 2>&1
+strip_rc=$?
+set -e
+[ "$strip_rc" -ne 0 ] || fail "stripping cipher_hmac_sha256 must fail closed"
+[ -z "$(ls -A "$SANDBOX_BASE")" ] || fail "failed verify left behind ephemeral sandbox directory"
 
 printf 'ops-perimeter-and-backup-test PASSED\n'
