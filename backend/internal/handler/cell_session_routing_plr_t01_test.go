@@ -5,6 +5,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +16,46 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type plrT01LogCaptureSink struct {
+	mu     sync.Mutex
+	events []*logger.LogEvent
+}
+
+func (s *plrT01LogCaptureSink) WriteLogEvent(ev *logger.LogEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, ev)
+}
+
+func (s *plrT01LogCaptureSink) list() []*logger.LogEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*logger.LogEvent, len(s.events))
+	copy(out, s.events)
+	return out
+}
+
+func initPLRT01HandlerTestLogger(t *testing.T) *plrT01LogCaptureSink {
+	t.Helper()
+	require.NoError(t, logger.Init(logger.InitOptions{
+		Level:       "info",
+		Format:      "json",
+		ServiceName: "sub2api",
+		Environment: "test",
+		Output:      logger.OutputOptions{ToStdout: false, ToFile: false},
+	}))
+	sink := &plrT01LogCaptureSink{}
+	logger.SetSink(sink)
+	t.Cleanup(func() { logger.SetSink(nil) })
+	return sink
+}
 
 type plrT01StreamFlushRecorder struct {
 	mu         sync.Mutex
@@ -138,6 +174,7 @@ func newPLRT01LongContextCellFixture(
 
 func TestPLRT01_GatewaySeam_DisconnectDrainAndCallTiers(t *testing.T) {
 	t.Run("stateful_bound_cell_disconnect_drain_timeout_zero_sse_fallback", func(t *testing.T) {
+		sink := initPLRT01HandlerTestLogger(t)
 		f, cellGw := newPLRT01LongContextCellFixture(t, func(r *http.Request) (*http.Response, error) {
 			pr, pw := io.Pipe()
 			go func() {
@@ -167,13 +204,14 @@ func TestPLRT01_GatewaySeam_DisconnectDrainAndCallTiers(t *testing.T) {
 			cancelReq()
 		}()
 
+		const fullSessionID = "sess-plr01-http-bound"
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
 			`{"model":"claude-haiku-5-5","stream":true,"max_tokens":128,"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"long task"}]}`,
 		)).WithContext(reqCtx)
 		c.Request.Header = http.Header{
 			"Content-Type":                      {"application/json"},
-			cellgateway.ClaudeCodeSessionHeader: {"sess-plr01-http-bound"},
+			cellgateway.ClaudeCodeSessionHeader: {fullSessionID},
 			"Anthropic-Version":                 {"2023-06-01"},
 		}
 		c.Set(string(middleware.ContextKeyAPIKey), f.key)
@@ -182,8 +220,46 @@ func TestPLRT01_GatewaySeam_DisconnectDrainAndCallTiers(t *testing.T) {
 		f.handler.Messages(c)
 
 		require.Empty(t, f.charges.commands, "stateful bound Cell disconnect drain timeout must emit ZERO BillingSourceSSEFallback charges")
-		require.Empty(t, f.usage.created, "stateful bound Cell disconnect drain timeout must not write SSE fallback usage log")
-		exists, provisional, _, _, terminalSeen, toolWait := f.ledger.InspectHoldView(f.account.ID, "sess-plr01-http-bound")
+		select {
+		case anchor := <-f.usage.created:
+			require.Equal(t, f.key.UserID, anchor.UserID)
+			require.Equal(t, f.key.ID, anchor.APIKeyID)
+			require.Equal(t, f.account.ID, anchor.AccountID)
+			require.NotNil(t, anchor.GroupID)
+			require.Equal(t, *f.key.GroupID, *anchor.GroupID)
+			require.NotNil(t, anchor.SessionID)
+			require.Equal(t, fullSessionID, *anchor.SessionID)
+			require.Zero(t, anchor.InputTokens)
+			require.Zero(t, anchor.OutputTokens)
+			require.Zero(t, anchor.CacheReadTokens)
+			require.Zero(t, anchor.CacheCreationTokens)
+			require.Zero(t, anchor.ActualCost)
+			require.Zero(t, anchor.TotalCost)
+			require.Equal(t, service.BillingTypeBalance, anchor.BillingType)
+		default:
+			t.Fatal("expected 0-token deferred-carryover attribution anchor row in usage_logs")
+		}
+		require.Empty(t, f.usage.created, "must write exactly one 0-token anchor row and no second usage row")
+
+		var billingEv *logger.LogEvent
+		for _, ev := range sink.list() {
+			if ev != nil && ev.Component == "toolgateway.billing" && ev.Message == "toolgateway billing settled" {
+				billingEv = ev
+				break
+			}
+		}
+		require.NotNil(t, billingEv, "expected structured toolgateway.billing deferred_carryover log")
+		require.Equal(t, cellgateway.BillingSourceDeferredCarryover, billingEv.Fields["billing_source"])
+		require.Equal(t, true, billingEv.Fields["zero_billable"])
+		require.EqualValues(t, 0, billingEv.Fields["billed_input_tokens"])
+		require.EqualValues(t, 0, billingEv.Fields["billed_output_tokens"])
+		require.EqualValues(t, 15000, billingEv.Fields["raw_input_tokens"])
+		require.Equal(t, "sess-plr", billingEv.Fields["session_id_prefix"])
+		encoded, err := json.Marshal(billingEv.Fields)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), fullSessionID)
+
+		exists, provisional, _, _, terminalSeen, toolWait := f.ledger.InspectHoldView(f.account.ID, fullSessionID)
 		require.True(t, exists)
 		require.False(t, provisional)
 		require.True(t, terminalSeen)

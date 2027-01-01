@@ -704,10 +704,13 @@ func ParseBillableUsage(raw string) *BillingUsage {
 
 const maxCallTierBuckets = 64
 
-func reclassifyCacheCreationTTLInt64(total, v5m, v1h *int64, target string) bool {
-	eff := max(*total, int64(0))
+// ReclassifyCacheCreationTTL reclassifies total/5m/1h cache creation counters
+// into target ("1h" or default "5m") in place and reports whether any counter
+// changed.
+func ReclassifyCacheCreationTTL[T ~int | ~int64](total, v5m, v1h *T, target string) bool {
+	eff := max(*total, T(0))
 	if eff == 0 {
-		eff = max(*v5m, int64(0)) + max(*v1h, int64(0))
+		eff = max(*v5m, T(0)) + max(*v1h, T(0))
 	}
 	if *total == 0 && eff > 0 {
 		*total = eff
@@ -736,13 +739,7 @@ func ApplyCacheTTLOverride(usage *BillingUsage, target string) bool {
 	if usage == nil {
 		return false
 	}
-	topTotal := int64(usage.CacheCreationInputTokens)
-	top5m := int64(usage.CacheCreation5mTokens)
-	top1h := int64(usage.CacheCreation1hTokens)
-	changed := reclassifyCacheCreationTTLInt64(&topTotal, &top5m, &top1h, target)
-	usage.CacheCreationInputTokens = int(topTotal)
-	usage.CacheCreation5mTokens = int(top5m)
-	usage.CacheCreation1hTokens = int(top1h)
+	changed := ReclassifyCacheCreationTTL(&usage.CacheCreationInputTokens, &usage.CacheCreation5mTokens, &usage.CacheCreation1hTokens, target)
 
 	for i := range usage.CallTiers {
 		b := &usage.CallTiers[i]
@@ -750,7 +747,7 @@ func ApplyCacheTTLOverride(usage *BillingUsage, target string) bool {
 		if b.CacheCreationInputTokens < 0 || b.CacheCreation5mTokens < 0 || b.CacheCreation1hTokens < 0 {
 			continue
 		}
-		if reclassifyCacheCreationTTLInt64(&b.CacheCreationInputTokens, &b.CacheCreation5mTokens, &b.CacheCreation1hTokens, target) {
+		if ReclassifyCacheCreationTTL(&b.CacheCreationInputTokens, &b.CacheCreation5mTokens, &b.CacheCreation1hTokens, target) {
 			changed = true
 		}
 	}

@@ -760,6 +760,101 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 	}
 }
 
+// DeferredCarryoverAnchorInput carries metadata to persist a 0-token, $0-cost
+// attribution anchor row in usage_logs when a stateful bound ToolGateway Cell
+// stream defers settlement to out-of-band /cells/sync carryover after a >90s
+// post-disconnect drain timeout. It NEVER invokes usageBillingRepo.Apply.
+type DeferredCarryoverAnchorInput struct {
+	APIKey           *APIKey
+	User             *User
+	Account          *Account
+	Subscription     *UserSubscription
+	RequestID        string
+	Model            string
+	Stream           bool
+	Duration         time.Duration
+	FirstTokenMs     *int
+	InboundEndpoint  string
+	UpstreamEndpoint string
+	UserAgent        string
+	IPAddress        string
+	SessionID        string
+}
+
+// RecordDeferredCarryoverAnchor writes a 0-token, $0-cost attribution anchor
+// row in usage_logs so ResolveCarryoverAttribution can trace a first-hop
+// abandoned session to its (user, api_key, group, subscription, account) owner
+// when /cells/sync delivers the deferred agw-carry:... receipt. No balance,
+// quota, or dedup billing mutation is performed.
+func (s *GatewayService) RecordDeferredCarryoverAnchor(ctx context.Context, input *DeferredCarryoverAnchorInput) error {
+	if s == nil || s.usageLogRepo == nil || input == nil || input.APIKey == nil || input.Account == nil {
+		return nil
+	}
+	sessionID := strings.TrimSpace(input.SessionID)
+	if sessionID == "" {
+		return nil
+	}
+	user := input.User
+	if user == nil {
+		user = input.APIKey.User
+	}
+	userID := input.APIKey.UserID
+	if user != nil && user.ID > 0 {
+		userID = user.ID
+	}
+	if userID <= 0 {
+		return nil
+	}
+
+	isSubscriptionBilling := input.Subscription != nil && input.APIKey.Group != nil && input.APIKey.Group.IsSubscriptionType()
+	billingType := BillingTypeBalance
+	var subscriptionID *int64
+	if isSubscriptionBilling {
+		billingType = BillingTypeSubscription
+		id := input.Subscription.ID
+		subscriptionID = &id
+	}
+
+	multiplier, _, pricingAt := s.recordUsageMultipliers(ctx, input.APIKey, user, time.Time{})
+	accountRateMultiplier := input.Account.BillingRateMultiplier()
+	durationMs := int(input.Duration.Milliseconds())
+	requestID := resolveUsageBillingRequestID(ctx, input.RequestID)
+	requestType := RequestTypeSync
+	if input.Stream {
+		requestType = RequestTypeStream
+	}
+	model := strings.TrimSpace(input.Model)
+	billingMode := string(BillingModeToken)
+
+	usageLog := &UsageLog{
+		UserID:                userID,
+		APIKeyID:              input.APIKey.ID,
+		AccountID:             input.Account.ID,
+		GroupID:               input.APIKey.GroupID,
+		SubscriptionID:        subscriptionID,
+		RequestID:             requestID,
+		Model:                 model,
+		RequestedModel:        model,
+		UpstreamModel:         &model,
+		SessionID:             &sessionID,
+		BillingMode:           &billingMode,
+		RateMultiplier:        multiplier,
+		AccountRateMultiplier: &accountRateMultiplier,
+		BillingType:           billingType,
+		RequestType:           requestType,
+		Stream:                input.Stream,
+		DurationMs:            &durationMs,
+		FirstTokenMs:          input.FirstTokenMs,
+		InboundEndpoint:       optionalTrimmedStringPtr(input.InboundEndpoint),
+		UpstreamEndpoint:      optionalTrimmedStringPtr(input.UpstreamEndpoint),
+		UserAgent:             optionalTrimmedStringPtr(input.UserAgent),
+		IPAddress:             optionalTrimmedStringPtr(input.IPAddress),
+		CreatedAt:             pricingAt,
+	}
+	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
+	return nil
+}
+
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
 func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInput) error {
 	return s.recordUsageCore(ctx, &recordUsageCoreInput{

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
@@ -137,7 +136,7 @@ func applyUsageTokensCacheTTLOverride(tokens *UsageTokens, target string) bool {
 	if tokens == nil {
 		return false
 	}
-	changed := reclassifyCacheCreationTTLInt(&tokens.CacheCreationTokens, &tokens.CacheCreation5mTokens, &tokens.CacheCreation1hTokens, target)
+	changed := cellgateway.ReclassifyCacheCreationTTL(&tokens.CacheCreationTokens, &tokens.CacheCreation5mTokens, &tokens.CacheCreation1hTokens, target)
 	if len(tokens.CallTiers) > 0 && applyUsageCallTiersCacheTTLOverride(tokens.CallTiers, target) {
 		changed = true
 	}
@@ -351,19 +350,7 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candid
 		zap.Int("billed_cache_read_tokens", tokens.CacheReadTokens),
 		zap.Int("billed_cache_creation_tokens", tokens.CacheCreationTokens),
 		zap.Int64("duration_ms", time.Since(start).Milliseconds()),
-		zap.String("session_id_prefix", redactCarryoverSessionIDPrefix(r.SessionID)),
+		zap.String("session_id_prefix", cellgateway.RedactSessionIDPrefix(r.SessionID)),
 	)
 	return true
-}
-
-func redactCarryoverSessionIDPrefix(sessionID string) string {
-	trimmed := strings.TrimSpace(sessionID)
-	if trimmed == "" {
-		return ""
-	}
-	runes := []rune(trimmed)
-	if len(runes) > 8 {
-		return string(runes[:8])
-	}
-	return trimmed
 }

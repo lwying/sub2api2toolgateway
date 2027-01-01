@@ -1252,8 +1252,23 @@ func (g *Gateway) executeMessagesOnLease(
 			sinkOut.hasBillableUsage = false
 			slog.Info("cell_disconnect_drain_deferred_carryover",
 				"account_id", account.ID,
-				"session_id_prefix", redactCellSessionPrefix(post.Key.ID),
+				"session_id_prefix", RedactSessionIDPrefix(post.Key.ID),
 			)
+			if req.Hooks.OnDeferredCarryover != nil {
+				req.Hooks.OnDeferredCarryover(DeferredCarryoverEvent{
+					AccountID:    account.ID,
+					SessionID:    post.Key.ID,
+					RequestID:    UpstreamCorrelationRequestID(billingHeaders),
+					Model:        post.Model,
+					Stream:       req.Stream,
+					Elapsed:      time.Since(start),
+					FirstTokenMs: sinkOut.firstTokenMs,
+					RawUsage:     sinkOut.rawUsage,
+					StopReason:   sinkOut.stopReason,
+					ToolWait:     sinkOut.toolWait,
+					TurnTerminal: sinkOut.turnTerminal || sinkOut.agwTurnTerminal,
+				})
+			}
 		}
 	} else {
 		sinkOut, relayErr = g.relayNonStreamingResponse(cellCtx, req, account, resp, clientCanceled)
@@ -1417,18 +1432,6 @@ func (g *Gateway) executeMessagesOnLease(
 }
 
 const disconnectAbortTimeout = 3 * time.Second
-
-func redactCellSessionPrefix(sessionID string) string {
-	trimmed := strings.TrimSpace(sessionID)
-	if trimmed == "" {
-		return ""
-	}
-	runes := []rune(trimmed)
-	if len(runes) > 8 {
-		return string(runes[:8])
-	}
-	return trimmed
-}
 
 // tryDisconnectAbort asks the Cell to cleanly abort a zero-delivery tool_use
 // batch using its opaque cancel token. Any 404/405/non-200/timeout silently

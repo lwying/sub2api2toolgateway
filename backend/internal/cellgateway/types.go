@@ -1074,6 +1074,38 @@ type UpstreamErrorEvent struct {
 	Message        string
 }
 
+// DeferredCarryoverEvent carries metadata when a stateful bound ToolGateway
+// Cell stream suppresses BillingSourceSSEFallback on a post-disconnect drain
+// timeout so the host can log deferred_carryover telemetry and persist a
+// 0-token attribution anchor row for out-of-band /cells/sync carryover.
+type DeferredCarryoverEvent struct {
+	AccountID    int64
+	SessionID    string
+	RequestID    string
+	Model        string
+	Stream       bool
+	Elapsed      time.Duration
+	FirstTokenMs *int
+	RawUsage     BillingUsage
+	StopReason   string
+	ToolWait     bool
+	TurnTerminal bool
+}
+
+// RedactSessionIDPrefix returns at most the first 8 runes of a trimmed session
+// identifier so structured logs never expose full conversation IDs.
+func RedactSessionIDPrefix(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > 8 {
+		return string(runes[:8])
+	}
+	return trimmed
+}
+
 // SegmentHooks bridges optional host policy, slot, transport, and telemetry callbacks without Gin/service coupling.
 type SegmentHooks struct {
 	ValidateGroupAndPlatform      func(ctx context.Context, groupID int64, model string) (context.Context, error)
@@ -1097,6 +1129,7 @@ type SegmentHooks struct {
 	OnClientBusinessLimited       func(reason string)
 	OnRoutingCapacityLimited      func()
 	OnClientDisconnectedPreHeader func()
+	OnDeferredCarryover           func(ev DeferredCarryoverEvent)
 	OnUpdateSessionWindow         func(ctx context.Context, accountID int64, headers http.Header)
 	OnStreamTimeout               func(ctx context.Context, accountID int64, model string)
 	OnModelNotFound               func(accountID int64, model string)

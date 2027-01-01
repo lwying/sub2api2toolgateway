@@ -5,11 +5,12 @@ package repository
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
-	"github.com/gin-gonic/gin"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -17,9 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler"
+	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/migrations"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -768,4 +774,307 @@ func TestPLRT01_ConcurrentSyncAndUsageLogsBatchInsertNoDeadlock(t *testing.T) {
 	var persisted int
 	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_logs WHERE request_id LIKE $1`, reqPrefix+"%").Scan(&persisted))
 	require.Equal(t, expectedUsageRows, persisted, "usage_logs persistence must be 1:1 exact")
+}
+
+type plrT01PGStreamFlushRecorder struct {
+	mu         sync.Mutex
+	header     http.Header
+	statusCode int
+	buf        bytes.Buffer
+	firstFlush chan struct{}
+	flushOnce  sync.Once
+}
+
+func (r *plrT01PGStreamFlushRecorder) Header() http.Header { return r.header }
+func (r *plrT01PGStreamFlushRecorder) WriteHeader(code int) {
+	r.mu.Lock()
+	if r.statusCode == 0 {
+		r.statusCode = code
+	}
+	r.mu.Unlock()
+}
+func (r *plrT01PGStreamFlushRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.Write(p)
+}
+func (r *plrT01PGStreamFlushRecorder) Flush() {
+	r.flushOnce.Do(func() { close(r.firstFlush) })
+}
+
+type plrT01PGStallingUpstream struct {
+	service.HTTPUpstream
+	reply func(*http.Request) (*http.Response, error)
+}
+
+func (u *plrT01PGStallingUpstream) Do(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.reply(r)
+}
+
+// TestPLRT01_FirstHopDisconnectAnchorSettlesOnceViaCellsSyncPostgres verifies
+// end-to-end on real PostgreSQL + Redis that a first-hop stateful bound
+// ToolGateway Cell session whose client disconnects and hits the >90s drain
+// timeout without : agw-billable-usage:
+//  1. Emits ZERO live BillingSourceSSEFallback balance debit;
+//  2. Persists a 0-token, $0 attribution anchor row in usage_logs carrying
+//     (session_id, user_id, api_key_id, group_id, account_id) and advances
+//     tool_gateway_run_holds to terminal_seen=true;
+//  3. Settles EXACTLY ONCE at 1x (not 5x) when the Cell's carryover receipt
+//     with 5x30K call_tiers arrives via POST /api/v1/admin/tool-gateway/cells/sync,
+//     resolved via real PostgreSQL ResolveCarryoverAttribution;
+//  4. Deduplicates idempotently on replay with zero extra debit.
+func TestPLRT01_FirstHopDisconnectAnchorSettlesOnceViaCellsSyncPostgres(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := t.Context()
+	cl := testEntClient(t)
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
+
+	group := mustCreateGroup(t, cl, &service.Group{
+		Name:                      "plr-t01-1hop-group-" + uuid.NewString()[:8],
+		Platform:                  service.PlatformAnthropic,
+		RateMultiplier:            1.0,
+		LongContextPricingEnabled: true,
+	})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
+	user := mustCreateUser(t, cl, &service.User{Balance: 10.0})
+	cleanup.userIDs = append(cleanup.userIDs, user.ID)
+	key := mustCreateApiKey(t, cl, &service.APIKey{
+		UserID:  user.ID,
+		GroupID: &group.ID,
+		Key:     "sk-plr01-1hop-" + uuid.NewString(),
+		Name:    "plr-t01-1hop-key",
+	})
+	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, key.ID)
+	key.Group = group
+	key.User = user
+
+	cfg := &config.Config{
+		Totp: config.TotpConfig{
+			EncryptionKeyConfigured: true,
+			EncryptionKey:           strings.Repeat("61", 32),
+		},
+	}
+	pricing := service.NewPricingService(cfg, nil)
+	require.NoError(t, pricing.Initialize())
+	billing := service.NewBillingService(cfg, pricing)
+	resolver := service.NewModelPricingResolver(nil, billing)
+
+	accounts := NewAccountRepository(cl, integrationDB, nil)
+	adminAccounts := NewAdminAccountRepository(cl, integrationDB, nil)
+	adminGroups := NewAdminGroupRepository(cl, integrationDB)
+	groups := NewGroupRepository(cl, integrationDB)
+	users := NewUserRepository(cl, integrationDB)
+	usageLogs := NewUsageLogRepository(cl, integrationDB)
+	usageBilling := NewUsageBillingRepository(cl, integrationDB)
+	ledger := NewCellLedgerAdapter(cl, integrationDB, integrationRedis, nil)
+	cellGw := cellgateway.NewGateway(cfg, ledger, nil)
+	cellGw.SetDisconnectDrainAfterFuncForTest(func(_ time.Duration, onTimeout func()) func() {
+		go onTimeout()
+		return func() {}
+	})
+
+	adminSvc := service.ProvideAdminService(
+		cfg, nil, adminGroups, adminAccounts, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		cl, nil, nil, nil, nil, nil, nil, nil, nil, nil, billing, nil, nil, nil,
+		cellGw, usageBilling, usageLogs,
+	)
+	adminH := adminhandler.NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	nodeID := "plr01-1hop-node-" + uuid.NewString()[:8]
+	origin := "https://" + nodeID + ".example:8443"
+	postSync := func(payload map[string]any) service.ToolGatewaySyncResult {
+		raw, err := json.Marshal(payload)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/tool-gateway/cells/sync", bytes.NewReader(raw))
+		c.Request.Header.Set("Content-Type", "application/json")
+		adminH.SyncToolGatewayCells(c)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var reply struct {
+			Code int
+			Data service.ToolGatewaySyncResult
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+		require.Zero(t, reply.Code)
+		return reply.Data
+	}
+
+	// 1. Register and admit cell-01 on real PostgreSQL.
+	reg := postSync(map[string]any{
+		"schema_version":   1,
+		"node_id":          nodeID,
+		"ingress_base_url": origin,
+		"target_group_id":  group.ID,
+		"cells": []map[string]any{{
+			"cell_id":           "cell-01",
+			"name":              "plr01-1hop-cell",
+			"api_key":           "plr01-1hop-secret",
+			"concurrency":       2,
+			"max_scopes":        4,
+			"max_main_sessions": 2,
+			"schedulable":       true,
+		}},
+	})
+	require.Equal(t, 1, reg.Created)
+	accountID := reg.Items[0].AccountID
+	cleanup.accountIDs = append(cleanup.accountIDs, accountID)
+	admitFixtureCell(t, accountID)
+
+	// 2. Wire real GatewayService + GatewayHandler sharing the same PG ledger & cellGw.
+	slots := service.NewConcurrencyService(NewConcurrencyCache(integrationRedis, 15, 30))
+	bc := service.NewBillingCacheService(NewBillingCache(integrationRedis), users, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(bc.Stop)
+
+	upstream := &plrT01PGStallingUpstream{
+		reply: func(r *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			go func() {
+				defer pw.Close()
+				_, _ = io.WriteString(pw, "event: message_start\n"+
+					`data: {"type":"message_start","message":{"id":"msg_1hop_stall","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"usage":{"input_tokens":15000,"output_tokens":1}}}`+"\n\n")
+				<-r.Context().Done()
+				_ = pw.CloseWithError(r.Context().Err())
+			}()
+			h := http.Header{
+				"Content-Type":                   {"text/event-stream"},
+				cellgateway.SegmentOutcomeHeader: {"accepted"},
+				"X-Request-Id":                   {"req-plr01-1hop-" + uuid.NewString()[:8]},
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: h, Body: pr}, nil
+		},
+	}
+
+	gwSvc := service.NewGatewayService(
+		accounts, groups, usageLogs, usageBilling, users, nil, nil, nil,
+		cfg, nil, slots, billing, nil, bc, nil, upstream, &service.DeferredService{},
+		nil, nil, nil, nil, nil, nil, nil, resolver, nil, nil, nil,
+	)
+	gwSvc.SetCellLedger(ledger)
+	gwSvc.SetCellGateway(cellGw)
+	gwH := handler.NewGatewayHandler(gwSvc, nil, nil, nil, nil, slots, bc, nil, nil, nil, nil, nil, nil, cfg, nil)
+	gwH.SetCellGateway(cellGw)
+
+	// 3. Execute first-hop POST /v1/messages that disconnects and hits >90s drain timeout.
+	sessionID := "sess-plr01-pg-1hop-" + uuid.NewString()
+	sessDigest := sha256.Sum256([]byte(sessionID))
+	carryID := "agw-carry:cell-01:plr01-1hop:" + uuid.NewString()
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_billing_dedup WHERE request_id = $1`, carryID)
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_logs WHERE session_id = $1`, sessionID)
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_run_holds WHERE account_id = $1 AND session_digest = $2`, accountID, sessDigest[:])
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_bindings WHERE group_id = $1 AND session_id = $2`, group.ID, sessionID)
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM tool_gateway_session_owners WHERE session_digest = $1`, sessDigest[:])
+	})
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	rec := &plrT01PGStreamFlushRecorder{
+		header:     make(http.Header),
+		firstFlush: make(chan struct{}),
+	}
+	go func() {
+		<-rec.firstFlush
+		cancelReq()
+	}()
+
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude-haiku-5-5","stream":true,"max_tokens":128,"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"first hop long tool task"}]}`,
+	)).WithContext(reqCtx)
+	c.Request.Header = http.Header{
+		"Content-Type":                      {"application/json"},
+		cellgateway.ClaudeCodeSessionHeader: {sessionID},
+		"Anthropic-Version":                 {"2023-06-01"},
+	}
+	c.Set(string(middleware.ContextKeyAPIKey), key)
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 2})
+
+	gwH.Messages(c)
+
+	// Assert: 0 live balance charge, 0 usage_billing_dedup rows, hold terminal_seen=true,
+	// and exactly 1 zero-token $0 attribution anchor row in usage_logs.
+	var balance float64
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id = $1`, user.ID).Scan(&balance))
+	require.InDelta(t, 10.0, balance, 1e-12, "first-hop disconnect drain timeout must NOT deduct live balance")
+
+	var dedupCount int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_billing_dedup WHERE api_key_id = $1`, key.ID).Scan(&dedupCount))
+	require.Zero(t, dedupCount, "first-hop disconnect drain timeout must NOT write usage_billing_dedup")
+
+	var terminalSeen, toolWait bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT terminal_seen, tool_wait FROM tool_gateway_run_holds WHERE account_id = $1 AND session_digest = $2`, accountID, sessDigest[:]).Scan(&terminalSeen, &toolWait))
+	require.True(t, terminalSeen, "hold must advance to terminal_seen=true")
+	require.False(t, toolWait)
+
+	var anchorCount, anchorIn, anchorOut int
+	var anchorCost float64
+	var anchorKeyID int64
+	require.NoError(t, integrationDB.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(actual_cost),0), COALESCE(MIN(api_key_id),0)
+		 FROM usage_logs WHERE user_id = $1 AND account_id = $2 AND session_id = $3`,
+		user.ID, accountID, sessionID,
+	).Scan(&anchorCount, &anchorIn, &anchorOut, &anchorCost, &anchorKeyID))
+	require.Equal(t, 1, anchorCount, "must persist exactly one 0-token attribution anchor row in usage_logs")
+	require.Zero(t, anchorIn)
+	require.Zero(t, anchorOut)
+	require.Zero(t, anchorCost)
+	require.Equal(t, key.ID, anchorKeyID)
+
+	// 4. Push carryover receipt (5x30K haiku-5-5 call_tiers) via real POST /cells/sync.
+	carryPayload := map[string]any{
+		"schema_version":   1,
+		"node_id":          nodeID,
+		"ingress_base_url": origin,
+		"target_group_id":  group.ID,
+		"snapshot_only":    true,
+		"cells": []map[string]any{{
+			"cell_id": "cell-01",
+			"carryover_receipts": []map[string]any{{
+				"carryover_id":            carryID,
+				"session_id":              sessionID,
+				"model":                   "claude-haiku-5-5",
+				"input_tokens":            5000,
+				"output_tokens":           2000,
+				"cache_read_input_tokens": 145000,
+				"call_count":              5,
+				"max_call_input_tokens":   30000,
+				"call_tiers": []map[string]any{{
+					"max_total_input":         30000,
+					"input_tokens":            5000,
+					"output_tokens":           2000,
+					"cache_read_input_tokens": 145000,
+				}},
+				"observed_at": time.Now().UTC().Format(time.RFC3339),
+			}},
+		}},
+	}
+	firstSync := postSync(carryPayload)
+	require.Equal(t, []string{carryID}, firstSync.Items[0].SettledCarryoverIDs,
+		"first-hop abandoned session must attribute via 0-token usage_logs anchor and settle via /cells/sync")
+
+	// claude-haiku-5-5 1x rates (5x30K <= 100K -> 1x, NOT 5x):
+	// 5000*0.1e-6 + 2000*0.5e-6 + 145000*0.01e-6 = 0.0005 + 0.001 + 0.00145 = 0.00295
+	want1x := 5000*0.1e-6 + 2000*0.5e-6 + 145000*0.01e-6
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id = $1`, user.ID).Scan(&balance))
+	require.InDelta(t, 10.0-want1x, balance, 1e-10, "must settle exactly once at 1x rate (zero 5x mischarge, zero double-billing)")
+
+	var settledCount int
+	var settledLongCtx bool
+	var settledKeyID int64
+	require.NoError(t, integrationDB.QueryRowContext(ctx,
+		`SELECT COUNT(*), BOOL_OR(long_context_billing_applied), MIN(api_key_id)
+		 FROM usage_logs WHERE user_id = $1 AND account_id = $2 AND session_id = $3 AND input_tokens = 5000 AND output_tokens = 2000`,
+		user.ID, accountID, sessionID,
+	).Scan(&settledCount, &settledLongCtx, &settledKeyID))
+	require.Equal(t, 1, settledCount)
+	require.False(t, settledLongCtx)
+	require.Equal(t, key.ID, settledKeyID)
+
+	// 5. Idempotent replay of the exact same carryover receipt -> 0 extra debit.
+	replaySync := postSync(carryPayload)
+	require.Equal(t, []string{carryID}, replaySync.Items[0].SettledCarryoverIDs)
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id = $1`, user.ID).Scan(&balance))
+	require.InDelta(t, 10.0-want1x, balance, 1e-10, "duplicate carryover replay must deduct zero extra balance")
 }

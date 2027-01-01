@@ -170,6 +170,12 @@ func (h *GatewayHandler) dispatchCellSegment(
 		},
 	}, &selectedAccount)
 
+	if !in.countOnly {
+		hooks.OnDeferredCarryover = func(ev cellgateway.DeferredCarryoverEvent) {
+			h.handleDeferredCarryoverAnchor(c, in.apiKey, in.subject, selectedAccount, ev, in.model)
+		}
+	}
+
 	maxSwitches := 0
 	if !in.countOnly {
 		maxSwitches = h.maxAccountSwitches
@@ -377,6 +383,88 @@ func (h *GatewayHandler) submitCellBillingReceipt(
 	})
 }
 
+func (h *GatewayHandler) handleDeferredCarryoverAnchor(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	subject middleware.AuthSubject,
+	selectedAccount *service.Account,
+	ev cellgateway.DeferredCarryoverEvent,
+	reqModel string,
+) {
+	if h == nil || h.gatewayService == nil || apiKey == nil {
+		return
+	}
+	detachedParent := context.WithoutCancel(c.Request.Context())
+	account := h.gatewayService.ResolveCellBillingAccount(detachedParent, ev.AccountID, selectedAccount)
+	if account == nil {
+		account = &service.Account{
+			ID:       ev.AccountID,
+			Platform: service.PlatformAnthropic,
+			Type:     service.AccountTypeAPIKey,
+			Extra:    map[string]any{"tool_gateway_mode": true},
+		}
+	}
+	sessionID := strings.TrimSpace(ev.SessionID)
+	if sessionID == "" {
+		sessionID = service.ClaudeCodeSessionIDFromHeader(c)
+	}
+	model := strings.TrimSpace(ev.Model)
+	if model == "" {
+		model = strings.TrimSpace(reqModel)
+	}
+	emitToolGatewayBillingSettledLog(c, apiKey, subject, account, &cellgateway.BillingReceipt{
+		AccountID:        account.ID,
+		SessionID:        sessionID,
+		RequestID:        ev.RequestID,
+		Model:            model,
+		Stream:           ev.Stream,
+		ClientDisconnect: true,
+		Elapsed:          ev.Elapsed,
+		Duration:         ev.Elapsed,
+		FirstTokenMs:     ev.FirstTokenMs,
+		RawUsage:         ev.RawUsage,
+		BillingSource:    cellgateway.BillingSourceDeferredCarryover,
+		StopReason:       ev.StopReason,
+		ToolWait:         ev.ToolWait,
+		TurnTerminal:     ev.TurnTerminal,
+		ZeroBillable:     true,
+	}, reqModel, sessionID)
+
+	subscription, _ := middleware.GetSubscriptionFromContext(c)
+	userAgent := c.GetHeader("User-Agent")
+	clientIP := ip.GetClientIP(c)
+	inboundEndpoint := GetInboundEndpoint(c)
+	upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+
+	h.submitMandatoryUsageRecordTask(detachedParent, func(ctx context.Context) {
+		if err := h.gatewayService.RecordDeferredCarryoverAnchor(ctx, &service.DeferredCarryoverAnchorInput{
+			APIKey:           apiKey,
+			User:             apiKey.User,
+			Account:          account,
+			Subscription:     subscription,
+			RequestID:        ev.RequestID,
+			Model:            model,
+			Stream:           ev.Stream,
+			Duration:         ev.Elapsed,
+			FirstTokenMs:     ev.FirstTokenMs,
+			InboundEndpoint:  inboundEndpoint,
+			UpstreamEndpoint: upstreamEndpoint,
+			UserAgent:        userAgent,
+			IPAddress:        clientIP,
+			SessionID:        sessionID,
+		}); err != nil {
+			logger.L().With(
+				zap.String("component", "handler.gateway.messages"),
+				zap.Int64("user_id", subject.UserID),
+				zap.Int64("api_key_id", apiKey.ID),
+				zap.Any("group_id", apiKey.GroupID),
+				zap.String("model", model),
+				zap.Int64("account_id", account.ID),
+			).Error("gateway.record_deferred_carryover_anchor_failed", zap.Error(err))
+		}
+	})
+}
+
 func buildToolGatewayUsageMeta(receipt *cellgateway.BillingReceipt) *service.ToolGatewayUsageMeta {
 	if receipt == nil {
 		return nil
@@ -402,18 +490,6 @@ func buildToolGatewayUsageMeta(receipt *cellgateway.BillingReceipt) *service.Too
 		}
 	}
 	return meta
-}
-
-func redactSessionIDPrefix(sessionID string) string {
-	trimmed := strings.TrimSpace(sessionID)
-	if trimmed == "" {
-		return ""
-	}
-	runes := []rune(trimmed)
-	if len(runes) > 8 {
-		return string(runes[:8])
-	}
-	return trimmed
 }
 
 func emitToolGatewayBillingSettledLog(
@@ -496,6 +572,6 @@ func emitToolGatewayBillingSettledLog(
 		zap.Bool("tool_wait", receipt.ToolWait),
 		zap.Bool("turn_terminal", receipt.TurnTerminal),
 		zap.Bool("zero_billable", receipt.ZeroBillable),
-		zap.String("session_id_prefix", redactSessionIDPrefix(sessionID)),
+		zap.String("session_id_prefix", cellgateway.RedactSessionIDPrefix(sessionID)),
 	)
 }

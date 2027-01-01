@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -2360,32 +2361,6 @@ func evaluateUsageCallTiers(model string, tokens UsageTokens) (callTiersEvalMode
 	return callTiersModePerBucket, normalized
 }
 
-func reclassifyCacheCreationTTLInt(total, v5m, v1h *int, target string) bool {
-	eff := max(*total, 0)
-	if eff == 0 {
-		eff = max(*v5m, 0) + max(*v1h, 0)
-	}
-	if *total == 0 && eff > 0 {
-		*total = eff
-	}
-	switch target {
-	case "1h":
-		if *v1h == eff && *v5m == 0 {
-			return false
-		}
-		*v1h = eff
-		*v5m = 0
-		return true
-	default:
-		if *v5m == eff && *v1h == 0 {
-			return false
-		}
-		*v5m = eff
-		*v1h = 0
-		return true
-	}
-}
-
 // applyUsageCallTiersCacheTTLOverride rewrites 5m/1h cache creation counts
 // inside every non-negative call_tiers bucket to stay in lockstep with
 // top-level CacheTTLOverride.
@@ -2396,7 +2371,7 @@ func applyUsageCallTiersCacheTTLOverride(tiers []UsageCallTier, target string) b
 		if b.CacheCreationTokens < 0 || b.CacheCreation5mTokens < 0 || b.CacheCreation1hTokens < 0 {
 			continue
 		}
-		if reclassifyCacheCreationTTLInt(&b.CacheCreationTokens, &b.CacheCreation5mTokens, &b.CacheCreation1hTokens, target) {
+		if cellgateway.ReclassifyCacheCreationTTL(&b.CacheCreationTokens, &b.CacheCreation5mTokens, &b.CacheCreation1hTokens, target) {
 			changed = true
 		}
 	}

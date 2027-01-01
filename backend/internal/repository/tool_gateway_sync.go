@@ -32,9 +32,16 @@ var syncDeadlockBaseDelays = [maxSyncDeadlockRetries]time.Duration{
 	150 * time.Millisecond,
 }
 
-// syncDeadlockSleep is injectable in unit tests to verify bounded backoff
-// without real wall-clock sleeps.
-var syncDeadlockSleep = defaultSyncDeadlockSleep
+type syncDeadlockSleepKey struct{}
+
+func syncDeadlockSleepFromContext(ctx context.Context) func(context.Context, time.Duration) error {
+	if ctx != nil {
+		if fn, ok := ctx.Value(syncDeadlockSleepKey{}).(func(context.Context, time.Duration) error); ok && fn != nil {
+			return fn
+		}
+	}
+	return defaultSyncDeadlockSleep
+}
 
 func defaultSyncDeadlockSleep(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
@@ -100,6 +107,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 		}
 	}
 
+	sleepFn := syncDeadlockSleepFromContext(ctx)
 	var (
 		result        *service.ToolGatewaySyncResult
 		reconciledIDs []int64
@@ -114,7 +122,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 			return nil, err
 		}
 		delay := syncDeadlockBackoffDelay(deadlockRetry)
-		if sleepErr := syncDeadlockSleep(ctx, delay); sleepErr != nil {
+		if sleepErr := sleepFn(ctx, delay); sleepErr != nil {
 			return nil, fmt.Errorf("tool gateway sync deadlock retry canceled after %w: %w", err, sleepErr)
 		}
 	}
@@ -272,6 +280,7 @@ func applyToolGatewaySyncTx(
 			}
 		}
 		if err = tx.Commit(); err != nil {
+			_ = tx.Rollback()
 			return nil, nil, err
 		}
 		committed = true

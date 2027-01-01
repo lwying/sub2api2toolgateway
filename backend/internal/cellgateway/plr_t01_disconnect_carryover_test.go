@@ -141,6 +141,7 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 			cancelReq()
 		}()
 
+		var deferredEvents []DeferredCarryoverEvent
 		handled, receipt, err := gw.HandleSegment(reqCtx, SegmentRequest{
 			GroupID:  &gid,
 			UserID:   1001,
@@ -154,11 +155,21 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 				DoIngress: func(_ context.Context, _ *CellAccount, httpReq *http.Request) (*http.Response, error) {
 					return slowStallingSSEResponse(httpReq.Context(), 15000), nil
 				},
+				OnDeferredCarryover: func(ev DeferredCarryoverEvent) {
+					deferredEvents = append(deferredEvents, ev)
+				},
 			},
 		})
 		require.True(t, handled)
 		require.Error(t, err)
 		require.Nil(t, receipt, "stateful bound ToolGateway Cell must suppress BillingSourceSSEFallback on >90s post-disconnect drain timeout")
+		require.Len(t, deferredEvents, 1, "stateful bound ToolGateway Cell must emit OnDeferredCarryover anchor event")
+		require.Equal(t, accID, deferredEvents[0].AccountID)
+		require.Equal(t, sessionID, deferredEvents[0].SessionID)
+		require.Equal(t, "claude-haiku-5-5", deferredEvents[0].Model)
+		require.Equal(t, 15000, deferredEvents[0].RawUsage.InputTokens)
+		require.False(t, deferredEvents[0].TurnTerminal)
+		require.False(t, deferredEvents[0].ToolWait)
 
 		// Hold must be cleanly advanced (terminal_seen=true, tool_wait=false) so active holds drop to 0.
 		exists, provisional, _, _, terminalSeen, toolWait := ledger.InspectHoldView(accID, sessionID)
@@ -184,6 +195,7 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 		}()
 
 		// Stateless side request (no X-Claude-Code-Session-Id, no tools) synthesizes agw-side-*.
+		deferredCalled := false
 		handled, receipt, err := gw.HandleSegment(reqCtx, SegmentRequest{
 			GroupID:  &gid,
 			UserID:   1002,
@@ -197,10 +209,14 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 				DoIngress: func(_ context.Context, _ *CellAccount, httpReq *http.Request) (*http.Response, error) {
 					return slowStallingSSEResponse(httpReq.Context(), 12000), nil
 				},
+				OnDeferredCarryover: func(_ DeferredCarryoverEvent) {
+					deferredCalled = true
+				},
 			},
 		})
 		require.True(t, handled)
 		require.Error(t, err)
+		require.False(t, deferredCalled, "stateless agw-side-* stream must NOT emit OnDeferredCarryover")
 		require.NotNil(t, receipt, "stateless agw-side-* stream MUST keep BillingSourceSSEFallback on disconnect drain timeout")
 		require.Equal(t, BillingSourceSSEFallback, receipt.BillingSource)
 		require.Equal(t, 12000, receipt.Usage.InputTokens)
@@ -218,6 +234,7 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 			cancelReq()
 		}()
 
+		deferredCalled := false
 		handled, receipt, err := gw.HandleSegment(reqCtx, SegmentRequest{
 			GroupID:  &gid,
 			UserID:   1003,
@@ -231,10 +248,14 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 				DoIngress: func(_ context.Context, _ *CellAccount, httpReq *http.Request) (*http.Response, error) {
 					return slowStallingSSEResponse(httpReq.Context(), 9500), nil
 				},
+				OnDeferredCarryover: func(_ DeferredCarryoverEvent) {
+					deferredCalled = true
+				},
 			},
 		})
 		require.True(t, handled)
 		require.Error(t, err)
+		require.False(t, deferredCalled, "agw-side-* session must NOT emit OnDeferredCarryover")
 		require.NotNil(t, receipt, "agw-side-* session MUST keep BillingSourceSSEFallback")
 		require.Equal(t, BillingSourceSSEFallback, receipt.BillingSource)
 		require.Equal(t, 9500, receipt.Usage.InputTokens)
@@ -252,6 +273,7 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 			cancelReq()
 		}()
 
+		deferredCalled := false
 		handled, receipt, err := gw.HandleSegment(reqCtx, SegmentRequest{
 			GroupID:  &gid,
 			UserID:   1004,
@@ -277,10 +299,14 @@ func TestPLRT01_PostDisconnectDrainTimeoutBillingContract(t *testing.T) {
 					h.Set(SegmentOutcomeHeader, "accepted")
 					return &http.Response{StatusCode: http.StatusOK, Header: h, Body: pr}, nil
 				},
+				OnDeferredCarryover: func(_ DeferredCarryoverEvent) {
+					deferredCalled = true
+				},
 			},
 		})
 		require.True(t, handled)
 		require.Error(t, err)
+		require.False(t, deferredCalled, "explicit : agw-billable-usage must NOT emit OnDeferredCarryover")
 		require.NotNil(t, receipt, "explicit : agw-billable-usage received before drain timeout must still settle live")
 		require.Equal(t, BillingSourceAGWBillable, receipt.BillingSource)
 		require.Equal(t, 100, receipt.Usage.InputTokens)

@@ -510,6 +510,10 @@ func TestApplySyncCellPreservesPerCellGroups(t *testing.T) {
 	})
 }
 
+func withSyncDeadlockSleep(ctx context.Context, fn func(context.Context, time.Duration) error) context.Context {
+	return context.WithValue(ctx, syncDeadlockSleepKey{}, fn)
+}
+
 func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.T) {
 	const (
 		node   = "node-plr01"
@@ -573,13 +577,11 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 	}
 
 	t.Run("retries_up_to_3_times_on_40P01_with_exponential_backoff_and_fresh_tx", func(t *testing.T) {
-		origSleep := syncDeadlockSleep
 		var recordedDelays []time.Duration
-		syncDeadlockSleep = func(_ context.Context, d time.Duration) error {
+		ctx := withSyncDeadlockSleep(t.Context(), func(_ context.Context, d time.Duration) error {
 			recordedDelays = append(recordedDelays, d)
 			return nil
-		}
-		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+		})
 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -601,7 +603,7 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		expectSuccessfulSyncAttempt(mock, hashA)
 
 		repo := &accountRepository{sql: db}
-		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(&hashA), nil)
+		res, err := repo.ApplyToolGatewaySync(ctx, makeBatch(&hashA), nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, res.Updated)
 		require.Len(t, recordedDelays, maxSyncDeadlockRetries)
@@ -612,14 +614,66 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("stops_after_3_deadlock_retries_and_returns_40P01", func(t *testing.T) {
-		origSleep := syncDeadlockSleep
+	t.Run("retries_cleanly_when_commit_returns_40P01", func(t *testing.T) {
 		sleeps := 0
-		syncDeadlockSleep = func(_ context.Context, _ time.Duration) error {
+		ctx := withSyncDeadlockSleep(t.Context(), func(_ context.Context, _ time.Duration) error {
 			sleeps++
 			return nil
-		}
-		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+		})
+
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		// Attempt 1 completes all SQL statements and fails with 40P01 on tx.Commit().
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+			WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hashA))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hashA)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"mixed"}).AddRow(false))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM accounts").
+			WithArgs(node, cellID).
+			WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
+		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
+			WithArgs(cellID, node, origin).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+			}).AddRow(
+				int64(101), "node-plr01/cell-01", node, origin, true, true,
+				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashA+`"}`),
+				"{44}", "digest", true, "hash", false,
+			))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable.*FOR NO KEY UPDATE OF a").
+			WithArgs(hashA).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}))
+		mock.ExpectCommit().WillReturnError(&pq.Error{Code: "40P01", Message: "deadlock detected on commit"})
+
+		// Attempt 2 starts a fresh tx and commits cleanly.
+		expectSuccessfulSyncAttempt(mock, hashA)
+
+		repo := &accountRepository{sql: db}
+		res, err := repo.ApplyToolGatewaySync(ctx, makeBatch(&hashA), nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Updated)
+		require.Equal(t, 1, sleeps)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("stops_after_3_deadlock_retries_and_returns_40P01", func(t *testing.T) {
+		sleeps := 0
+		ctx := withSyncDeadlockSleep(t.Context(), func(_ context.Context, _ time.Duration) error {
+			sleeps++
+			return nil
+		})
 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -640,7 +694,7 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		}
 
 		repo := &accountRepository{sql: db}
-		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(&hashA), nil)
+		res, err := repo.ApplyToolGatewaySync(ctx, makeBatch(&hashA), nil)
 		require.Error(t, err)
 		require.Nil(t, res)
 		require.True(t, isPGDeadlockError(err))
@@ -649,11 +703,9 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 	})
 
 	t.Run("respects_context_cancel_during_deadlock_backoff", func(t *testing.T) {
-		origSleep := syncDeadlockSleep
-		syncDeadlockSleep = func(_ context.Context, _ time.Duration) error {
+		ctx := withSyncDeadlockSleep(t.Context(), func(_ context.Context, _ time.Duration) error {
 			return context.Canceled
-		}
-		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+		})
 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -671,7 +723,7 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		mock.ExpectRollback()
 
 		repo := &accountRepository{sql: db}
-		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(&hashA), nil)
+		res, err := repo.ApplyToolGatewaySync(ctx, makeBatch(&hashA), nil)
 		require.Error(t, err)
 		require.Nil(t, res)
 		require.ErrorIs(t, err, context.Canceled)
@@ -680,13 +732,11 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 	})
 
 	t.Run("deadlock_retry_counter_is_independent_from_advisory_lock_retries", func(t *testing.T) {
-		origSleep := syncDeadlockSleep
 		sleeps := 0
-		syncDeadlockSleep = func(_ context.Context, _ time.Duration) error {
+		ctx := withSyncDeadlockSleep(t.Context(), func(_ context.Context, _ time.Duration) error {
 			sleeps++
 			return nil
-		}
-		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+		})
 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -758,7 +808,7 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		expectSuccessfulSyncAttempt(mock, hashB)
 
 		repo := &accountRepository{sql: db}
-		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(nil), nil)
+		res, err := repo.ApplyToolGatewaySync(ctx, makeBatch(nil), nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, res.Updated)
 		require.Equal(t, 1, sleeps)
