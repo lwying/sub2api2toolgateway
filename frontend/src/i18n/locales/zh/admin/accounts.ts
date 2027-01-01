@@ -134,6 +134,7 @@ export default {
           bannerTitleWarning: '出口防关联聚集预警：{warning} 个实例同段/同 ASN 聚集',
           bannerTitleNonCCMix: '登录态 Cell 分组混挂风险：{count} 个实例绑定了非 Claude Code 专用分组',
           advisoryOnlyNotice: '仅观测预警 · 不阻断准入与调度',
+          dismissBanner: '已读消除',
           badgeCritical: '出口高危碰撞',
           badgeWarning: '出口聚集预警',
           peersLabel: '关联兄弟 Cell：{peers}',

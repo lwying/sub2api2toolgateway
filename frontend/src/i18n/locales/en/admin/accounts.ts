@@ -136,6 +136,7 @@ export default {
           bannerTitleWarning: 'Egress anti-association cluster warning: {warning} cells',
           bannerTitleNonCCMix: 'Pro login Cell guardrail warning: {count} cell(s) attached to non-Claude-Code-only groups',
           advisoryOnlyNotice: 'Advisory only · scheduling & admission unblocked',
+          dismissBanner: 'Dismiss',
           badgeCritical: 'Egress collision',
           badgeWarning: 'Egress cluster',
           peersLabel: 'Peers: {peers}',

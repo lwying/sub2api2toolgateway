@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import AccountStatusIndicator from '../AccountStatusIndicator.vue'
 import ToolGatewayAntiAssocBanner from '../ToolGatewayAntiAssocBanner.vue'
@@ -51,6 +51,57 @@ function makeCellAccount(overrides: Partial<Account> = {}): Account {
 }
 
 describe('PLR-T08 ToolGateway anti-association & Pro guardrails UI', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+  })
+
+  it('allows dismissing the anti-association banner and re-shows when alert signature changes', async () => {
+    const initialAccounts: Account[] = [
+      makeCellAccount({
+        id: 2,
+        name: 'node-a/cell-02',
+        extra: { tool_gateway_mode: true, cell_id: 'cell-02' },
+        egress_fingerprint: { asn: 'AS7459' },
+        egress_correlation: {
+          severity: 'warning',
+          reasons: ['same_asn_cluster'],
+          peer_cell_ids: ['cell-03']
+        }
+      })
+    ]
+    const w1 = mount(ToolGatewayAntiAssocBanner, { props: { accounts: initialAccounts } })
+    expect(w1.find('[data-testid="toolgateway-anti-assoc-banner"]').exists()).toBe(true)
+    const dismissBtn = w1.find('[data-testid="dismiss-anti-assoc-banner"]')
+    expect(dismissBtn.exists()).toBe(true)
+    await dismissBtn.trigger('click')
+    expect(w1.find('[data-testid="toolgateway-anti-assoc-banner"]').exists()).toBe(false)
+    w1.unmount()
+
+    // Remounting with identical accounts stays dismissed (persisted in localStorage).
+    const w2 = mount(ToolGatewayAntiAssocBanner, { props: { accounts: initialAccounts } })
+    expect(w2.find('[data-testid="toolgateway-anti-assoc-banner"]').exists()).toBe(false)
+    w2.unmount()
+
+    // Escalating severity or adding a colliding cell automatically re-displays the banner.
+    const escalated: Account[] = [
+      makeCellAccount({
+        id: 2,
+        name: 'node-a/cell-02',
+        extra: { tool_gateway_mode: true, cell_id: 'cell-02' },
+        egress_fingerprint: { asn: 'AS7459' },
+        egress_correlation: {
+          severity: 'critical',
+          reasons: ['same_ipv4_slash24', 'same_asn_cluster'],
+          peer_cell_ids: ['cell-04']
+        }
+      })
+    ]
+    const w3 = mount(ToolGatewayAntiAssocBanner, { props: { accounts: escalated } })
+    expect(w3.find('[data-testid="toolgateway-anti-assoc-banner"]').exists()).toBe(true)
+    expect(w3.find('[data-testid="toolgateway-anti-assoc-banner"]').attributes('data-severity')).toBe('critical')
+    w3.unmount()
+  })
+
   it('renders critical and warning anti-association banners plus non_cc_group_mix summary without leaking secrets', () => {
     const accounts: Account[] = [
       makeCellAccount({

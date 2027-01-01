@@ -1,6 +1,6 @@
 <template>
   <div
-    v-if="hasAnyWarning"
+    v-if="hasAnyWarning && !isDismissed"
     data-testid="toolgateway-anti-assoc-banner"
     :data-severity="bannerSeverity"
     :class="[
@@ -35,6 +35,14 @@
           {{ t('admin.accounts.toolGatewayCell.antiAssoc.advisoryOnlyNotice') }}
         </span>
       </div>
+      <button
+        type="button"
+        data-testid="dismiss-anti-assoc-banner"
+        class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium hover:bg-black/10 dark:hover:bg-white/10"
+        @click="dismissBanner"
+      >
+        {{ t('admin.accounts.toolGatewayCell.antiAssoc.dismissBanner') }}
+      </button>
     </div>
 
     <div v-if="affectedEgressCells.length > 0" class="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -76,11 +84,30 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
 import { isToolGatewayAccount } from '@/utils/toolGatewayAccount'
+
+const DISMISSED_ANTI_ASSOC_KEY = 'sub2api:toolgateway:dismissed_anti_assoc_sig'
+
+function readDismissedSig(): string {
+  try {
+    return window.localStorage?.getItem(DISMISSED_ANTI_ASSOC_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function writeDismissedSig(sig: string): void {
+  try {
+    if (!sig) window.localStorage?.removeItem(DISMISSED_ANTI_ASSOC_KEY)
+    else window.localStorage?.setItem(DISMISSED_ANTI_ASSOC_KEY, sig)
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 const props = defineProps<{
   accounts: Account[]
@@ -93,6 +120,7 @@ interface BannerCellSummary {
   label: string
   severity: 'critical' | 'warning'
   asn: string
+  reasons: string[]
 }
 
 function cellDisplayLabel(account: Account): string {
@@ -112,7 +140,8 @@ const criticalCells = computed<BannerCellSummary[]>(() =>
       id: acc.id,
       label: cellDisplayLabel(acc),
       severity: 'critical',
-      asn: acc.egress_fingerprint?.asn || ''
+      asn: acc.egress_fingerprint?.asn || '',
+      reasons: [...(acc.egress_correlation?.reasons ?? [])].sort()
     }))
 )
 
@@ -123,7 +152,8 @@ const warningCells = computed<BannerCellSummary[]>(() =>
       id: acc.id,
       label: cellDisplayLabel(acc),
       severity: 'warning',
-      asn: acc.egress_fingerprint?.asn || ''
+      asn: acc.egress_fingerprint?.asn || '',
+      reasons: [...(acc.egress_correlation?.reasons ?? [])].sort()
     }))
 )
 
@@ -141,6 +171,28 @@ const nonCCMixCells = computed(() =>
 const hasAnyWarning = computed(
   () => affectedEgressCells.value.length > 0 || nonCCMixCells.value.length > 0
 )
+
+const alertSignature = computed(() => {
+  if (!hasAnyWarning.value) return ''
+  const egressPart = [...affectedEgressCells.value]
+    .sort((a, b) => a.id - b.id)
+    .map((c) => `${c.id}:${c.severity}:${c.asn}:${c.reasons.join('+')}`)
+    .join(',')
+  const mixPart = [...nonCCMixCells.value]
+    .map((c) => c.id)
+    .sort((a, b) => a - b)
+    .join(',')
+  return `${egressPart}|${mixPart}`
+})
+
+const dismissedSig = ref(readDismissedSig())
+const isDismissed = computed(() => Boolean(alertSignature.value && dismissedSig.value === alertSignature.value))
+
+function dismissBanner(): void {
+  if (!alertSignature.value) return
+  dismissedSig.value = alertSignature.value
+  writeDismissedSig(alertSignature.value)
+}
 
 const bannerSeverity = computed<'critical' | 'warning'>(() =>
   criticalCells.value.length > 0 ? 'critical' : 'warning'
