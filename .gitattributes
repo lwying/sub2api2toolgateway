@@ -24,3 +24,7 @@ Dockerfile text eol=lf
 # Embedded cross-repo ToolGateway capability spec & golden vectors (pinned SHA-256)
 backend/internal/cellgateway/capability_spec.json text eol=lf
 backend/internal/cellgateway/capability_golden.json text eol=lf
+
+# Nginx / deployment templates and sysctl configs
+*.tmpl text eol=lf
+deploy/sysctl/*.conf text eol=lf
