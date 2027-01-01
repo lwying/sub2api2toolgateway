@@ -361,13 +361,10 @@ func (s *SettingService) LoadForwardedClientIPSettings(ctx context.Context) erro
 		updates[SettingKeyForwardedClientIPHeaders] = string(headersJSON)
 	}
 	if values[settingKeyForwardedClientIPModeV2] != "true" {
+		// Record the marker without ever auto-flipping a stored false back to true:
+		// raw forwarded-header takeover must remain strictly opt-in so untrusted
+		// CF-Connecting-IP headers cannot bypass server.trusted_proxies.
 		updates[settingKeyForwardedClientIPModeV2] = "true"
-		// Before this migration, new installations persisted false by default.
-		// Restore compatibility only when no trusted-proxy policy was configured.
-		if headersErr == nil && hasStoredValue && !enabled && !s.cfg.Server.TrustedProxiesConfigured {
-			enabled = true
-			updates[SettingKeyAPIKeyACLTrustForwardedIP] = "true"
-		}
 	}
 	if len(updates) > 0 {
 		if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {

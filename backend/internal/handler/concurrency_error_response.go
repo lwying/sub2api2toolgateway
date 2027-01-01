@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 const statusClientClosedRequest = 499
@@ -35,4 +36,23 @@ func concurrencyErrorResponse(err error, slotType string) (int, string, string, 
 	}
 
 	return http.StatusServiceUnavailable, "api_error", "", "Service temporarily unavailable, please retry later"
+}
+
+// isUserConcurrencyLimit429 reports whether a concurrency acquisition error
+// represents a user-level concurrency slot/queue 429 (distinct from account-slot
+// exhaustion, client cancellation, and backend Redis failures).
+func isUserConcurrencyLimit429(err error, slotType string, status int) bool {
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	effectiveSlotType := strings.TrimSpace(slotType)
+	var waitQueueFullErr *WaitQueueFullError
+	if errors.As(err, &waitQueueFullErr) && strings.TrimSpace(waitQueueFullErr.SlotType) != "" {
+		effectiveSlotType = strings.TrimSpace(waitQueueFullErr.SlotType)
+	}
+	var concurrencyErr *ConcurrencyError
+	if errors.As(err, &concurrencyErr) && strings.TrimSpace(concurrencyErr.SlotType) != "" {
+		effectiveSlotType = strings.TrimSpace(concurrencyErr.SlotType)
+	}
+	return effectiveSlotType == "user"
 }

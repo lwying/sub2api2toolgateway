@@ -31,13 +31,15 @@ services:
       driver: "json-file"
       options:
         max-size: "50m"
-        max-file: "6"
+        max-file: "5"
     security_opt:
       - no-new-privileges:true
+    mem_limit: ${SUB2API_MEM_LIMIT:-4g}
+    pids_limit: ${SUB2API_PIDS_LIMIT:-1024}
     ulimits:
       nofile:
-        soft: 100000
-        hard: 100000
+        soft: 65536
+        hard: 65536
     ports:
       - "${BIND_HOST:-0.0.0.0}:${SERVER_PORT:-8080}:8080"
     volumes:
@@ -76,8 +78,8 @@ services:
       - DATABASE_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       - DATABASE_DBNAME=${POSTGRES_DB:-sub2api}
       - DATABASE_SSLMODE=disable
-      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-50}
-      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-10}
+      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-64}
+      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-16}
       - DATABASE_CONN_MAX_LIFETIME_MINUTES=${DATABASE_CONN_MAX_LIFETIME_MINUTES:-30}
       - DATABASE_CONN_MAX_IDLE_TIME_MINUTES=${DATABASE_CONN_MAX_IDLE_TIME_MINUTES:-5}
 
@@ -89,8 +91,8 @@ services:
       - REDIS_USERNAME=${REDIS_USERNAME:-}
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REDIS_DB=${REDIS_DB:-0}
-      - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-1024}
-      - REDIS_MIN_IDLE_CONNS=${REDIS_MIN_IDLE_CONNS:-10}
+      - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-256}
+      - REDIS_MIN_IDLE_CONNS=${REDIS_MIN_IDLE_CONNS:-16}
       - REDIS_ENABLE_TLS=${REDIS_ENABLE_TLS:-false}
 
       # =======================================================================
@@ -153,15 +155,17 @@ services:
       - GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=${GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS:-}
 
       # =======================================================================
-      # Security Configuration (URL Allowlist)
+      # Security Configuration (Trusted Proxies & URL Allowlist)
       # =======================================================================
-      # Enable URL allowlist validation (false to skip allowlist checks)
-      - SECURITY_URL_ALLOWLIST_ENABLED=${SECURITY_URL_ALLOWLIST_ENABLED:-false}
-      # Allow insecure HTTP URLs when allowlist is disabled (default: true; set to false to require https)
-      - SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP=${SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP:-true}
-      # Allow private IP addresses for upstream/pricing/CRS (default: true; set to false to block private hosts)
+      - SERVER_TRUSTED_PROXIES=${SERVER_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,192.168.224.1/32}
+      - SECURITY_TRUST_FORWARDED_IP_FOR_API_KEY_ACL=${SECURITY_TRUST_FORWARDED_IP_FOR_API_KEY_ACL:-false}
+      # Enable URL allowlist validation (production default: true to block SSRF)
+      - SECURITY_URL_ALLOWLIST_ENABLED=${SECURITY_URL_ALLOWLIST_ENABLED:-true}
+      # Disallow insecure HTTP URLs in production (default: false; require https)
+      - SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP=${SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP:-false}
+      # Allow private IP addresses only for explicitly allowlisted Node Ingress / upstream hosts
       - SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS=${SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS:-true}
-      # Upstream hosts whitelist (comma-separated, only used when enabled=true)
+      # Explicit upstream hosts whitelist (comma-separated, e.g. Node Ingress hosts)
       - SECURITY_URL_ALLOWLIST_UPSTREAM_HOSTS=${SECURITY_URL_ALLOWLIST_UPSTREAM_HOSTS:-}
 
       # =======================================================================
@@ -238,10 +242,23 @@ services:
     image: postgres:18-alpine
     container_name: sub2api-postgres
     restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+    mem_limit: ${POSTGRES_MEM_LIMIT:-4g}
+    pids_limit: ${POSTGRES_PIDS_LIMIT:-512}
     ulimits:
       nofile:
-        soft: 100000
-        hard: 100000
+        soft: 65536
+        hard: 65536
+    command: >
+      postgres
+      -c max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      -c shared_buffers=${POSTGRES_SHARED_BUFFERS:-1GB}
+      -c effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-4GB}
+      -c maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-128MB}
     volumes:
       # Local directory mapping for easy migration
       - ./postgres_data:/var/lib/postgresql/data:Z
@@ -269,10 +286,17 @@ services:
     image: redis:8-alpine
     container_name: sub2api-redis
     restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+    mem_limit: ${REDIS_MEM_LIMIT:-1g}
+    pids_limit: ${REDIS_PIDS_LIMIT:-256}
     ulimits:
       nofile:
-        soft: 100000
-        hard: 100000
+        soft: 65536
+        hard: 65536
     volumes:
       # Local directory mapping for easy migration
       - ./redis_data:/data:Z
@@ -285,6 +309,10 @@ services:
       - "yes"
       - --appendfsync
       - everysec
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-512mb}
+      - --maxmemory-policy
+      - ${REDIS_MAXMEMORY_POLICY:-volatile-lru}
       - --requirepass
       - ${REDIS_PASSWORD:-}
     environment:

@@ -31,6 +31,7 @@ const (
 	opsStreamKey                 = "ops_stream"
 	opsAccountIDKey              = "ops_account_id"
 	opsRoutingCapacityLimitedKey = "ops_routing_capacity_limited"
+	opsUserConcurrencyLimitedKey = "ops_user_concurrency_limited"
 	opsDedicatedErrorRecordedKey = "ops_dedicated_error_recorded"
 
 	opsUpstreamModelKey = service.OpsUpstreamModelKey
@@ -508,6 +509,25 @@ func isOpsRoutingCapacityLimited(c *gin.Context) bool {
 		return false
 	}
 	v, ok := c.Get(opsRoutingCapacityLimitedKey)
+	if !ok {
+		return false
+	}
+	marked, _ := v.(bool)
+	return marked
+}
+
+func markOpsUserConcurrencyLimited(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(opsUserConcurrencyLimitedKey, true)
+}
+
+func isOpsUserConcurrencyLimited(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(opsUserConcurrencyLimitedKey)
 	if !ok {
 		return false
 	}
@@ -1347,7 +1367,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		applyOpsLatencyFieldsFromContext(c, entry)
 		applyOpsUpstreamFieldsFromContext(c, entry)
-		if parsed.StreamFailure && !isOpsGatewayPolicyRateLimit(c, status) {
+		if parsed.StreamFailure && !isOpsGatewayPolicyRateLimit(c, status) && !isOpsUserConcurrencyRateLimit(c, status) {
 			if message := strings.TrimSpace(parsed.Message); message != "" {
 				entry.UpstreamErrorMessage = &message
 			}
@@ -2185,7 +2205,7 @@ func sanitizeOpsSSEDataForPersistence(body []byte) string {
 
 func inferResponsesFailedOpsErrorType(code string) string {
 	switch strings.TrimSpace(code) {
-	case "rate_limit_exceeded":
+	case "rate_limit_exceeded", gatewayConcurrencyLimitCode, gatewayQueueFullCode:
 		return "rate_limit_error"
 	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
 		return "permission_error"
@@ -2221,7 +2241,7 @@ func inferStreamFailureStatus(c *gin.Context, parsed parsedOpsError) int {
 		return parsed.StatusCode
 	}
 	switch strings.TrimSpace(parsed.Code) {
-	case "rate_limit_exceeded":
+	case "rate_limit_exceeded", gatewayConcurrencyLimitCode, gatewayQueueFullCode:
 		return http.StatusTooManyRequests
 	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
 		return http.StatusForbidden
@@ -2392,14 +2412,23 @@ func classifyOpsPhase(errType, message, code string) string {
 	}
 }
 
-func isOpsGatewayPolicyRateLimit(c *gin.Context, status int) bool {
+func isLocalGateway429WithoutUpstreamContext(c *gin.Context, status int) bool {
 	return c != nil &&
 		status == http.StatusTooManyRequests &&
-		service.IsOpsGatewayPolicyRateLimited(c) &&
 		!hasOpsUpstreamErrorContext(c) &&
 		!hasOpsAccountAuthFailure(c) &&
 		strings.TrimSpace(c.GetString(service.OpsUpstreamErrorMessageKey)) == "" &&
 		strings.TrimSpace(c.GetString(service.OpsUpstreamErrorDetailKey)) == ""
+}
+
+func isOpsGatewayPolicyRateLimit(c *gin.Context, status int) bool {
+	return isLocalGateway429WithoutUpstreamContext(c, status) &&
+		service.IsOpsGatewayPolicyRateLimited(c)
+}
+
+func isOpsUserConcurrencyRateLimit(c *gin.Context, status int) bool {
+	return isLocalGateway429WithoutUpstreamContext(c, status) &&
+		isOpsUserConcurrencyLimited(c)
 }
 
 func classifyOpsSeverity(errType string, status int) string {
@@ -2420,7 +2449,7 @@ func classifyOpsSeverity(errType string, status int) string {
 }
 
 func classifyOpsSeverityForContext(c *gin.Context, errType string, status int) string {
-	if isOpsGatewayPolicyRateLimit(c, status) {
+	if isOpsGatewayPolicyRateLimit(c, status) || isOpsUserConcurrencyRateLimit(c, status) {
 		return "P3"
 	}
 	return classifyOpsSeverity(errType, status)
@@ -2439,6 +2468,7 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	nonPolicyClientBusinessLimited := clientBusinessLimited && !policyRateLimitMarker
 	localModelConfiguration := clientBusinessLimited && service.OpsClientBusinessLimitedReason(c) == service.OpsClientBusinessLimitedReasonLocalModelConfiguration
 	gatewayPolicyRateLimited := isOpsGatewayPolicyRateLimit(c, status)
+	userConcurrencyRateLimited := isOpsUserConcurrencyRateLimit(c, status)
 	// 分组模型白名单的入口拒绝发生在调度之前（本地面请求策略，业务限流原因与
 	// 账号模型映射复用 local_model_configuration）：保持 classifyOpsPhase 的
 	// 自然分类（not_found/invalid_request → request，owner=client），不落到
@@ -2451,14 +2481,14 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	accountAuthFailure := hasOpsAccountAuthFailure(c)
 	if localModelConfiguration && !ingressModelNotAllowed {
 		phase = "routing"
-	} else if gatewayPolicyRateLimited {
+	} else if gatewayPolicyRateLimited || userConcurrencyRateLimited {
 		phase = "routing"
 	} else if accountAuthFailure && !routingCapacityLimited {
 		phase = "account_auth"
 	} else if upstreamError && !routingCapacityLimited {
 		phase = "upstream"
 	}
-	if nonPolicyClientBusinessLimited && !upstreamError && !routingCapacityLimited && !localModelConfiguration {
+	if nonPolicyClientBusinessLimited && !upstreamError && !routingCapacityLimited && !localModelConfiguration && !userConcurrencyRateLimited {
 		phase = "auth"
 	}
 	if routingCapacityLimited {
@@ -2468,7 +2498,7 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	effectiveUpstreamError := upstreamError && !localModelConfiguration
 	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
 	localBusinessLimited := !effectiveUpstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
-	isBusinessLimited = localModelConfiguration || routingCapacityLimited || gatewayPolicyRateLimited || (nonPolicyClientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
+	isBusinessLimited = localModelConfiguration || routingCapacityLimited || gatewayPolicyRateLimited || userConcurrencyRateLimited || (nonPolicyClientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
 	errorOwner = classifyOpsErrorOwner(phase, message)
 	errorSource = classifyOpsErrorSource(phase, message)
 	return phase, isBusinessLimited, errorOwner, errorSource

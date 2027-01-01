@@ -5,7 +5,9 @@ import (
 	"context"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -50,7 +52,7 @@ func ProvideRouter(
 
 	r := gin.New()
 	r.Use(middleware2.Recovery())
-	configureTrustedProxies(r, cfg.Server)
+	configureTrustedProxies(r, cfg.Server, cfg.TrustForwardedIPForAPIKeyACL())
 
 	// Wire up websearch Manager builder so it initializes on startup and rebuilds on config save.
 	settingService.SetWebSearchManagerBuilder(context.Background(), func(cfg *service.WebSearchEmulationConfig, proxyURLs map[int64]string) {
@@ -91,23 +93,79 @@ func ProvideRouter(
 	return SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient)
 }
 
-func configureTrustedProxies(r *gin.Engine, cfg config.ServerConfig) {
+func configureTrustedProxies(r *gin.Engine, cfg config.ServerConfig, trustForwardedIPOpt ...bool) {
+	trustForwardedIP := false
+	if len(trustForwardedIPOpt) > 0 {
+		trustForwardedIP = trustForwardedIPOpt[0]
+	}
+	// Never set bare Gin TrustedPlatform = gin.PlatformCloudflare: in Gin v1.9.1
+	// TrustedPlatform bypasses isTrustedProxy and allows direct CF-Connecting-IP spoofing.
+	r.TrustedPlatform = ""
+
 	if cfg.TrustedProxiesConfigured {
 		if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 			log.Printf("Failed to set trusted proxies: %v", err)
 			_ = r.SetTrustedProxies(nil)
 		}
-		if len(cfg.TrustedProxies) == 0 && cfg.Mode == "release" {
-			log.Printf("Warning: server.trusted_proxies is explicitly empty; forwarded client IP trust is disabled")
-		}
 	} else {
 		if err := r.SetTrustedProxies(nil); err != nil {
 			log.Printf("Failed to disable trusted proxies: %v", err)
 		}
+	}
+
+	for _, warning := range diagnoseTrustedProxiesConfig(cfg, trustForwardedIP) {
+		slog.Warn(warning,
+			"mode", cfg.Mode,
+			"trusted_proxies_configured", cfg.TrustedProxiesConfigured,
+			"trusted_proxies_count", len(cfg.TrustedProxies),
+			"trust_forwarded_ip_for_api_key_acl", trustForwardedIP,
+		)
+	}
+}
+
+func diagnoseTrustedProxiesConfig(cfg config.ServerConfig, trustForwardedIP bool) []string {
+	var warnings []string
+	if trustForwardedIP {
+		return warnings
+	}
+
+	if !cfg.TrustedProxiesConfigured || len(cfg.TrustedProxies) == 0 {
 		if cfg.Mode == "release" {
-			log.Printf("Warning: server.trusted_proxies is not configured; disabling the forwarded-IP compatibility switch will use direct peer addresses only")
+			warnings = append(warnings, "server.trusted_proxies is empty or unconfigured while security.trust_forwarded_ip_for_api_key_acl=false; behind Nginx or a Docker bridge gateway (e.g. 192.168.224.1/32), all client IPs will collapse to the proxy/bridge peer IP")
+		}
+		return warnings
+	}
+
+	hasNonLoopback := false
+	hasValidEntry := false
+	for _, raw := range cfg.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			hasValidEntry = true
+			if !ip.IsLoopback() {
+				hasNonLoopback = true
+			}
+			continue
+		}
+		if ip, ipNet, err := net.ParseCIDR(entry); err == nil && ip != nil && ipNet != nil {
+			hasValidEntry = true
+			ones, _ := ipNet.Mask.Size()
+			if ones == 0 {
+				warnings = append(warnings, "server.trusted_proxies contains wildcard CIDR "+entry+"; untrusted callers can spoof X-Forwarded-For/X-Real-IP")
+			}
+			if !ip.IsLoopback() {
+				hasNonLoopback = true
+			}
 		}
 	}
+
+	if cfg.Mode == "release" && hasValidEntry && !hasNonLoopback {
+		warnings = append(warnings, "server.trusted_proxies contains only loopback addresses while security.trust_forwarded_ip_for_api_key_acl=false; containerized deployments behind a Docker bridge reverse proxy must also include the bridge gateway CIDR (e.g. 192.168.224.1/32) to prevent client IP collapse")
+	}
+	return warnings
 }
 
 // ProvideHTTPServer 提供 HTTP 服务器

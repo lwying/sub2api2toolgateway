@@ -1997,6 +1997,9 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	trustedProxiesEnv, trustedProxiesEnvConfigured := os.LookupEnv("SERVER_TRUSTED_PROXIES")
 	frontendURLAllowlistEnv, frontendURLAllowlistEnvConfigured := os.LookupEnv("SERVER_FRONTEND_URL_ALLOWLIST")
 	forwardedClientIPHeadersEnv, forwardedClientIPHeadersEnvConfigured := os.LookupEnv("SECURITY_FORWARDED_CLIENT_IP_HEADERS")
+	upstreamHostsEnv, upstreamHostsEnvConfigured := os.LookupEnv("SECURITY_URL_ALLOWLIST_UPSTREAM_HOSTS")
+	pricingHostsEnv, pricingHostsEnvConfigured := os.LookupEnv("SECURITY_URL_ALLOWLIST_PRICING_HOSTS")
+	crsHostsEnv, crsHostsEnvConfigured := os.LookupEnv("SECURITY_URL_ALLOWLIST_CRS_HOSTS")
 	trustedProxiesConfigured := viper.InConfig("server.trusted_proxies") ||
 		viper.IsSet("server.trusted_proxies") || trustedProxiesEnvConfigured
 
@@ -2012,6 +2015,15 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	if forwardedClientIPHeadersEnvConfigured {
 		cfg.Security.ForwardedClientIPHeaders = normalizeStringSlice(strings.Split(forwardedClientIPHeadersEnv, ","))
+	}
+	if upstreamHostsEnvConfigured && strings.TrimSpace(upstreamHostsEnv) != "" {
+		cfg.Security.URLAllowlist.UpstreamHosts = normalizeStringSlice(strings.Split(upstreamHostsEnv, ","))
+	}
+	if pricingHostsEnvConfigured && strings.TrimSpace(pricingHostsEnv) != "" {
+		cfg.Security.URLAllowlist.PricingHosts = normalizeStringSlice(strings.Split(pricingHostsEnv, ","))
+	}
+	if crsHostsEnvConfigured && strings.TrimSpace(crsHostsEnv) != "" {
+		cfg.Security.URLAllowlist.CRSHosts = normalizeStringSlice(strings.Split(crsHostsEnv, ","))
 	}
 	cfg.Server.TrustedProxiesConfigured = trustedProxiesConfigured
 	// Mirror viper's own precedence: an empty environment variable is ignored by
@@ -2152,7 +2164,19 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 
 	if !cfg.Security.URLAllowlist.Enabled {
-		slog.Warn("security.url_allowlist.enabled=false; allowlist/SSRF checks disabled (minimal format validation only).")
+		if cfg.Security.URLAllowlist.AllowPrivateHosts {
+			slog.Warn("HIGH-RISK SSRF CONFIGURATION: security.url_allowlist.enabled=false with security.url_allowlist.allow_private_hosts=true permits unrestricted SSRF to loopback, container subnet, and cloud metadata hosts; enable security.url_allowlist.enabled=true and configure explicit security.url_allowlist.upstream_hosts (e.g. Node Ingress hosts) in production.",
+				"severity", "high",
+				"url_allowlist_enabled", false,
+				"allow_private_hosts", true,
+			)
+		} else {
+			slog.Warn("security.url_allowlist.enabled=false; allowlist/SSRF checks disabled (minimal format validation only).")
+		}
+	} else if cfg.Security.URLAllowlist.AllowPrivateHosts && len(normalizeStringSlice(cfg.Security.URLAllowlist.UpstreamHosts)) == 0 {
+		slog.Warn("security.url_allowlist.enabled=true with allow_private_hosts=true has empty upstream_hosts; all upstream URLs will be rejected until explicit Node Ingress or upstream hosts are configured.",
+			"severity", "high",
+		)
 	}
 	if !cfg.Security.ResponseHeaders.Enabled {
 		slog.Warn("security.response_headers.enabled=false; configurable header filtering disabled (default allowlist only).")
@@ -2279,7 +2303,7 @@ func setDefaults() {
 	viper.SetDefault("security.csp.enabled", true)
 	viper.SetDefault("security.csp.policy", DefaultCSPPolicy)
 	viper.SetDefault("security.proxy_probe.insecure_skip_verify", false)
-	viper.SetDefault("security.trust_forwarded_ip_for_api_key_acl", true)
+	viper.SetDefault("security.trust_forwarded_ip_for_api_key_acl", false)
 
 	// Security - disable direct fallback on proxy error
 	viper.SetDefault("security.proxy_fallback.allow_direct_on_error", false)

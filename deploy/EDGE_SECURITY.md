@@ -125,50 +125,48 @@ benchmarks are not retained heap or RSS.
 
 ## Trusted client IPs
 
-`security.trust_forwarded_ip_for_api_key_acl` is enabled by default for upgrade
-compatibility. While enabled, raw forwarding headers take over client-IP
-resolution for logs and security-sensitive paths. Custom headers from
-`security.forwarded_client_ip_headers` are checked in configured order before
-the built-in `CF-Connecting-IP`, `X-Real-IP`, and `X-Forwarded-For` fallback.
-Header names are case-insensitive, normalized when loaded, de-duplicated, and
-limited to 16 unique valid HTTP field names. Header values must contain IP
-literals; comma-separated values are supported, invalid entries are skipped,
-and public addresses are preferred over private fallback addresses.
+`security.trust_forwarded_ip_for_api_key_acl` defaults to **`false`** across
+configuration defaults, Compose templates, and database initialization so
+untrusted callers cannot spoof `CF-Connecting-IP` or other raw forwarding
+headers to bypass auth rate limits, API-key IP ACLs, or session binding. The
+legacy `v2` setting loader never auto-flips a persisted `false` back to `true`.
+When disabled (the production default), Gin's `server.trusted_proxies` chain is
+authoritative for every client-IP consumer and custom headers in
+`security.forwarded_client_ip_headers` are ignored completely.
 
-The list can be supplied in YAML or with the comma-separated environment
-variable `SECURITY_FORWARDED_CLIENT_IP_HEADERS`; an explicitly empty environment
-value clears YAML values. It is also editable from the admin security settings
-and updates at runtime without a restart. A request snapshots the switch and
-header list together, so one request cannot mix old and new settings. Custom
-headers are ignored completely when the switch is disabled. In that mode Gin's
-`server.trusted_proxies` chain is authoritative: configure only the exact
-CIDR/IP addresses that connect directly to Sub2API. An explicit empty list
-trusts no forwarded client IPs.
+Never set bare Gin v1.9.1 `TrustedPlatform = gin.PlatformCloudflare`: Gin v1.9.1
+reads `TrustedPlatform` headers before checking `isTrustedProxy`, allowing
+direct-origin `CF-Connecting-IP` spoofing. Instead, enforce a single-hop
+Nginx-to-Gin trusted IP contract:
 
-On the first upgrade to this mode, a legacy `false` value is changed to `true`
-only when `server.trusted_proxies` was not explicitly configured; explicit
-proxy policies remain in secure mode. New installations persist the configured
-custom header list during database initialization. Existing installations
-backfill a missing database value from the YAML configuration. A hidden
-migration marker prevents later administrator changes from being overwritten.
-If settings cannot be read or the persisted custom-header list is malformed,
-the process fails closed to trusted-proxy mode with no custom headers. If a
-migration write fails, the computed mode remains active for the current process
-and startup records a warning.
+1. **Direct-to-Nginx (no Cloudflare)**: Nginx must strip any client-supplied
+   `CF-Connecting-IP` (`proxy_set_header CF-Connecting-IP "";`) and overwrite
+   `X-Real-IP` and `X-Forwarded-For` strictly from `$remote_addr`.
+2. **Behind Cloudflare**: Firewall the origin to published Cloudflare egress
+   CIDRs, use Nginx `ngx_http_realip_module` restricted strictly to those
+   Cloudflare CIDRs (`set_real_ip_from <CF-CIDRs>; real_ip_header CF-Connecting-IP;
+   real_ip_recursive on;`) to restore `$remote_addr`, then still strip
+   `CF-Connecting-IP` and forward single-hop `X-Real-IP $remote_addr` /
+   `X-Forwarded-For $remote_addr` to Gin.
+3. **Docker bridge non-collapse**: Configure `server.trusted_proxies` with both
+   host loopback and the local Docker bridge gateway CIDR (for example
+   `192.168.224.1/32`). Omitting the bridge gateway while
+   `trust_forwarded_ip_for_api_key_acl=false` collapses all client IPs to the
+   bridge address and causes false global lockouts.
 
-Compatibility takeover accepts forwarded headers without validating the direct
-peer, including any configured custom header. Protect the origin from direct
-access while it is enabled. A CDN deployment must firewall the origin so only
-the CDN or load balancer can reach it, and that proxy must overwrite every
-trusted client-IP header rather than append an untrusted client value.
+If settings cannot be read or a persisted custom-header list is malformed, the
+process fails closed to trusted-proxy mode with no custom headers.
 
-Example for a proxy on the same host:
+Example for Nginx on the same host proxying into a Docker bridge container:
 
 ```yaml
 server:
   trusted_proxies:
     - 127.0.0.1/32
     - ::1/128
+    - 192.168.224.1/32
+security:
+  trust_forwarded_ip_for_api_key_acl: false
 ```
 
 ## Nginx baseline
@@ -190,6 +188,14 @@ server {
     listen 443 ssl http2;
     server_name api.example.com;
 
+    # Optional: ONLY when behind Cloudflare and origin firewall restricts TCP
+    # ingress strictly to Cloudflare egress CIDRs (replace with maintained list):
+    # set_real_ip_from 173.245.48.0/20;
+    # set_real_ip_from 103.21.244.0/22;
+    # set_real_ip_from 103.22.200.0/22;
+    # real_ip_header CF-Connecting-IP;
+    # real_ip_recursive on;
+
     client_header_timeout 10s;
     client_body_timeout 150s;
     client_max_body_size 256m;
@@ -198,12 +204,44 @@ server {
 
     location ~ ^/(auth|api/auth)/ {
         limit_req zone=sub2api_auth burst=10 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_pass http://127.0.0.1:8080;
     }
 
     location ~ ^/(v1/)?(embeddings|alpha/search)$ {
         client_max_body_size 32m;
         limit_req zone=sub2api_api burst=60 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /v1/ {
+        limit_conn sub2api_conn 40;
+        limit_req zone=sub2api_api burst=60 nodelay;
+        client_header_timeout 10s;
+        client_body_timeout 150s;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
         proxy_pass http://127.0.0.1:8080;
     }
 
@@ -211,6 +249,7 @@ server {
         limit_req zone=sub2api_api burst=60 nodelay;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;

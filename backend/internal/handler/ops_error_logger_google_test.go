@@ -82,13 +82,25 @@ func TestOpsErrorLoggerMiddleware_GoogleBillingErrorMatchesClaudeFormat(t *testi
 }
 
 func TestOpsErrorLoggerMiddleware_GoogleConcurrencyErrorClassifiedAsRequest(t *testing.T) {
-	entry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
+	userEntry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
 		googleConcurrencyError(c, &ConcurrencyError{SlotType: "user"}, "user")
 	})
-	require.Equal(t, http.StatusTooManyRequests, entry.StatusCode)
-	require.Equal(t, "rate_limit_error", entry.ErrorType)
-	require.Equal(t, "request", entry.ErrorPhase)
-	require.Equal(t, "client", entry.ErrorOwner)
+	require.Equal(t, http.StatusTooManyRequests, userEntry.StatusCode)
+	require.Equal(t, "rate_limit_error", userEntry.ErrorType)
+	require.Equal(t, "routing", userEntry.ErrorPhase)
+	require.Equal(t, "platform", userEntry.ErrorOwner)
+	require.Equal(t, "P3", userEntry.Severity)
+	require.True(t, userEntry.IsBusinessLimited)
+	require.Nil(t, userEntry.UpstreamStatusCode)
+
+	accountEntry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
+		googleConcurrencyError(c, &ConcurrencyError{SlotType: "account"}, "account")
+	})
+	require.Equal(t, http.StatusTooManyRequests, accountEntry.StatusCode)
+	require.Equal(t, "rate_limit_error", accountEntry.ErrorType)
+	require.Equal(t, "request", accountEntry.ErrorPhase)
+	require.Equal(t, "client", accountEntry.ErrorOwner)
+	require.Equal(t, "P1", accountEntry.Severity)
 }
 
 func TestOpsErrorLoggerMiddleware_GoogleErrorAfterUpstreamFailureKeepsUpstreamAttribution(t *testing.T) {

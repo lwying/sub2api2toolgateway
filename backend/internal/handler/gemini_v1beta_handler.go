@@ -1018,6 +1018,9 @@ func googleClientErrorType(status int) string {
 // 沿用 concurrencyErrorResponse 的统一映射（客户端断开为 499）。
 func googleConcurrencyError(c *gin.Context, err error, slotType string) {
 	status, errType, code, message := concurrencyErrorResponse(err, slotType)
+	if isUserConcurrencyLimit429(err, slotType, status) {
+		markOpsUserConcurrencyLimited(c)
+	}
 	googleErrorWithType(c, status, errType, code, message)
 }
 

@@ -45,6 +45,9 @@ server:
   trusted_proxies:
     - 127.0.0.1/32
     - ::1/128
+    # Docker bridge gateway CIDR (retain alongside loopback behind host Nginx
+    # to prevent client IPs collapsing to the bridge address).
+    - 192.168.224.1/32
   # Global max request body size in bytes (default: 256MB)
   # 全局最大请求体大小（字节，默认 256MB）
   # Applies to all requests, especially important for h2c first request memory protection
@@ -166,11 +169,11 @@ security:
   #   - "True-Client-IP"
   #   - "X-CDN-Client-IP"
   url_allowlist:
-    # Enable URL allowlist validation (disable to skip all URL checks)
-    # 启用 URL 白名单验证（禁用则跳过所有 URL 检查）
-    enabled: false
-    # Allowed upstream hosts for API proxying
-    # 允许代理的上游 API 主机列表
+    # Enable URL allowlist validation (production default: true to block SSRF)
+    # 启用 URL 白名单验证（生产强制开启，严禁 enabled=false 与 allow_private_hosts=true 组合）
+    enabled: true
+    # Allowed upstream hosts for API proxying (add managed Node Ingress hosts explicitly)
+    # 允许代理的上游 API 主机列表（允许私有主机时必须显式列出受管 Node Ingress 主机）
     upstream_hosts:
       - "api.openai.com"
       - "api.anthropic.com"
@@ -191,12 +194,12 @@ security:
     # Allowed hosts for CRS sync (required when using CRS sync)
     # 允许 CRS 同步的主机列表（使用 CRS 同步功能时必须配置）
     crs_hosts: []
-    # Allow localhost/private IPs for upstream/pricing/CRS (use only in trusted networks)
-    # 允许本地/私有 IP 地址用于上游/定价/CRS（仅在可信网络中使用）
+    # Allow localhost/private IPs only when explicitly listed in upstream_hosts
+    # 仅允许白名单内显式声明的受管 Node Ingress 私有主机
     allow_private_hosts: true
-    # Allow http:// URLs when allowlist is disabled (default: true; set to false to require https)
-    # 白名单禁用时是否允许 http:// URL（默认: true，设为 false 则仅允许 https）
-    allow_insecure_http: true
+    # Disallow http:// URLs in production (require https://)
+    # 生产环境禁止明文 http://，仅允许 https://
+    allow_insecure_http: false
   response_headers:
     # Enable configurable response header filtering (default: true)
     # 启用可配置的响应头过滤（默认启用，过滤上游敏感响应头）
