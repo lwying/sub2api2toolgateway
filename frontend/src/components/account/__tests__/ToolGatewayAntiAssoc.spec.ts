@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import AccountStatusIndicator from '../AccountStatusIndicator.vue'
 import ToolGatewayAntiAssocBanner from '../ToolGatewayAntiAssocBanner.vue'
+import CellFleetControlDrawer from '@/components/admin/account/CellFleetControlDrawer.vue'
 import { applyInterceptWarmup } from '../credentialsBuilder'
 import type { Account } from '@/types'
 
@@ -96,6 +97,61 @@ describe('PLR-T08 ToolGateway anti-association & Pro guardrails UI', () => {
     expect(banner.text()).toContain('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixBanner')
     expect(banner.text()).toContain('cell-02')
     expect(banner.text()).toContain('cell-03')
+    wrapper.unmount()
+  })
+
+  it('renders dedicated non-CC group mix banner title without 0-cell egress text when egress is ok', () => {
+    const wrapper = mount(ToolGatewayAntiAssocBanner, {
+      props: {
+        accounts: [
+          makeCellAccount({
+            id: 5,
+            extra: { tool_gateway_mode: true, cell_id: 'cell-05' },
+            egress_correlation: { severity: 'ok' },
+            config_warnings: ['non_cc_group_mix'],
+            non_cc_group_names: ['general-non-cc']
+          })
+        ]
+      }
+    })
+    const banner = wrapper.find('[data-testid="toolgateway-anti-assoc-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.attributes('data-severity')).toBe('warning')
+    expect(banner.text()).toContain('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleNonCCMix')
+    expect(banner.text()).not.toContain('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleWarning')
+    wrapper.unmount()
+  })
+
+  it('renders advisory egress correlation and non_cc_group_mix badges inside CellFleetControlDrawer', () => {
+    const wrapper = mount(CellFleetControlDrawer, {
+      props: {
+        show: true,
+        account: makeCellAccount({
+          id: 9,
+          egress_fingerprint: { asn: 'AS7459' },
+          egress_correlation: {
+            severity: 'critical',
+            reasons: ['same_ipv4_slash24'],
+            peer_cell_ids: ['cell-04']
+          },
+          config_warnings: ['non_cc_group_mix'],
+          non_cc_group_names: ['general-non-cc']
+        })
+      },
+      global: {
+        stubs: { teleport: true }
+      }
+    })
+    const section = wrapper.find('[data-testid="drawer-cell-anti-assoc-warnings"]')
+    expect(section.exists()).toBe(true)
+    const egressBadge = wrapper.find('[data-testid="drawer-cell-egress-badge"]')
+    expect(egressBadge.exists()).toBe(true)
+    expect(egressBadge.classes()).toContain('badge-danger')
+    expect(egressBadge.attributes('title')).toContain('cell-04')
+    const mixBadge = wrapper.find('[data-testid="drawer-cell-non-cc-mix-badge"]')
+    expect(mixBadge.exists()).toBe(true)
+    expect(mixBadge.classes()).toContain('badge-warning')
+    expect(mixBadge.attributes('title')).toContain('general-non-cc')
     wrapper.unmount()
   })
 

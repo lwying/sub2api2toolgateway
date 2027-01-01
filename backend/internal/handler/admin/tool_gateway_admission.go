@@ -79,7 +79,7 @@ func (h *AccountHandler) enrichToolGatewayCellDiagnostics(ctx context.Context, i
 		return
 	}
 	diagMap, err := diagSvc.GetToolGatewayCellDiagnostics(ctx, ids)
-	if err != nil || len(diagMap) == 0 {
+	if err != nil {
 		return
 	}
 	for i := range items {
@@ -89,14 +89,18 @@ func (h *AccountHandler) enrichToolGatewayCellDiagnostics(ctx context.Context, i
 		}
 		diag, ok := diagMap[a.ID]
 		if !ok {
+			a.EgressCorrelation = nil
+			a.ConfigWarnings = nil
+			a.NonCCGroupNames = nil
 			continue
 		}
-		if diag.EgressCorrelation != nil {
-			a.EgressCorrelation = diag.EgressCorrelation
-		}
+		a.EgressCorrelation = diag.EgressCorrelation
 		if len(diag.ConfigWarnings) > 0 {
 			a.ConfigWarnings = append([]string(nil), diag.ConfigWarnings...)
 			a.NonCCGroupNames = append([]string(nil), diag.NonCCGroupNames...)
+		} else {
+			a.ConfigWarnings = nil
+			a.NonCCGroupNames = nil
 		}
 	}
 }

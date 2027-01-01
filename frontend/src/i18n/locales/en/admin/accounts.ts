@@ -134,6 +134,7 @@ export default {
         antiAssoc: {
           bannerTitleCritical: 'Egress anti-association alert: {critical} critical, {warning} cluster warning',
           bannerTitleWarning: 'Egress anti-association cluster warning: {warning} cells',
+          bannerTitleNonCCMix: 'Pro login Cell guardrail warning: {count} cell(s) attached to non-Claude-Code-only groups',
           advisoryOnlyNotice: 'Advisory only · scheduling & admission unblocked',
           badgeCritical: 'Egress collision',
           badgeWarning: 'Egress cluster',

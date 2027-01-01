@@ -1128,6 +1128,11 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 		}
 		sort.Strings(nonCCGroupNames)
 	}
+	var egressCorr *cellgateway.CellEgressCorrelation
+	if a.IsActive() && strings.EqualFold(strings.TrimSpace(a.GetExtraString("auth_mode")), "login") &&
+		!cellgateway.IsCellInactiveLifecycleReason(nodeReason) {
+		egressCorr = cellgateway.EgressCorrelationFromExtra(a.Extra)
+	}
 	return &CellAccountProjection{
 		HasControl:                a.HasCellControl(),
 		NodeSchedulable:           nodeSched,
@@ -1158,7 +1163,7 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 		LastAutoHealError:         service.CellSafeCode(a.GetExtraString("last_auto_heal_error")),
 		NodeControlCapabilities:   extraSafeStringList(a.Extra, "node_control_capabilities"),
 		EgressFingerprint:         cellgateway.EgressFingerprintFromExtra(a.Extra),
-		EgressCorrelation:         cellgateway.EgressCorrelationFromExtra(a.Extra),
+		EgressCorrelation:         egressCorr,
 		ConfigWarnings:            configWarnings,
 		NonCCGroupNames:           nonCCGroupNames,
 	}

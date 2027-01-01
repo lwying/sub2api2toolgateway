@@ -221,3 +221,43 @@ func TestPLRT08_SyncDefaultsWarmupInterceptAndPreservesExplicitFalse(t *testing.
 	require.True(t, exists, "explicit false key must remain present after sync")
 	require.Equal(t, false, val, "sync must NOT rebound explicit false back to true")
 }
+
+func TestPLRT08_CrossNodeSameCellIDCollisionAndInactiveClearance(t *testing.T) {
+	// 1. Cross-node same-cell_id (node-a/cell-01 vs node-b/cell-01) must retain peer_cell_ids!
+	entries := []FleetEgressEntry{
+		{
+			AccountID: 101, CellID: "cell-01", NodeID: "node-a", GroupIDs: []int64{10}, AuthMode: "login", Active: true,
+			Fingerprint: &CellEgressFingerprint{EgressIPHash: "shared_ip", IPv4Slash24Hash: "shared_24"},
+		},
+		{
+			AccountID: 202, CellID: "cell-01", NodeID: "node-b", GroupIDs: []int64{10}, AuthMode: "login", Active: true,
+			Fingerprint: &CellEgressFingerprint{EgressIPHash: "shared_ip", IPv4Slash24Hash: "shared_24"},
+		},
+	}
+	got := ComputeFleetEgressCorrelation(entries)
+	require.Equal(t, EgressCorrelationSeverityCritical, got[101].Severity)
+	require.Equal(t, EgressCorrelationSeverityCritical, got[202].Severity)
+	require.Equal(t, []string{"cell-01"}, got[101].PeerCellIDs, "cross-node sibling with same cell_id must not be dropped")
+	require.Equal(t, []string{"cell-01"}, got[202].PeerCellIDs, "cross-node sibling with same cell_id must not be dropped")
+
+	// 2. Projection clears egress_fingerprint/egress_correlation on disabled/retired or env Cells.
+	disabledReason := "disabled"
+	envMode := "env"
+	for _, tc := range []struct {
+		name string
+		cell NodeSyncCellInput
+	}{
+		{"disabled_cell", NodeSyncCellInput{CellID: "cell-01", NodeReason: &disabledReason}},
+		{"env_cell", NodeSyncCellInput{CellID: "cell-01", AuthMode: &envMode}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patch := tc.cell.Projection()
+			vFP, hasFP := patch[EgressFingerprintExtraKey]
+			require.True(t, hasFP)
+			require.Nil(t, vFP)
+			vCorr, hasCorr := patch[EgressCorrelationExtraKey]
+			require.True(t, hasCorr)
+			require.Nil(t, vCorr)
+		})
+	}
+}

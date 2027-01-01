@@ -1588,16 +1588,24 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 		delete(extra, "max_main_sessions")
 	}
 
+	configGen := ExtraInt64(extra, "config_generation")
+	if c.ConfigGeneration > configGen {
+		for _, key := range []string{EgressFingerprintExtraKey, EgressCorrelationExtraKey} {
+			if _, present := patch[key]; !present {
+				patch[key] = nil
+			}
+		}
+	}
 	binding := ExtraInt64(extra, "account_binding_generation")
 	if c.AccountBindingGeneration > binding {
-		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
+		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state", EgressFingerprintExtraKey, EgressCorrelationExtraKey} {
 			if _, present := patch[key]; !present {
 				patch[key] = nil
 			}
 		}
 	} else {
 		if c.AccountBindingGeneration < binding {
-			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
+			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state", EgressFingerprintExtraKey, EgressCorrelationExtraKey} {
 				delete(patch, key)
 			}
 		}

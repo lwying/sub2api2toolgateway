@@ -82,6 +82,65 @@
         <p v-if="drawerIsEnvMode" class="text-[11px] text-gray-500 dark:text-gray-400">
           {{ t('admin.accounts.toolGatewayCell.tierEnvHint') }}
         </p>
+        <div
+          v-if="
+            account.egress_correlation?.severity === 'critical' ||
+            account.egress_correlation?.severity === 'warning' ||
+            account.config_warnings?.includes('non_cc_group_mix')
+          "
+          data-testid="drawer-cell-anti-assoc-warnings"
+          class="flex flex-wrap items-center gap-1.5 border-t border-gray-200 pt-2 dark:border-dark-600"
+        >
+          <span
+            v-if="
+              account.egress_correlation?.severity === 'critical' ||
+              account.egress_correlation?.severity === 'warning'
+            "
+            data-testid="drawer-cell-egress-badge"
+            :class="[
+              'badge text-[11px]',
+              account.egress_correlation.severity === 'critical' ? 'badge-danger' : 'badge-warning'
+            ]"
+            :title="
+              [
+                ...(account.egress_correlation.reasons || []).map((r) =>
+                  t(`admin.accounts.toolGatewayCell.antiAssoc.reasons.${r}`)
+                ),
+                account.egress_fingerprint?.asn ? `ASN: ${account.egress_fingerprint.asn}` : '',
+                account.egress_correlation.peer_cell_ids?.length
+                  ? t('admin.accounts.toolGatewayCell.antiAssoc.peersLabel', {
+                      peers: account.egress_correlation.peer_cell_ids.join(', ')
+                    })
+                  : '',
+                t('admin.accounts.toolGatewayCell.antiAssoc.advisoryOnlyNotice')
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            "
+          >
+            {{
+              t(
+                account.egress_correlation.severity === 'critical'
+                  ? 'admin.accounts.toolGatewayCell.antiAssoc.badgeCritical'
+                  : 'admin.accounts.toolGatewayCell.antiAssoc.badgeWarning'
+              )
+            }}
+          </span>
+          <span
+            v-if="account.config_warnings?.includes('non_cc_group_mix')"
+            data-testid="drawer-cell-non-cc-mix-badge"
+            class="badge badge-warning text-[11px]"
+            :title="
+              account.non_cc_group_names?.length
+                ? t('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixTooltipWithGroups', {
+                    groups: account.non_cc_group_names.join(', ')
+                  })
+                : t('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixTooltip')
+            "
+          >
+            {{ t('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixBadge') }}
+          </span>
+        </div>
       </div>
 
       <div v-if="loading && !detail" class="py-6 text-center text-sm text-gray-500">{{ t('common.loading') }}</div>

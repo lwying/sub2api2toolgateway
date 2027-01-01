@@ -998,11 +998,20 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	if caps := SanitizeCapabilities(c.NodeControlCapabilities); len(caps) > 0 {
 		patch["node_control_capabilities"] = caps
 	}
-	if fp := SanitizeEgressFingerprint(c.EgressFingerprint); fp != nil {
-		patch[EgressFingerprintExtraKey] = fp.ToMap()
-	}
-	if corr := SanitizeEgressCorrelation(c.EgressCorrelation); corr != nil {
-		patch[EgressCorrelationExtraKey] = corr.ToMap()
+	projAuthMode, _ := patch["auth_mode"].(string)
+	projNodeReason, _ := patch["node_reason"].(string)
+	clearEgress := (projAuthMode != "" && !strings.EqualFold(strings.TrimSpace(projAuthMode), "login")) ||
+		IsCellInactiveLifecycleReason(projNodeReason)
+	if clearEgress {
+		patch[EgressFingerprintExtraKey] = nil
+		patch[EgressCorrelationExtraKey] = nil
+	} else {
+		if fp := SanitizeEgressFingerprint(c.EgressFingerprint); fp != nil {
+			patch[EgressFingerprintExtraKey] = fp.ToMap()
+		}
+		if corr := SanitizeEgressCorrelation(c.EgressCorrelation); corr != nil {
+			patch[EgressCorrelationExtraKey] = corr.ToMap()
+		}
 	}
 	// Hard circuit-breaker gate: CellNodeSchedulable() reads only the boolean
 	// extra["node_schedulable"], so force it false whenever circuit_open is set.

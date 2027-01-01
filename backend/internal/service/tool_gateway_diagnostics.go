@@ -69,7 +69,7 @@ func (s *adminServiceImpl) GetToolGatewayCellDiagnostics(ctx context.Context, ac
 			NodeID:          acc.GetExtraString("node_id"),
 			GroupIDs:        accountEffectiveGroupIDs(acc),
 			AuthMode:        acc.GetExtraString("auth_mode"),
-			Active:          acc.IsActive(),
+			Active:          acc.IsActive() && !cellgateway.IsCellInactiveLifecycleReason(acc.CellNodeReason()),
 			Fingerprint:     cellgateway.EgressFingerprintFromExtra(acc.Extra),
 			NodeCorrelation: cellgateway.EgressCorrelationFromExtra(acc.Extra),
 		})

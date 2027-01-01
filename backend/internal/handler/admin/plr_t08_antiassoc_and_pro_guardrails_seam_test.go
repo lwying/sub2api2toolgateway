@@ -245,6 +245,7 @@ func newPLRT08SeamHarness(t *testing.T) (*gin.Engine, *cellgateway.MemCellLedger
 	r.GET("/api/v1/admin/accounts/:id", h.GetByID)
 	r.PUT("/api/v1/admin/accounts/:id", h.Update)
 	r.POST("/api/v1/admin/accounts/bulk-update", h.BulkUpdate)
+	r.POST("/api/v1/admin/accounts/batch-update-credentials", h.BatchUpdateCredentials)
 	return r, ledger, cg, accRepo
 }
 
@@ -429,6 +430,53 @@ func TestPLRT08_Seam1_CrossNodeAntiAssocAndZeroBlockingRouting(t *testing.T) {
 	require.True(t, handled)
 	require.NotZero(t, selectedID, "POST /v1/messages must select an admitted Cell even under critical/warning egress correlation")
 	require.Equal(t, http.StatusOK, rw.Code)
+
+	// Disabling colliding peer cell-04 clears its stale egress_fingerprint/egress_correlation
+	// and downgrades cell-02 from critical back to warning (no longer colliding on /24).
+	disableCell04 := `{
+		"schema_version": 1,
+		"node_id": "node-b",
+		"ingress_base_url": "https://node-b.example:8443",
+		"target_group_id": 10,
+		"snapshot_only": true,
+		"cells": [{
+			"cell_id": "cell-04",
+			"revision": 2,
+			"node_schedulable": false,
+			"node_reason": "disabled"
+		}]
+	}`
+	disRec := httptest.NewRecorder()
+	disReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/tool-gateway/cells/sync", strings.NewReader(disableCell04))
+	disReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(disRec, disReq)
+	require.Equal(t, http.StatusOK, disRec.Code, disRec.Body.String())
+
+	afterDisRec := httptest.NewRecorder()
+	afterDisReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts?page=1&page_size=20", nil)
+	router.ServeHTTP(afterDisRec, afterDisReq)
+	require.Equal(t, http.StatusOK, afterDisRec.Code, afterDisRec.Body.String())
+
+	var afterDisResp struct {
+		Data struct {
+			Items []struct {
+				EgressCorrelation *cellgateway.CellEgressCorrelation `json:"egress_correlation"`
+				Extra             map[string]any                     `json:"extra"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(afterDisRec.Body.Bytes(), &afterDisResp))
+	for _, it := range afterDisResp.Data.Items {
+		cellID, _ := it.Extra["cell_id"].(string)
+		switch cellID {
+		case "cell-04":
+			require.Nil(t, it.EgressCorrelation, "disabled cell-04 must not leak stale egress_correlation")
+		case "cell-02":
+			require.NotNil(t, it.EgressCorrelation)
+			require.Equal(t, cellgateway.EgressCorrelationSeverityWarning, it.EgressCorrelation.Severity, "cell-02 must drop from critical to warning once disabled cell-04 is excluded")
+			require.NotContains(t, it.EgressCorrelation.Reasons, cellgateway.EgressReasonSameIPv4Slash24)
+		}
+	}
 }
 
 func TestPLRT08_Seam2_WarmupAntiReboundAndNonCCGroupMixWarning(t *testing.T) {
@@ -552,6 +600,49 @@ func TestPLRT08_Seam2_WarmupAntiReboundAndNonCCGroupMixWarning(t *testing.T) {
 	require.NoError(t, json.Unmarshal(bulkRec.Body.Bytes(), &bulkResp))
 	require.Equal(t, 1, bulkResp.Data.Success, "binding to non-CC group must NOT be hard-blocked")
 	require.Contains(t, bulkResp.Data.ConfigWarnings, cellgateway.CellConfigWarningNonCCGroupMix)
+
+	// 3b. Re-enable, then disable via POST /api/v1/admin/accounts/batch-update-credentials
+	// -> explicit false persisted and survives subsequent 3s /cells/sync!
+	batchEnableBody, _ := json.Marshal(map[string]any{
+		"account_ids": []int64{accID},
+		"field":       "intercept_warmup_requests",
+		"value":       true,
+	})
+	beRec := httptest.NewRecorder()
+	beReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/batch-update-credentials", bytes.NewReader(batchEnableBody))
+	beReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(beRec, beReq)
+	require.Equal(t, http.StatusOK, beRec.Code, beRec.Body.String())
+
+	batchDisableBody, _ := json.Marshal(map[string]any{
+		"account_ids": []int64{accID},
+		"field":       "intercept_warmup_requests",
+		"value":       false,
+	})
+	bdRec := httptest.NewRecorder()
+	bdReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/batch-update-credentials", bytes.NewReader(batchDisableBody))
+	bdReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(bdRec, bdReq)
+	require.Equal(t, http.StatusOK, bdRec.Code, bdRec.Body.String())
+
+	resync3 := `{
+		"schema_version": 1,
+		"node_id": "node-a",
+		"ingress_base_url": "https://node-a.example:8443",
+		"target_group_id": 10,
+		"snapshot_only": true,
+		"cells": [{"cell_id": "cell-pro-1", "auth_mode": "login", "revision": 3, "node_schedulable": true}]
+	}`
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/admin/tool-gateway/cells/sync", strings.NewReader(resync3))
+	req3.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec3, req3)
+	require.Equal(t, http.StatusOK, rec3.Code, rec3.Body.String())
+
+	accAfterBatchCreds, _ := ledger.GetAccount(context.Background(), accID)
+	batchCredFlag, batchCredExists := accAfterBatchCreds.Credentials["intercept_warmup_requests"]
+	require.True(t, batchCredExists, "BatchUpdateCredentials must persist explicit false key")
+	require.Equal(t, false, batchCredFlag, "BatchUpdateCredentials explicit false must survive /cells/sync")
 
 	// 4. Verify Admin GET /accounts/:id and GET /accounts both emit non_cc_group_mix warning!
 	getRec := httptest.NewRecorder()

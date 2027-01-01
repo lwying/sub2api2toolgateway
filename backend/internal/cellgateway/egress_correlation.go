@@ -219,6 +219,18 @@ func EgressCorrelationFromExtra(extra map[string]any) *CellEgressCorrelation {
 	})
 }
 
+// IsCellInactiveLifecycleReason reports whether a Cell's node_reason/sync_reason
+// marks it as disabled, stopped, retired, or decommissioned (excluded from active
+// fleet anti-association clustering).
+func IsCellInactiveLifecycleReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "disabled", "stopped", "retired", "decommissioned":
+		return true
+	default:
+		return false
+	}
+}
+
 // ComputeFleetEgressCorrelation evaluates real-time advisory anti-association risk across
 // all active non-deleted login Cells within the same node AND across nodes sharing any
 // traffic group, merging gateway-computed findings with node-reported egress_correlation.
@@ -305,10 +317,10 @@ func ComputeFleetEgressCorrelation(entries []FleetEgressEntry) map[int64]*CellEg
 			a := accMap[m.accountID]
 			a.reasons[reason] = struct{}{}
 			for _, other := range members {
-				if other.accountID == m.accountID {
+				if other == m || (m.accountID > 0 && other.accountID == m.accountID) {
 					continue
 				}
-				if other.cellID != "" && other.cellID != m.cellID {
+				if other.cellID != "" {
 					a.peers[other.cellID] = struct{}{}
 				}
 			}

@@ -15,14 +15,18 @@
         <Icon name="exclamationTriangle" size="sm" :stroke-width="2" />
         <span>
           {{
-            bannerSeverity === 'critical'
-              ? t('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleCritical', {
-                  critical: criticalCells.length,
-                  warning: warningCells.length
+            affectedEgressCells.length === 0
+              ? t('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleNonCCMix', {
+                  count: nonCCMixCells.length
                 })
-              : t('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleWarning', {
-                  warning: warningCells.length
-                })
+              : bannerSeverity === 'critical'
+                ? t('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleCritical', {
+                    critical: criticalCells.length,
+                    warning: warningCells.length
+                  })
+                : t('admin.accounts.toolGatewayCell.antiAssoc.bannerTitleWarning', {
+                    warning: warningCells.length
+                  })
           }}
         </span>
         <span

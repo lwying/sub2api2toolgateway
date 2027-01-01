@@ -438,16 +438,24 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	} else if c.MaxScopes > 0 || (!b.SnapshotOnly && c.APIKey != "") {
 		delete(extra, "max_main_sessions")
 	}
+	configGen := cellExtraInt(extra, "config_generation")
+	if c.ConfigGeneration > configGen {
+		for _, key := range []string{cellgateway.EgressFingerprintExtraKey, cellgateway.EgressCorrelationExtraKey} {
+			if _, present := patch[key]; !present {
+				patch[key] = nil
+			}
+		}
+	}
 	binding := cellExtraInt(extra, "account_binding_generation")
 	if c.AccountBindingGeneration > binding {
-		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
+		for _, key := range []string{"quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state", cellgateway.EgressFingerprintExtraKey, cellgateway.EgressCorrelationExtraKey} {
 			if _, present := patch[key]; !present {
 				patch[key] = nil
 			}
 		}
 	} else {
 		if c.AccountBindingGeneration < binding {
-			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state"} {
+			for _, key := range []string{"account_binding_generation", "auth_mode", "quota_snapshot", "reset_credits", "upstream_health", "subject_hash", "subscription_type", "subscription_tier", "login_expires_at", "login_expires_supported", "identity_state", cellgateway.EgressFingerprintExtraKey, cellgateway.EgressCorrelationExtraKey} {
 				delete(patch, key)
 			}
 		}
