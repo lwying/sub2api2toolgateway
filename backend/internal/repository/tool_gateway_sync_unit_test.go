@@ -41,8 +41,8 @@ func TestCellSnapshotCannotUnpauseAdminOrRegressRevision(t *testing.T) {
 			node, origin := "node-1", "https://node.example"
 			mock.ExpectQuery("SELECT EXISTS").WithArgs(node, "cell-01").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectQuery("SELECT a.id,a.name").WithArgs("cell-01", node, origin).
-				WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-					AddRow(int64(12), "name", node, origin, true, false, []byte(`{"node_schedulable":true,"revision":10,"config_generation":2,"account_binding_generation":3}`), "{44}", "digest", true, "hash", false))
+				WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+					AddRow(int64(12), "name", node, origin, true, false, []byte(`{"node_schedulable":true,"revision":10,"config_generation":2,"account_binding_generation":3}`), "{44}", "digest", true, false, "hash", false))
 			if tc.action == "updated" {
 				mock.ExpectExec("UPDATE accounts SET name=\\$2, .*schedulable=\\$7").
 					WithArgs(int64(12), "name", "{}", `{"account_binding_generation":3,"config_generation":2,"node_schedulable":true,"revision":11}`, false, 0, false, false).
@@ -84,8 +84,8 @@ func TestCellLegacyNodePauseMovesToNodeBit(t *testing.T) {
 			const node, origin = "node-1", "https://node.example"
 			mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(
-				sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-					AddRow(int64(12), "name", node, origin, true, false, []byte(tc.extra), "{44}", "digest", true, "hash", tc.expired))
+				sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+					AddRow(int64(12), "name", node, origin, true, false, []byte(tc.extra), "{44}", "digest", true, false, "hash", tc.expired))
 			mock.ExpectExec("UPDATE accounts SET name=\\$2, .*schedulable=\\$7").
 				WithArgs(int64(12), "name", "{}", sqlmock.AnyArg(), false, 0, tc.restored, false).
 				WillReturnResult(sqlmock.NewResult(0, 1))
@@ -133,8 +133,8 @@ func TestCellKeylessCapacityAndControlSync(t *testing.T) {
 		const node, origin = "node-1", "https://node.example"
 		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(
-			sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-				AddRow(int64(12), "name", node, origin, true, true, []byte(`{"max_scopes":2,"max_main_sessions":1}`), "{44}", "digest", true, "hash", false))
+			sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+				AddRow(int64(12), "name", node, origin, true, true, []byte(`{"max_scopes":2,"max_main_sessions":1}`), "{44}", "digest", true, false, "hash", false))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2, .*control_base_url.*node_control_token.*schedulable=\\$7").
 			WithArgs(int64(12), "name", "{}", `{"max_main_sessions":4,"max_scopes":8}`, false, 4, true, !snapshot).
 			WillReturnResult(sqlmock.NewResult(0, 1))
@@ -171,7 +171,7 @@ func TestCSRT08ApplySyncCellNormalizesConcurrency(t *testing.T) {
 
 				mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 				mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(sqlmock.NewRows([]string{
-					"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+					"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 				}))
 				mock.ExpectQuery("INSERT INTO accounts\\(name,platform,type,status,credentials,extra,concurrency\\)").
 					WithArgs("cell-01", sqlmock.AnyArg(), sqlmock.AnyArg(), tc.wantConcur).
@@ -220,8 +220,8 @@ func TestCSRT08ApplySyncCellNormalizesConcurrency(t *testing.T) {
 
 				mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 				mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(
-					sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-						AddRow(int64(12), "name", node, origin, true, true, []byte(`{"max_scopes":12,"max_main_sessions":3}`), "{44}", "digest", true, "hash", false))
+					sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+						AddRow(int64(12), "name", node, origin, true, true, []byte(`{"max_scopes":12,"max_main_sessions":3}`), "{44}", "digest", true, false, "hash", false))
 				var extraArg any = tc.wantExtra
 				if tc.wantExtra == "" {
 					extraArg = sqlmock.AnyArg()
@@ -415,8 +415,8 @@ func TestApplySyncCellPreservesPerCellGroups(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, "cell-01").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT a.id,a.name").WithArgs("cell-01", node, origin).
-			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-				AddRow(int64(7), "us-node-01/us-login-01", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"us-node-01","cell_id":"cell-01","node_schedulable":true}`), "{2}", "digest", true, "hash", false))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+				AddRow(int64(7), "us-node-01/us-login-01", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"us-node-01","cell_id":"cell-01","node_schedulable":true}`), "{2}", "digest", true, false, "hash", false))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		// Outbox payload must reflect the cell's actual group [2], not batch TargetGroupID 4.
 		mock.ExpectExec("INSERT INTO scheduler_outbox").
@@ -447,8 +447,8 @@ func TestApplySyncCellPreservesPerCellGroups(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, "cell-01").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT a.id,a.name").WithArgs("cell-01", node, origin).
-			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-				AddRow(int64(7), "us-node-01/us-login-01", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"us-node-01","cell_id":"cell-01","node_schedulable":true}`), "{2}", "old-digest", true, "old-hash", false))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+				AddRow(int64(7), "us-node-01/us-login-01", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"us-node-01","cell_id":"cell-01","node_schedulable":true}`), "{2}", "old-digest", true, false, "old-hash", false))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		// Crucially: NO DELETE FROM account_groups and NO INSERT INTO account_groups!
 		mock.ExpectExec("INSERT INTO scheduler_outbox").
@@ -481,8 +481,8 @@ func TestApplySyncCellPreservesPerCellGroups(t *testing.T) {
 
 		mock.ExpectQuery("SELECT EXISTS").WithArgs(node, "cell-nonres").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT a.id,a.name").WithArgs("cell-nonres", node, origin).
-			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry"}).
-				AddRow(int64(8), "us-node-01/nonres", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"us-node-01","cell_id":"cell-nonres","auth_mode":"login","non_residential_test":true,"non_residential_test_blocked":true}`), "{10}", "digest", true, "hash", false))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+				AddRow(int64(8), "us-node-01/nonres", node, origin, true, true, []byte(`{"tool_gateway_mode":true,"node_id":"us-node-01","cell_id":"cell-nonres","auth_mode":"login","non_residential_test":true,"non_residential_test_blocked":true}`), "{10}", "digest", true, false, "hash", false))
 		// Queries actual bound groups for account 8 -> non-prod group "tg-staging-test" -> unblocks!
 		mock.ExpectQuery("SELECT g\\.name, COALESCE\\(g\\.description, ''\\)\\s+FROM groups g").
 			WithArgs(int64(8)).
@@ -562,11 +562,11 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
 			WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 			}).AddRow(
 				int64(101), "node-plr01/cell-01", node, origin, true, true,
 				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hash+`"}`),
-				"{44}", "digest", true, "hash", false,
+				"{44}", "digest", true, true, "hash", false,
 			))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -644,11 +644,11 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
 			WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 			}).AddRow(
 				int64(101), "node-plr01/cell-01", node, origin, true, true,
 				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashA+`"}`),
-				"{44}", "digest", true, "hash", false,
+				"{44}", "digest", true, true, "hash", false,
 			))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -762,11 +762,11 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
 			WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 			}).AddRow(
 				int64(101), "node-plr01/cell-01", node, origin, true, true,
 				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashB+`"}`),
-				"{44}", "digest", true, "hash", false,
+				"{44}", "digest", true, true, "hash", false,
 			))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -791,11 +791,11 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
 			WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 			}).AddRow(
 				int64(101), "node-plr01/cell-01", node, origin, true, true,
 				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashB+`"}`),
-				"{44}", "digest", true, "hash", false,
+				"{44}", "digest", true, true, "hash", false,
 			))
 		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -812,6 +812,64 @@ func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.
 		require.NoError(t, err)
 		require.Equal(t, 1, res.Updated)
 		require.Equal(t, 1, sleeps)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestPLRT08_ApplySyncCellWarmupInterceptDefaultAndPreserveExplicitFalse(t *testing.T) {
+	const node, origin = "node-1", "https://node.example"
+	loginMode := "login"
+	ready := true
+
+	t.Run("missing_key_on_existing_login_cell_defaults_true", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+
+		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(
+			sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+				AddRow(int64(12), "name", node, origin, true, true, []byte(`{"auth_mode":"login"}`), "{44}", "digest", true, false, "hash", false))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").
+			WithArgs(int64(12), "name", `{"intercept_warmup_requests":true}`, sqlmock.AnyArg(), false, 0, true, false).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+
+		batch := &service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: origin, TargetGroupID: 44, SnapshotOnly: true}
+		_, err = applySyncCell(t.Context(), tx, batch, service.ToolGatewaySyncCellInput{
+			CellID: "cell-01", AuthMode: &loginMode, NodeSchedulable: &ready,
+		}, nil)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("existing_key_on_login_cell_is_preserved_never_rebounded", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+
+		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery("SELECT a.id,a.name").WillReturnRows(
+			sqlmock.NewRows([]string{"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry"}).
+				AddRow(int64(12), "name", node, origin, true, true, []byte(`{"auth_mode":"login"}`), "{44}", "digest", true, true, "hash", false))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").
+			WithArgs(int64(12), "name", `{}`, sqlmock.AnyArg(), false, 0, true, false).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+
+		batch := &service.ToolGatewaySyncInput{NodeID: node, IngressBaseURL: origin, TargetGroupID: 44, SnapshotOnly: true}
+		_, err = applySyncCell(t.Context(), tx, batch, service.ToolGatewaySyncCellInput{
+			CellID: "cell-01", AuthMode: &loginMode, NodeSchedulable: &ready,
+		}, nil)
+		require.NoError(t, err)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

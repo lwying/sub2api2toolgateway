@@ -1368,6 +1368,7 @@ var ManagedExtraKeys = []string{
 	"unreconciled_count", "safe_reconcilable_count", "active_run_count", "max_approval_wait_ms",
 	"auto_heal_state", "auto_heal_attempts", "last_auto_heal_at", "last_auto_heal_error",
 	"node_control_capabilities",
+	EgressFingerprintExtraKey, EgressCorrelationExtraKey,
 	NodeStickyEnterExtraKey, NodeStickyExitExtraKey,
 }
 

@@ -1616,6 +1616,15 @@ func (m *MemCellLedgerAdapter) applySyncCellLocked(
 	if v, ok := patch["auth_mode"].(string); ok {
 		effAuthMode = v
 	}
+	if strings.EqualFold(strings.TrimSpace(effAuthMode), "login") {
+		hasInterceptWarmup := false
+		if existing != nil && existing.Credentials != nil {
+			_, hasInterceptWarmup = existing.Credentials["intercept_warmup_requests"]
+		}
+		if !hasInterceptWarmup {
+			cred["intercept_warmup_requests"] = true
+		}
+	}
 	blockedNonResProd := false
 	if effNonResTest && effAuthMode != "env" {
 		if bindTargetGroup || (len(effectiveGroups) == 1 && effectiveGroups[0] == b.TargetGroupID) {

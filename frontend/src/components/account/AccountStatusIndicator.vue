@@ -107,6 +107,28 @@
     <span v-if="orphanWaitLabel" class="badge badge-warning text-xs tabular-nums">
       {{ t('admin.accounts.toolGatewayCell.faultOrphanWaiting') }} {{ orphanWaitLabel }}
     </span>
+    <span
+      v-if="egressCorrelationSeverity"
+      data-testid="cell-egress-correlation-badge"
+      :class="['badge text-xs', egressCorrelationSeverity === 'critical' ? 'badge-danger' : 'badge-warning']"
+      :title="egressCorrelationTooltip"
+    >
+      {{
+        t(
+          egressCorrelationSeverity === 'critical'
+            ? 'admin.accounts.toolGatewayCell.antiAssoc.badgeCritical'
+            : 'admin.accounts.toolGatewayCell.antiAssoc.badgeWarning'
+        )
+      }}
+    </span>
+    <span
+      v-if="hasNonCCGroupMixWarning"
+      data-testid="cell-non-cc-group-mix-badge"
+      class="badge badge-warning text-xs"
+      :title="nonCCGroupMixTooltip"
+    >
+      {{ t('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixBadge') }}
+    </span>
 
     <!-- Error Info Indicator -->
     <div v-if="hasError && account.error_message" class="group/error relative">
@@ -254,6 +276,51 @@ const orphanWaitLabel = computed(() => {
   const ms = props.account.max_approval_wait_ms
   if (typeof ms !== 'number' || ms < ORPHAN_WAIT_THRESHOLD_MS) return ''
   return formatApprovalWaitDuration(ms)
+})
+
+const egressCorrelationSeverity = computed<'critical' | 'warning' | null>(() => {
+  const sev = props.account.egress_correlation?.severity
+  if (sev === 'critical' || sev === 'warning') return sev
+  return null
+})
+
+const egressCorrelationTooltip = computed(() => {
+  const corr = props.account.egress_correlation
+  if (!corr || (corr.severity !== 'critical' && corr.severity !== 'warning')) return ''
+  const parts: string[] = []
+  if (corr.reasons && corr.reasons.length > 0) {
+    parts.push(
+      corr.reasons
+        .map((r) => t(`admin.accounts.toolGatewayCell.antiAssoc.reasons.${r}`))
+        .join(', ')
+    )
+  }
+  if (props.account.egress_fingerprint?.asn) {
+    parts.push(`ASN: ${props.account.egress_fingerprint.asn}`)
+  }
+  if (corr.peer_cell_ids && corr.peer_cell_ids.length > 0) {
+    parts.push(
+      t('admin.accounts.toolGatewayCell.antiAssoc.peersLabel', {
+        peers: corr.peer_cell_ids.join(', ')
+      })
+    )
+  }
+  parts.push(t('admin.accounts.toolGatewayCell.antiAssoc.advisoryOnlyNotice'))
+  return parts.join(' · ')
+})
+
+const hasNonCCGroupMixWarning = computed(() =>
+  Boolean(props.account.config_warnings?.includes('non_cc_group_mix'))
+)
+
+const nonCCGroupMixTooltip = computed(() => {
+  const names = props.account.non_cc_group_names || []
+  if (names.length > 0) {
+    return t('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixTooltipWithGroups', {
+      groups: names.join(', ')
+    })
+  }
+  return t('admin.accounts.toolGatewayCell.antiAssoc.nonCCGroupMixTooltip')
 })
 
 const emit = defineEmits<{

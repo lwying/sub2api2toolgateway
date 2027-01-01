@@ -46,8 +46,10 @@ type ToolGatewaySyncCellInput struct {
 	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
 	HistoryFork              *bool          `json:"history_fork,omitempty"`
 	MainOnly                 *bool          `json:"main_only,omitempty"`
-	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
-	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
+	StickyOnlyEnterPercent   *float64                           `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent    *float64                           `json:"sticky_only_exit_percent,omitempty"`
+	EgressFingerprint        *cellgateway.CellEgressFingerprint `json:"egress_fingerprint,omitempty"`
+	EgressCorrelation        *cellgateway.CellEgressCorrelation `json:"egress_correlation,omitempty"`
 	cellgateway.CellHealthTelemetry
 	CarryoverReceipts []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
 }

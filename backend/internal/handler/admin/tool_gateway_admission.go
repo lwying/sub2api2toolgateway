@@ -51,6 +51,56 @@ func (h *AccountHandler) enrichToolGatewayCellAdmissions(ctx context.Context, it
 	}
 }
 
+// enrichToolGatewayCellDiagnostics batch-hydrates real-time fleet-wide advisory
+// egress anti-association correlations and non_cc_group_mix configuration warnings
+// for all ToolGateway accounts in items. Errors are non-fatal (advisory only).
+func (h *AccountHandler) enrichToolGatewayCellDiagnostics(ctx context.Context, items []AccountWithConcurrency) {
+	if h == nil || h.adminService == nil || len(items) == 0 {
+		return
+	}
+	diagSvc, ok := h.adminService.(service.ToolGatewayDiagnosticsService)
+	if !ok {
+		return
+	}
+	seen := make(map[int64]struct{})
+	ids := make([]int64, 0)
+	for i := range items {
+		a := items[i].Account
+		if a == nil || a.CellAccountProjection == nil || a.ID <= 0 {
+			continue
+		}
+		if _, dup := seen[a.ID]; dup {
+			continue
+		}
+		seen[a.ID] = struct{}{}
+		ids = append(ids, a.ID)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	diagMap, err := diagSvc.GetToolGatewayCellDiagnostics(ctx, ids)
+	if err != nil || len(diagMap) == 0 {
+		return
+	}
+	for i := range items {
+		a := items[i].Account
+		if a == nil || a.CellAccountProjection == nil {
+			continue
+		}
+		diag, ok := diagMap[a.ID]
+		if !ok {
+			continue
+		}
+		if diag.EgressCorrelation != nil {
+			a.EgressCorrelation = diag.EgressCorrelation
+		}
+		if len(diag.ConfigWarnings) > 0 {
+			a.ConfigWarnings = append([]string(nil), diag.ConfigWarnings...)
+			a.NonCCGroupNames = append([]string(nil), diag.NonCCGroupNames...)
+		}
+	}
+}
+
 // AdmitToolGatewayCell explicitly admits a single ToolGateway Cell account for routing.
 // POST /api/v1/admin/accounts/:id/admit-cell
 func (h *AccountHandler) AdmitToolGatewayCell(c *gin.Context) {

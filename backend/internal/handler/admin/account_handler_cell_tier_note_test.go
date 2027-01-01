@@ -59,6 +59,16 @@ func (r *cellTierNoteTestAccountRepo) ListShadowsByParent(_ context.Context, _ i
 	return nil, nil
 }
 
+func (r *cellTierNoteTestAccountRepo) ListByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	out := make([]service.Account, 0, len(r.accounts))
+	for _, acc := range r.accounts {
+		if acc != nil && acc.Platform == platform && acc.Status == service.StatusActive {
+			out = append(out, *cloneServiceAccount(acc))
+		}
+	}
+	return out, nil
+}
+
 func cloneServiceAccount(acc *service.Account) *service.Account {
 	if acc == nil {
 		return nil

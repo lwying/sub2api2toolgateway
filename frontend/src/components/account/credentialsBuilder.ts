@@ -15,10 +15,13 @@ export function parseOllamaMonthlyCreditUsd(input: string): number | null {
 export function applyInterceptWarmup(
   credentials: Record<string, unknown>,
   enabled: boolean,
-  mode: 'create' | 'edit'
+  mode: 'create' | 'edit',
+  persistExplicitFalse = false
 ): void {
   if (enabled) {
     credentials.intercept_warmup_requests = true
+  } else if (persistExplicitFalse) {
+    credentials.intercept_warmup_requests = false
   } else if (mode === 'edit') {
     delete credentials.intercept_warmup_requests
   }

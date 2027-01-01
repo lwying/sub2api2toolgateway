@@ -131,6 +131,26 @@ export default {
         faultEgressChallenged: 'Egress challenged',
         faultOrphanWaiting: 'Long wait',
         faultFilterAll: 'All cells',
+        antiAssoc: {
+          bannerTitleCritical: 'Egress anti-association alert: {critical} critical, {warning} cluster warning',
+          bannerTitleWarning: 'Egress anti-association cluster warning: {warning} cells',
+          advisoryOnlyNotice: 'Advisory only · scheduling & admission unblocked',
+          badgeCritical: 'Egress collision',
+          badgeWarning: 'Egress cluster',
+          peersLabel: 'Peers: {peers}',
+          nonCCGroupMixBadge: 'Non-CC group mix',
+          nonCCGroupMixBanner: 'Login Cells attached to non-Claude-Code-only groups ({count}):',
+          nonCCGroupMixTooltip: 'This login Cell is attached to a traffic group with claude_code_only disabled (advisory warning only).',
+          nonCCGroupMixTooltipWithGroups: 'Attached to non-Claude-Code-only group(s): {groups} (advisory warning only).',
+          reasons: {
+            same_egress_ip: 'Same egress IP',
+            same_ipv4_slash24: 'Same /24 subnet',
+            timezone_mismatch: 'Timezone mismatch',
+            same_asn_cluster: 'Same ASN cluster (>2)',
+            same_ipv4_slash16_cluster: 'Same /16 cluster (>2)',
+            batch_onboarding_cluster: 'Batch onboarding cluster (<=30m)'
+          }
+        },
         subscriptionTierLabel: 'Subscription tier',
         detectedTierLabel: 'Detected tier',
         effectiveTierLabel: 'Effective tier',

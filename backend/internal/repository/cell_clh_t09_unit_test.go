@@ -262,7 +262,7 @@ func TestApplySyncCellNonResidentialTestInProdVsTestGroup(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts\\(name,platform,type,status,credentials,extra,concurrency,schedulable\\)").
 			WithArgs("node-1/cell-test-01", sqlmock.AnyArg(), sqlmock.AnyArg(), 2).
@@ -309,7 +309,7 @@ func TestApplySyncCellNonResidentialTestInProdVsTestGroup(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT a.id,a.name").WithArgs(cellID, node, origin).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "has_intercept_warmup", "hash", "paused_on_expiry",
 			}))
 		mock.ExpectQuery("INSERT INTO accounts\\(name,platform,type,status,credentials,extra,concurrency\\)").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(802)))

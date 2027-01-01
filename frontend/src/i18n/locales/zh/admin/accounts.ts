@@ -129,6 +129,26 @@ export default {
         faultEgressChallenged: '出口受限',
         faultOrphanWaiting: '长时等待',
         faultFilterAll: '全部实例',
+        antiAssoc: {
+          bannerTitleCritical: '出口防关联高危预警：{critical} 个碰撞高危，{warning} 个同段聚集',
+          bannerTitleWarning: '出口防关联聚集预警：{warning} 个实例同段/同 ASN 聚集',
+          advisoryOnlyNotice: '仅观测预警 · 不阻断准入与调度',
+          badgeCritical: '出口高危碰撞',
+          badgeWarning: '出口聚集预警',
+          peersLabel: '关联兄弟 Cell：{peers}',
+          nonCCGroupMixBadge: '混挂非专用分组',
+          nonCCGroupMixBanner: '登录态 Cell 混挂至非 Claude Code 专用分组（{count} 个）：',
+          nonCCGroupMixTooltip: '当前登录态 Cell 绑定了未开启仅限 Claude Code 的分组（仅风险提示，不阻断存量绑定）。',
+          nonCCGroupMixTooltipWithGroups: '已绑定非专用分组：{groups}（仅风险提示，不阻断存量绑定）。',
+          reasons: {
+            same_egress_ip: '同出口 IP 碰撞',
+            same_ipv4_slash24: '同 /24 子网碰撞',
+            timezone_mismatch: '出口与配置时区失配',
+            same_asn_cluster: '同 ASN 聚集（>2）',
+            same_ipv4_slash16_cluster: '同 /16 网段聚集（>2）',
+            batch_onboarding_cluster: '30 分钟内同 ASN 批量激活'
+          }
+        },
         subscriptionTierLabel: '订阅档位',
         detectedTierLabel: '节点实测档位',
         effectiveTierLabel: '生效档位',

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -239,9 +240,13 @@ type CellAccountProjection struct {
 	MaxApprovalWaitMS         *int64         `json:"max_approval_wait_ms,omitempty"`
 	AutoHealState             string         `json:"auto_heal_state,omitempty"`
 	AutoHealAttempts          *int           `json:"auto_heal_attempts,omitempty"`
-	LastAutoHealAt            string         `json:"last_auto_heal_at,omitempty"`
-	LastAutoHealError         string         `json:"last_auto_heal_error,omitempty"`
-	NodeControlCapabilities   []string       `json:"node_control_capabilities,omitempty"`
+	LastAutoHealAt            string                             `json:"last_auto_heal_at,omitempty"`
+	LastAutoHealError         string                             `json:"last_auto_heal_error,omitempty"`
+	NodeControlCapabilities   []string                           `json:"node_control_capabilities,omitempty"`
+	EgressFingerprint         *cellgateway.CellEgressFingerprint `json:"egress_fingerprint,omitempty"`
+	EgressCorrelation         *cellgateway.CellEgressCorrelation `json:"egress_correlation,omitempty"`
+	ConfigWarnings            []string                           `json:"config_warnings,omitempty"`
+	NonCCGroupNames           []string                           `json:"non_cc_group_names,omitempty"`
 }
 
 type Account struct {

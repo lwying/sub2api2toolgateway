@@ -538,6 +538,8 @@ type BulkUpdateAccountsResult struct {
 	FailedIDs                 []int64                   `json:"failed_ids"`
 	Results                   []BulkUpdateAccountResult `json:"results"`
 	LongContextInheritedCount int                       `json:"long_context_inherited_count,omitempty"`
+	ConfigWarnings            []string                  `json:"config_warnings,omitempty"`
+	NonCCGroupNames           []string                  `json:"non_cc_group_names,omitempty"`
 }
 
 type CreateProxyInput struct {

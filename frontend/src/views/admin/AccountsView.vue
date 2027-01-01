@@ -198,6 +198,7 @@
           @select-all-results="handleSelectAllResults"
           @toggle-schedulable="handleBulkToggleSchedulable"
         />
+        <ToolGatewayAntiAssocBanner v-if="hasToolGatewayAccounts" :accounts="accounts" />
         <div
           v-if="hasToolGatewayAccounts"
           class="mb-2 flex flex-wrap items-center gap-1.5"
@@ -641,6 +642,7 @@ import AccountTableActions from '@/components/admin/account/AccountTableActions.
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import CellFleetControlDrawer from '@/components/admin/account/CellFleetControlDrawer.vue'
+import ToolGatewayAntiAssocBanner from '@/components/account/ToolGatewayAntiAssocBanner.vue'
 import CellBatchControlModal from '@/components/admin/account/CellBatchControlModal.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'

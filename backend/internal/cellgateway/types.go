@@ -792,8 +792,10 @@ type NodeSyncCellInput struct {
 	NonResidentialTest       *bool          `json:"non_residential_test,omitempty"`
 	HistoryFork              *bool          `json:"history_fork,omitempty"`
 	MainOnly                 *bool          `json:"main_only,omitempty"`
-	StickyOnlyEnterPercent   *float64       `json:"sticky_only_enter_percent,omitempty"`
-	StickyOnlyExitPercent    *float64       `json:"sticky_only_exit_percent,omitempty"`
+	StickyOnlyEnterPercent   *float64               `json:"sticky_only_enter_percent,omitempty"`
+	StickyOnlyExitPercent    *float64               `json:"sticky_only_exit_percent,omitempty"`
+	EgressFingerprint        *CellEgressFingerprint `json:"egress_fingerprint,omitempty"`
+	EgressCorrelation        *CellEgressCorrelation `json:"egress_correlation,omitempty"`
 	CellHealthTelemetry
 	CarryoverReceipts []CarryoverSettlementReceipt `json:"carryover_receipts,omitempty"`
 }
@@ -995,6 +997,12 @@ func (c NodeSyncCellInput) Projection() map[string]any {
 	}
 	if caps := SanitizeCapabilities(c.NodeControlCapabilities); len(caps) > 0 {
 		patch["node_control_capabilities"] = caps
+	}
+	if fp := SanitizeEgressFingerprint(c.EgressFingerprint); fp != nil {
+		patch[EgressFingerprintExtraKey] = fp.ToMap()
+	}
+	if corr := SanitizeEgressCorrelation(c.EgressCorrelation); corr != nil {
+		patch[EgressCorrelationExtraKey] = corr.ToMap()
 	}
 	// Hard circuit-breaker gate: CellNodeSchedulable() reads only the boolean
 	// extra["node_schedulable"], so force it false whenever circuit_open is set.

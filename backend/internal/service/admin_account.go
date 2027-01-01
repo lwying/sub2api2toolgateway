@@ -58,6 +58,18 @@ func reconcileToolGatewayCredentials(existing, incoming, merged map[string]any, 
 		}
 	}
 
+	// Anti-rebound persistence for ToolGateway warmup/title local short-circuiting:
+	// when an admin disables intercept_warmup_requests (explicit false, nil, or
+	// omitted from a full-object edit on an account that already had the key),
+	// persist explicit boolean false instead of deleting the key so subsequent
+	// 3s /cells/sync cycles never silently re-enable it.
+	if rawIncomingWarmup, hasIncomingWarmup := incoming["intercept_warmup_requests"]; hasIncomingWarmup {
+		enabled, _ := rawIncomingWarmup.(bool)
+		merged["intercept_warmup_requests"] = enabled
+	} else if _, hadWarmup := existing["intercept_warmup_requests"]; hadWarmup {
+		merged["intercept_warmup_requests"] = false
+	}
+
 	if existingCipher == "" {
 		return merged, nil
 	}
@@ -1536,6 +1548,13 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		input.Credentials = SanitizeStoredCredentials("", input.Credentials)
 	}
 
+	// Anti-rebound persistence for bulk credentials updates: never delete
+	// intercept_warmup_requests when toggled off (coerce false/nil to explicit false).
+	if rawWarmup, exists := input.Credentials["intercept_warmup_requests"]; exists {
+		enabled, _ := rawWarmup.(bool)
+		input.Credentials["intercept_warmup_requests"] = enabled
+	}
+
 	// Prepare bulk updates for columns and JSONB fields.
 	repoUpdates := AccountBulkUpdate{
 		Credentials:                input.Credentials,
@@ -1671,6 +1690,34 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	if len(result.SuccessIDs) > 0 {
 		s.invalidateAvailableModelsCache(nil, "")
+		if input.GroupIDs != nil && len(*input.GroupIDs) > 0 {
+			hasLoginCell := false
+			for _, id := range result.SuccessIDs {
+				if acc := targetsByID[id]; acc != nil && acc.IsToolGateway() &&
+					strings.EqualFold(strings.TrimSpace(acc.GetExtraString("auth_mode")), "login") {
+					hasLoginCell = true
+					break
+				}
+			}
+			if !hasLoginCell && len(targetsByID) == 0 && s.accountRepo != nil {
+				if loaded, lerr := s.accountRepo.GetByIDs(ctx, result.SuccessIDs); lerr == nil {
+					for _, acc := range loaded {
+						if acc != nil && acc.IsToolGateway() &&
+							strings.EqualFold(strings.TrimSpace(acc.GetExtraString("auth_mode")), "login") {
+							hasLoginCell = true
+							break
+						}
+					}
+				}
+			}
+			if hasLoginCell {
+				nonCCIDs, nonCCNames := s.resolveNonCCGroupsByIDs(ctx, *input.GroupIDs, map[int64]Group{})
+				if len(nonCCIDs) > 0 {
+					result.ConfigWarnings = []string{cellgateway.CellConfigWarningNonCCGroupMix}
+					result.NonCCGroupNames = nonCCNames
+				}
+			}
+		}
 	}
 	AfterAccountCommit(ctx, func(context.Context) {
 		s.invalidateOpenAIVideoOptInCache()

@@ -53,6 +53,16 @@ func (r *stubToolGatewayUpdateAccountRepo) UpdateWithAccountBillingSettings(ctx 
 	return r.Update(ctx, account)
 }
 
+func (r *stubToolGatewayUpdateAccountRepo) ListByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	if r.stored == nil || r.stored.Platform != platform || r.stored.Status != service.StatusActive {
+		return nil, nil
+	}
+	clone := *r.stored
+	clone.Credentials = maps.Clone(r.stored.Credentials)
+	clone.Extra = maps.Clone(r.stored.Extra)
+	return []service.Account{clone}, nil
+}
+
 func testCellAccountFromService(a *service.Account) *cellgateway.CellAccount {
 	if a == nil {
 		return nil

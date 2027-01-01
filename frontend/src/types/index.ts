@@ -1286,6 +1286,32 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export type CellEgressCorrelationSeverity = 'ok' | 'warning' | 'critical'
+
+export type CellEgressCorrelationReason =
+  | 'same_egress_ip'
+  | 'same_ipv4_slash24'
+  | 'timezone_mismatch'
+  | 'same_asn_cluster'
+  | 'same_ipv4_slash16_cluster'
+  | 'batch_onboarding_cluster'
+
+export interface CellEgressFingerprint {
+  egress_ip_hash?: string
+  ipv4_slash24_hash?: string
+  ipv4_slash16_hash?: string
+  asn?: string
+  geo_timezone?: string
+  configured_timezone?: string
+  first_start_time?: string
+}
+
+export interface CellEgressCorrelation {
+  severity: CellEgressCorrelationSeverity
+  reasons?: CellEgressCorrelationReason[] | string[]
+  peer_cell_ids?: string[]
+}
+
 export interface Account {
   id: number
   name: string
@@ -1385,6 +1411,10 @@ export interface Account {
   last_auto_heal_at?: string | null
   last_auto_heal_error?: string
   node_control_capabilities?: string[]
+  egress_fingerprint?: CellEgressFingerprint | null
+  egress_correlation?: CellEgressCorrelation | null
+  config_warnings?: string[]
+  non_cc_group_names?: string[]
   cell_upstream_health?: {
     state: 'available' | 'cooldown' | 'probing' | 'action_required' | string
     sticky_only: boolean

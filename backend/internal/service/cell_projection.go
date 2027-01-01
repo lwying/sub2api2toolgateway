@@ -45,6 +45,8 @@ func (c ToolGatewaySyncCellInput) toCellGateway() cellgateway.NodeSyncCellInput 
 		MainOnly:                 c.MainOnly,
 		StickyOnlyEnterPercent:   c.StickyOnlyEnterPercent,
 		StickyOnlyExitPercent:    c.StickyOnlyExitPercent,
+		EgressFingerprint:        c.EgressFingerprint,
+		EgressCorrelation:        c.EgressCorrelation,
 		CarryoverReceipts:        append([]cellgateway.CarryoverSettlementReceipt(nil), c.CarryoverReceipts...),
 	}
 	out.SetHealthTelemetry(c.CellHealthTelemetry)

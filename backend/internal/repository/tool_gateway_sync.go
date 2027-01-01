@@ -320,7 +320,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	if reserved {
 		return out, nil, conflict()
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.name,coalesce(a.extra->>'node_id',''),coalesce(a.credentials->>'base_url',''),tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3),a.schedulable,a.extra,ARRAY(SELECT old.group_id FROM account_groups old JOIN groups og ON og.id=old.group_id AND og.deleted_at IS NULL WHERE old.account_id=a.id ORDER BY old.group_id)::text,coalesce(a.credentials->>'cell_target_digest',''),a.credentials ? 'cell_key_ciphertext',coalesce(a.credentials->>'cell_key_sha256',encode(sha256(convert_to(a.credentials->>'api_key','UTF8')),'hex'),''),
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.name,coalesce(a.extra->>'node_id',''),coalesce(a.credentials->>'base_url',''),tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3),a.schedulable,a.extra,ARRAY(SELECT old.group_id FROM account_groups old JOIN groups og ON og.id=old.group_id AND og.deleted_at IS NULL WHERE old.account_id=a.id ORDER BY old.group_id)::text,coalesce(a.credentials->>'cell_target_digest',''),a.credentials ? 'cell_key_ciphertext',a.credentials ? 'intercept_warmup_requests',coalesce(a.credentials->>'cell_key_sha256',encode(sha256(convert_to(a.credentials->>'api_key','UTF8')),'hex'),''),
 		(a.auto_pause_on_expired AND a.expires_at IS NOT NULL AND a.expires_at <= now())
 		FROM accounts a WHERE a.deleted_at IS NULL AND `+sqlCellMember+` AND a.extra->>'cell_id'=$1 AND (a.extra->>'node_id'=$2 OR tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3)) ORDER BY a.id FOR NO KEY UPDATE OF a`, c.CellID, b.NodeID, b.IngressBaseURL)
 	if err != nil {
@@ -328,12 +328,12 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	}
 	var node, origin, digest string
 	var oldGroups pq.Int64Array
-	var sealed, sameOrigin, adminSchedulable, pausedOnExpiry bool
+	var sealed, hasInterceptWarmupKey, sameOrigin, adminSchedulable, pausedOnExpiry bool
 	var rawExtra []byte
 	matches := 0
 	for rows.Next() {
 		matches++
-		if err = rows.Scan(&out.AccountID, &out.Name, &node, &origin, &sameOrigin, &adminSchedulable, &rawExtra, &oldGroups, &digest, &sealed, &out.KeySHA256, &pausedOnExpiry); err != nil {
+		if err = rows.Scan(&out.AccountID, &out.Name, &node, &origin, &sameOrigin, &adminSchedulable, &rawExtra, &oldGroups, &digest, &sealed, &hasInterceptWarmupKey, &out.KeySHA256, &pausedOnExpiry); err != nil {
 			_ = rows.Close()
 			return out, nil, err
 		}
@@ -467,6 +467,9 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	effAuthMode := current.GetExtraString("auth_mode")
 	if v, ok := patch["auth_mode"].(string); ok {
 		effAuthMode = v
+	}
+	if strings.EqualFold(strings.TrimSpace(effAuthMode), "login") && (matches == 0 || !hasInterceptWarmupKey) {
+		cred["intercept_warmup_requests"] = true
 	}
 	blockedNonResProd := false
 	if effNonResTest && effAuthMode != "env" {

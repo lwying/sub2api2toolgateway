@@ -3659,6 +3659,7 @@ import {
   formatCellSubscriptionTierLabel,
   formatCellTierPillLabel,
   getCellSubscriptionTierPillClass,
+  isToolGatewayAccount,
   resolveCellAdminTier,
   resolveCellDetectedTier,
   resolveCellEffectiveTier,
@@ -6366,7 +6367,12 @@ const handleSubmit = async () => {
       }
 
       // Add intercept warmup requests setting
-      applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
+      applyInterceptWarmup(
+        newCredentials,
+        interceptWarmupRequests.value,
+        'edit',
+        isToolGatewayAccount(props.account)
+      )
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
       if (!applyTempUnschedConfig(newCredentials)) {
         return
@@ -6384,7 +6390,12 @@ const handleSubmit = async () => {
       }
 
       // Add intercept warmup requests setting
-      applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
+      applyInterceptWarmup(
+        newCredentials,
+        interceptWarmupRequests.value,
+        'edit',
+        isToolGatewayAccount(props.account)
+      )
 
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
       if (!applyTempUnschedConfig(newCredentials)) {

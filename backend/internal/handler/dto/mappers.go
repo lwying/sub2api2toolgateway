@@ -2,10 +2,12 @@
 package dto
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -1107,6 +1109,25 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 	if autoHealState == "circuit_open" || nodeReason == "auto_heal_circuit_open" {
 		nodeSched = false
 	}
+	var configWarnings []string
+	var nonCCGroupNames []string
+	if strings.EqualFold(strings.TrimSpace(a.GetExtraString("auth_mode")), "login") && len(a.Groups) > 0 {
+		seenNames := make(map[string]struct{})
+		for _, g := range a.Groups {
+			if g != nil && g.Platform == service.PlatformAnthropic && !g.ClaudeCodeOnly {
+				if name := strings.TrimSpace(g.Name); name != "" {
+					if _, dup := seenNames[name]; !dup {
+						seenNames[name] = struct{}{}
+						nonCCGroupNames = append(nonCCGroupNames, name)
+					}
+				}
+				if len(configWarnings) == 0 {
+					configWarnings = []string{cellgateway.CellConfigWarningNonCCGroupMix}
+				}
+			}
+		}
+		sort.Strings(nonCCGroupNames)
+	}
 	return &CellAccountProjection{
 		HasControl:                a.HasCellControl(),
 		NodeSchedulable:           nodeSched,
@@ -1136,6 +1157,10 @@ func cellAccountProjection(a *service.Account) *CellAccountProjection {
 		LastAutoHealAt:            service.CellSafeCode(a.GetExtraString("last_auto_heal_at")),
 		LastAutoHealError:         service.CellSafeCode(a.GetExtraString("last_auto_heal_error")),
 		NodeControlCapabilities:   extraSafeStringList(a.Extra, "node_control_capabilities"),
+		EgressFingerprint:         cellgateway.EgressFingerprintFromExtra(a.Extra),
+		EgressCorrelation:         cellgateway.EgressCorrelationFromExtra(a.Extra),
+		ConfigWarnings:            configWarnings,
+		NonCCGroupNames:           nonCCGroupNames,
 	}
 }
 
@@ -1151,7 +1176,7 @@ func redactCellAccountExtra(extra map[string]any) map[string]any {
 			"all_roles_running", "needs_recover", "readiness_latch", "runs_unknown",
 			"unreconciled_count", "safe_reconcilable_count", "active_run_count", "max_approval_wait_ms",
 			"auto_heal_state", "auto_heal_attempts", "last_auto_heal_at", "last_auto_heal_error",
-			"node_control_capabilities":
+			"node_control_capabilities", "egress_fingerprint", "egress_correlation":
 			continue // Exposed through the explicit read-only Cell projection.
 		case "sync_reason":
 			reason, _ := value.(string)
