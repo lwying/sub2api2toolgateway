@@ -665,6 +665,8 @@ func toServiceSyncInput(b *cellgateway.NodeSyncBatch) *service.ToolGatewaySyncIn
 			MainOnly:                 c.MainOnly,
 			StickyOnlyEnterPercent:   c.StickyOnlyEnterPercent,
 			StickyOnlyExitPercent:    c.StickyOnlyExitPercent,
+			EgressFingerprint:        c.EgressFingerprint,
+			EgressCorrelation:        c.EgressCorrelation,
 			CellHealthTelemetry:      c.HealthTelemetry(),
 			CarryoverReceipts:        append([]service.CarryoverSettlementReceipt(nil), c.CarryoverReceipts...),
 		}
