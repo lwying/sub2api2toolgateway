@@ -574,13 +574,18 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		return nil
 	}
 	var wire struct {
-		InputTokens              *int   `json:"input_tokens"`
-		OutputTokens             *int   `json:"output_tokens"`
-		CacheReadInputTokens     *int   `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens *int   `json:"cache_creation_input_tokens"`
-		DurationMs               *int64 `json:"duration_ms"`
-		FirstTokenMs             *int64 `json:"first_token_ms,omitempty"`
-		Model                    string `json:"model"`
+		InputTokens              *int            `json:"input_tokens"`
+		OutputTokens             *int            `json:"output_tokens"`
+		CacheReadInputTokens     *int            `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens *int            `json:"cache_creation_input_tokens"`
+		CacheCreation5mTokens    *int            `json:"cache_creation_5m_tokens"`
+		CacheCreation1hTokens    *int            `json:"cache_creation_1h_tokens"`
+		CallCount                *int            `json:"call_count"`
+		MaxCallInputTokens       *int64          `json:"max_call_input_tokens"`
+		CallTiers                json.RawMessage `json:"call_tiers"`
+		DurationMs               *int64          `json:"duration_ms"`
+		FirstTokenMs             *int64          `json:"first_token_ms,omitempty"`
+		Model                    string          `json:"model"`
 		CacheCreation            *struct {
 			Ephemeral5mInputTokens *int `json:"ephemeral_5m_input_tokens"`
 			Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens"`
@@ -625,9 +630,48 @@ func ParseBillableUsage(raw string) *BillingUsage {
 			}
 			cw1h = *wire.CacheCreation.Ephemeral1hInputTokens
 		}
+	} else {
+		if wire.CacheCreation5mTokens != nil {
+			if *wire.CacheCreation5mTokens < 0 {
+				return nil
+			}
+			cw5m = *wire.CacheCreation5mTokens
+		}
+		if wire.CacheCreation1hTokens != nil {
+			if *wire.CacheCreation1hTokens < 0 {
+				return nil
+			}
+			cw1h = *wire.CacheCreation1hTokens
+		}
 	}
 	if wire.CacheCreationInputTokens == nil && (cw5m > 0 || cw1h > 0) {
 		cw = cw5m + cw1h
+	}
+	var callCount int
+	var maxCallInput int64
+	var callTiers []CallTierUsage
+	callTiersMalformed := false
+	if wire.CallCount != nil {
+		if *wire.CallCount < 0 {
+			callTiersMalformed = true
+		} else {
+			callCount = *wire.CallCount
+		}
+	}
+	if wire.MaxCallInputTokens != nil {
+		if *wire.MaxCallInputTokens < 0 {
+			callTiersMalformed = true
+		} else {
+			maxCallInput = *wire.MaxCallInputTokens
+		}
+	}
+	if rawTiers := bytes.TrimSpace(wire.CallTiers); len(rawTiers) > 0 && !bytes.Equal(rawTiers, []byte("null")) {
+		var parsedTiers []CallTierUsage
+		if err := json.Unmarshal(rawTiers, &parsedTiers); err != nil || len(parsedTiers) > maxCallTierBuckets {
+			callTiersMalformed = true
+		} else {
+			callTiers = parsedTiers
+		}
 	}
 	var firstTokenMs int
 	if wire.FirstTokenMs != nil && *wire.FirstTokenMs > 0 {
@@ -648,39 +692,69 @@ func ParseBillableUsage(raw string) *BillingUsage {
 		CacheCreationInputTokens: cw,
 		CacheCreation5mTokens:    cw5m,
 		CacheCreation1hTokens:    cw1h,
+		CallCount:                callCount,
+		MaxCallInputTokens:       maxCallInput,
+		CallTiers:                callTiers,
+		CallTiersMalformed:       callTiersMalformed,
 		DurationMs:               durationMs,
 		FirstTokenMs:             firstTokenMs,
 		Model:                    model,
 	}
 }
 
-// ApplyCacheTTLOverride reclassifies cache creation tokens into "5m" or "1h" in a single pass.
+const maxCallTierBuckets = 64
+
+func reclassifyCacheCreationTTLInt64(total, v5m, v1h *int64, target string) bool {
+	eff := max(*total, int64(0))
+	if eff == 0 {
+		eff = max(*v5m, int64(0)) + max(*v1h, int64(0))
+	}
+	if *total == 0 && eff > 0 {
+		*total = eff
+	}
+	switch target {
+	case "1h":
+		if *v1h == eff && *v5m == 0 {
+			return false
+		}
+		*v1h = eff
+		*v5m = 0
+		return true
+	default:
+		if *v5m == eff && *v1h == 0 {
+			return false
+		}
+		*v5m = eff
+		*v1h = 0
+		return true
+	}
+}
+
+// ApplyCacheTTLOverride reclassifies cache creation tokens into "5m" or "1h" in
+// a single pass across both top-level totals and every call_tiers bucket.
 func ApplyCacheTTLOverride(usage *BillingUsage, target string) bool {
 	if usage == nil {
 		return false
 	}
-	total := max(usage.CacheCreationInputTokens, 0)
-	if total == 0 {
-		total = max(usage.CacheCreation5mTokens, 0) + max(usage.CacheCreation1hTokens, 0)
-	}
-	if usage.CacheCreationInputTokens == 0 && total > 0 {
-		usage.CacheCreationInputTokens = total
-	}
-	switch target {
-	case "1h":
-		if usage.CacheCreation1hTokens == total && usage.CacheCreation5mTokens == 0 {
-			return false
+	topTotal := int64(usage.CacheCreationInputTokens)
+	top5m := int64(usage.CacheCreation5mTokens)
+	top1h := int64(usage.CacheCreation1hTokens)
+	changed := reclassifyCacheCreationTTLInt64(&topTotal, &top5m, &top1h, target)
+	usage.CacheCreationInputTokens = int(topTotal)
+	usage.CacheCreation5mTokens = int(top5m)
+	usage.CacheCreation1hTokens = int(top1h)
+
+	for i := range usage.CallTiers {
+		b := &usage.CallTiers[i]
+		// Preserve negative malformed fields untouched so downstream validation catches them.
+		if b.CacheCreationInputTokens < 0 || b.CacheCreation5mTokens < 0 || b.CacheCreation1hTokens < 0 {
+			continue
 		}
-		usage.CacheCreation1hTokens = total
-		usage.CacheCreation5mTokens = 0
-	default:
-		if usage.CacheCreation5mTokens == total && usage.CacheCreation1hTokens == 0 {
-			return false
+		if reclassifyCacheCreationTTLInt64(&b.CacheCreationInputTokens, &b.CacheCreation5mTokens, &b.CacheCreation1hTokens, target) {
+			changed = true
 		}
-		usage.CacheCreation5mTokens = total
-		usage.CacheCreation1hTokens = 0
 	}
-	return true
+	return changed
 }
 
 func normalizeBillableUsage(account *CellAccount, u *BillingUsage) *BillingUsage {

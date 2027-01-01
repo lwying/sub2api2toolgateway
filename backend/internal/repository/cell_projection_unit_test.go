@@ -77,7 +77,7 @@ func TestCellAdminProjectionSurvivesConcurrentHeartbeat(t *testing.T) {
 			})
 			require.NoError(t, err)
 			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
+			mock.ExpectQuery("SELECT a.extra.*FOR NO KEY UPDATE").WithArgs(expected.ID).
 				WillReturnRows(sqlmock.NewRows([]string{"extra", "concurrency", "target", "origin", "token"}).
 					AddRow(extra, 2, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
 			mock.ExpectExec("UPDATE accounts SET extra").WithArgs(expected.ID, cellProjectionJSON{match: tc.match}).
@@ -157,7 +157,7 @@ func TestCellAdminProjectionGuardsRecoverPendingSyncUnderRowLock(t *testing.T) {
 		require.NoError(t, err)
 
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
+		mock.ExpectQuery("SELECT a.extra.*FOR NO KEY UPDATE").WithArgs(expected.ID).
 			WillReturnRows(sqlmock.NewRows([]string{"extra", "concurrency", "target", "origin", "token"}).
 				AddRow(lockedExtra, 2, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
 		mock.ExpectExec("UPDATE accounts SET extra").WithArgs(expected.ID, cellProjectionJSON{
@@ -196,7 +196,7 @@ func TestCellAdminProjectionGuardsRecoverPendingSyncUnderRowLock(t *testing.T) {
 		require.NoError(t, err)
 
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT a.extra.*FOR UPDATE").WithArgs(expected.ID).
+		mock.ExpectQuery("SELECT a.extra.*FOR NO KEY UPDATE").WithArgs(expected.ID).
 			WillReturnRows(sqlmock.NewRows([]string{"extra", "concurrency", "target", "origin", "token"}).
 				AddRow(lockedExtra, 2, expected.CellTargetFingerprint(), expected.GetCredential("control_base_url"), expected.GetCredential("node_control_token")))
 		// All fields in recoverPatch are superseded by the committed ready sync -> no UPDATE, transaction rolls back cleanly.

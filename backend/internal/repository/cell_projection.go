@@ -123,7 +123,7 @@ func (r *accountRepository) UpdateCellProjection(ctx context.Context, expected *
 	var target, origin, token string
 	err = tx.QueryRowContext(ctx, `SELECT a.extra,a.concurrency,encode(tool_gateway_target_digest(a.credentials,a.extra),'hex'),
 		coalesce(a.credentials->>'control_base_url',''),coalesce(a.credentials->>'node_control_token','')
-		FROM accounts a WHERE a.id=$1 AND a.deleted_at IS NULL AND `+sqlCellMember+` FOR UPDATE`, expected.ID).
+		FROM accounts a WHERE a.id=$1 AND a.deleted_at IS NULL AND `+sqlCellMember+` FOR NO KEY UPDATE`, expected.ID).
 		Scan(&raw, &concurrency, &target, &origin, &token)
 	if err != nil {
 		return err

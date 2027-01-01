@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/gin-gonic/gin"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -589,4 +591,181 @@ func TestToolGatewaySyncTierAndNonOverwritingNotePostgres(t *testing.T) {
 	_, hasTier := acc.Extra["subscription_tier"]
 	require.False(t, hasTier, "advancing account_binding_generation without new tier must clear stale subscription_tier")
 	require.Equal(t, "商务手工备注", *acc.Notes, "clearing cell_note must never touch accounts.notes")
+}
+
+// TestPLRT01_ConcurrentSyncAndUsageLogsBatchInsertNoDeadlock verifies on real
+// PostgreSQL that concurrent ApplyToolGatewaySync (including login cells with
+// subject_hash reconciliation) racing against concurrent usage_logs batch inserts
+// on the same groups and accounts completes with zero unhandled 40P01 errors and
+// exact 1:1 usage_logs persistence.
+func TestPLRT01_ConcurrentSyncAndUsageLogsBatchInsertNoDeadlock(t *testing.T) {
+	ctx := t.Context()
+	cleanup := &toolGatewayFixtureCleanup{}
+	registerToolGatewayCleanup(t, cleanup)
+
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{
+		Name:           "plr-t01-dl-group-" + uuid.NewString()[:8],
+		Platform:       service.PlatformAnthropic,
+		RateMultiplier: 1,
+	})
+	cleanup.groupIDs = append(cleanup.groupIDs, group.ID)
+	user := mustCreateUser(t, integrationEntClient, &service.User{Balance: 100})
+	cleanup.userIDs = append(cleanup.userIDs, user.ID)
+	apiKey := mustCreateApiKey(t, integrationEntClient, &service.APIKey{
+		UserID:  user.ID,
+		GroupID: &group.ID,
+		Key:     "sk-plr-t01-" + uuid.NewString(),
+		Name:    "plr-t01-key",
+	})
+	cleanup.apiKeyIDs = append(cleanup.apiKeyIDs, apiKey.ID)
+
+	enc, err := NewAESEncryptor(&config.Config{
+		Totp: config.TotpConfig{
+			EncryptionKey:           strings.Repeat("42", 32),
+			EncryptionKeyConfigured: true,
+		},
+	})
+	require.NoError(t, err)
+
+	accountRepo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
+	usageLogRepo := NewUsageLogRepository(integrationEntClient, integrationDB)
+
+	nodeID := "plr-t01-node-" + uuid.NewString()[:8]
+	origin := "https://" + nodeID + ".example"
+	authLogin := "login"
+	ready := true
+	hash1 := fmt.Sprintf("%064x", time.Now().UnixNano())
+	hash2 := fmt.Sprintf("%064x", time.Now().UnixNano()+7)
+
+	regRes, err := accountRepo.ApplyToolGatewaySync(ctx, &service.ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         nodeID,
+		IngressBaseURL: origin,
+		TargetGroupID:  group.ID,
+		Cells: []service.ToolGatewaySyncCellInput{
+			{
+				CellID:                   "cell-01",
+				Name:                     "plr-cell-01",
+				APIKey:                   "agw_plr_key_1",
+				AccountBindingGeneration: 1,
+				Revision:                 1,
+				AuthMode:                 &authLogin,
+				NodeSchedulable:          &ready,
+				SubjectHash:              &hash1,
+			},
+			{
+				CellID:                   "cell-02",
+				Name:                     "plr-cell-02",
+				APIKey:                   "agw_plr_key_2",
+				AccountBindingGeneration: 1,
+				Revision:                 1,
+				AuthMode:                 &authLogin,
+				NodeSchedulable:          &ready,
+				SubjectHash:              &hash2,
+			},
+		},
+	}, enc)
+	require.NoError(t, err)
+	require.Len(t, regRes.Items, 2)
+	accIDs := []int64{regRes.Items[0].AccountID, regRes.Items[1].AccountID}
+	cleanup.accountIDs = append(cleanup.accountIDs, accIDs...)
+
+	const (
+		syncWorkers       = 6
+		syncRounds        = 25
+		usageWorkers      = 8
+		usageRounds       = 25
+		expectedUsageRows = usageWorkers * usageRounds
+	)
+	reqPrefix := "plr-t01-ul-" + uuid.NewString()[:8]
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_logs WHERE request_id LIKE $1`, reqPrefix+"%")
+	})
+
+	start := make(chan struct{})
+	errCh := make(chan error, syncWorkers*syncRounds+usageWorkers*usageRounds)
+	var wg sync.WaitGroup
+
+	// Concurrent ApplyToolGatewaySync workers (locking groups -> accounts -> subject_hash reconcile)
+	for w := 0; w < syncWorkers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			for r := 0; r < syncRounds; r++ {
+				rev := int64(10 + r*syncWorkers + workerID)
+				_, sErr := accountRepo.ApplyToolGatewaySync(ctx, &service.ToolGatewaySyncInput{
+					SchemaVersion:  1,
+					NodeID:         nodeID,
+					IngressBaseURL: origin,
+					TargetGroupID:  group.ID,
+					SnapshotOnly:   true,
+					Cells: []service.ToolGatewaySyncCellInput{
+						{
+							CellID:                   "cell-01",
+							AccountBindingGeneration: 1,
+							Revision:                 rev,
+							AuthMode:                 &authLogin,
+							NodeSchedulable:          &ready,
+							SubjectHash:              &hash1,
+						},
+						{
+							CellID:                   "cell-02",
+							AccountBindingGeneration: 1,
+							Revision:                 rev,
+							AuthMode:                 &authLogin,
+							NodeSchedulable:          &ready,
+							SubjectHash:              &hash2,
+						},
+					},
+				}, nil)
+				if sErr != nil {
+					errCh <- fmt.Errorf("sync worker %d round %d: %w", workerID, r, sErr)
+				}
+			}
+		}(w)
+	}
+
+	// Concurrent usage_logs batch inserts (checking FK FOR KEY SHARE on accounts -> groups)
+	for w := 0; w < usageWorkers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			for r := 0; r < usageRounds; r++ {
+				gid := group.ID
+				accID := accIDs[(workerID+r)%len(accIDs)]
+				_, uErr := usageLogRepo.Create(ctx, &service.UsageLog{
+					UserID:       user.ID,
+					APIKeyID:     apiKey.ID,
+					AccountID:    accID,
+					GroupID:      &gid,
+					RequestID:    fmt.Sprintf("%s-w%d-r%d", reqPrefix, workerID, r),
+					Model:        "claude-haiku-5-5",
+					InputTokens:  100,
+					OutputTokens: 20,
+					BillingType:  service.BillingTypeBalance,
+					RequestType:  service.RequestTypeSync,
+					CreatedAt:    time.Now().UTC(),
+				})
+				if uErr != nil {
+					errCh <- fmt.Errorf("usage_logs worker %d round %d: %w", workerID, r, uErr)
+				}
+			}
+		}(w)
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	var errs []error
+	for e := range errCh {
+		errs = append(errs, e)
+	}
+	require.Empty(t, errs, "expected zero unhandled errors (including 40P01) under concurrent sync + usage_logs inserts")
+
+	var persisted int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_logs WHERE request_id LIKE $1`, reqPrefix+"%").Scan(&persisted))
+	require.Equal(t, expectedUsageRows, persisted, "usage_logs persistence must be 1:1 exact")
 }

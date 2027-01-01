@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -998,23 +999,34 @@ func (g *Gateway) executeMessagesOnLease(
 	cellCtx, cancelCell := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelCell()
 
+	var drainTimedOut atomic.Bool
 	var drainMu sync.Mutex
-	var drainTimer *time.Timer
+	var stopDrain func()
 	armDrain := func() {
 		drainMu.Lock()
 		defer drainMu.Unlock()
-		if drainTimer == nil {
-			drainTimer = time.AfterFunc(g.disconnectDrainTimeout(), cancelCell)
+		if stopDrain == nil {
+			onTimeout := func() {
+				drainTimedOut.Store(true)
+				cancelCell()
+			}
+			if g != nil && g.drainAfterFunc != nil {
+				stopDrain = g.drainAfterFunc(g.disconnectDrainTimeout(), onTimeout)
+			} else {
+				timer := time.AfterFunc(g.disconnectDrainTimeout(), onTimeout)
+				stopDrain = func() { timer.Stop() }
+			}
 		}
 	}
 	stopWatch := context.AfterFunc(ctx, armDrain)
 	defer stopWatch()
 	defer func() {
 		drainMu.Lock()
-		if drainTimer != nil {
-			drainTimer.Stop()
-		}
+		stop := stopDrain
 		drainMu.Unlock()
+		if stop != nil {
+			stop()
+		}
 	}()
 
 	targetPath := "/v1/messages"
@@ -1222,6 +1234,27 @@ func (g *Gateway) executeMessagesOnLease(
 	)
 	if req.Stream {
 		sinkOut, relayErr = g.relayStreamingResponse(cellCtx, req, account, resp, start, clientCanceled)
+		// Only stateful bound non-anonymous ToolGateway Cell sessions possess
+		// a durable root-session carryover ledger exported via /cells/sync.
+		// Suppress BillingSourceSSEFallback on post-disconnect >90s drain timeout
+		// without : agw-billable-usage to eliminate cross-repo double-billing,
+		// while preserving BillingSourceSSEFallback for stateless agw-side-*
+		// streams and non-ToolGateway accounts (zero revenue leak).
+		hasDurableCarryover := account != nil &&
+			account.IsToolGateway() &&
+			!stateless &&
+			post.Key.ID != "" &&
+			!strings.HasPrefix(post.Key.ID, "agw-side-")
+		postDisconnectDrainTimedOut := (sinkOut.clientDisconnect || clientCanceled()) &&
+			(drainTimedOut.Load() || cellCtx.Err() != nil)
+		if hasDurableCarryover && postDisconnectDrainTimedOut && sinkOut.billingSource == BillingSourceSSEFallback {
+			sinkOut.billingSource = BillingSourceDeferredCarryover
+			sinkOut.hasBillableUsage = false
+			slog.Info("cell_disconnect_drain_deferred_carryover",
+				"account_id", account.ID,
+				"session_id_prefix", redactCellSessionPrefix(post.Key.ID),
+			)
+		}
 	} else {
 		sinkOut, relayErr = g.relayNonStreamingResponse(cellCtx, req, account, resp, clientCanceled)
 	}
@@ -1305,7 +1338,7 @@ func (g *Gateway) executeMessagesOnLease(
 		cancelToken = headerCancelToken
 	}
 	zeroDeliveryToolWait := relayErr == nil && sinkOut.toolWait && sinkOut.clientDisconnect && !sinkOut.toolUseDeliveredToClient
-	zeroDeliveryDrainTimeout := relayErr != nil && (sinkOut.clientDisconnect || clientCanceled()) && !sinkOut.toolUseDeliveredToClient && cellCtx.Err() != nil
+	zeroDeliveryDrainTimeout := relayErr != nil && (sinkOut.clientDisconnect || clientCanceled()) && !sinkOut.toolUseDeliveredToClient && (drainTimedOut.Load() || cellCtx.Err() != nil)
 
 	var disposition LeaseDisposition
 	switch {
@@ -1384,6 +1417,18 @@ func (g *Gateway) executeMessagesOnLease(
 }
 
 const disconnectAbortTimeout = 3 * time.Second
+
+func redactCellSessionPrefix(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > 8 {
+		return string(runes[:8])
+	}
+	return trimmed
+}
 
 // tryDisconnectAbort asks the Cell to cleanly abort a zero-delivery tool_use
 // batch using its opaque cancel token. Any 404/405/non-200/timeout silently

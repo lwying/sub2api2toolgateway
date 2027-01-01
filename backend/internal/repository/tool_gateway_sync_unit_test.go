@@ -3,13 +3,16 @@
 package repository
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/cellgateway"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -503,6 +506,262 @@ func TestApplySyncCellPreservesPerCellGroups(t *testing.T) {
 		require.Equal(t, "updated", out.Action)
 		require.Empty(t, out.Message, "non-prod group must not trigger RC-05 block")
 		require.Equal(t, []int64{10}, out.GroupIDs)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestPLRT01_ApplyToolGatewaySyncDeadlock40P01RetryAndNoKeyUpdate(t *testing.T) {
+	const (
+		node   = "node-plr01"
+		origin = "https://node-plr01.example"
+		cellID = "cell-01"
+	)
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+	ready := true
+	loginAuth := "login"
+
+	makeBatch := func(subj *string) *service.ToolGatewaySyncInput {
+		return &service.ToolGatewaySyncInput{
+			SchemaVersion:  1,
+			NodeID:         node,
+			IngressBaseURL: origin,
+			TargetGroupID:  44,
+			SnapshotOnly:   true,
+			Cells: []service.ToolGatewaySyncCellInput{{
+				CellID:                   cellID,
+				AccountBindingGeneration: 1,
+				Revision:                 2,
+				AuthMode:                 &loginAuth,
+				NodeSchedulable:          &ready,
+				SubjectHash:              subj,
+			}},
+		}
+	}
+
+	expectSuccessfulSyncAttempt := func(mock sqlmock.Sqlmock, hash string) {
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+			WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hash))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hash)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"mixed"}).AddRow(false))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM accounts").
+			WithArgs(node, cellID).
+			WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
+		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
+			WithArgs(cellID, node, origin).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+			}).AddRow(
+				int64(101), "node-plr01/cell-01", node, origin, true, true,
+				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hash+`"}`),
+				"{44}", "digest", true, "hash", false,
+			))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable.*FOR NO KEY UPDATE OF a").
+			WithArgs(hash).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "schedulable", "extra", "paused_on_expiry", "groups", "concurrency"}))
+		mock.ExpectCommit()
+	}
+
+	t.Run("retries_up_to_3_times_on_40P01_with_exponential_backoff_and_fresh_tx", func(t *testing.T) {
+		origSleep := syncDeadlockSleep
+		var recordedDelays []time.Duration
+		syncDeadlockSleep = func(_ context.Context, d time.Duration) error {
+			recordedDelays = append(recordedDelays, d)
+			return nil
+		}
+		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		deadlockErr := &pq.Error{Code: "40P01", Message: "deadlock detected"}
+		for range maxSyncDeadlockRetries {
+			mock.ExpectBegin()
+			mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+				WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hashA))
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").
+				WithArgs(subjectHashLockKey(hashA)).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+				WithArgs(int64(44)).
+				WillReturnError(deadlockErr)
+			mock.ExpectRollback()
+		}
+		expectSuccessfulSyncAttempt(mock, hashA)
+
+		repo := &accountRepository{sql: db}
+		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(&hashA), nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Updated)
+		require.Len(t, recordedDelays, maxSyncDeadlockRetries)
+		for i, base := range syncDeadlockBaseDelays {
+			require.GreaterOrEqual(t, recordedDelays[i], base)
+			require.LessOrEqual(t, recordedDelays[i], base+base/4)
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("stops_after_3_deadlock_retries_and_returns_40P01", func(t *testing.T) {
+		origSleep := syncDeadlockSleep
+		sleeps := 0
+		syncDeadlockSleep = func(_ context.Context, _ time.Duration) error {
+			sleeps++
+			return nil
+		}
+		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		deadlockErr := &pq.Error{Code: "40P01", Message: "deadlock detected"}
+		for range maxSyncDeadlockRetries + 1 {
+			mock.ExpectBegin()
+			mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+				WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hashA))
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").
+				WithArgs(subjectHashLockKey(hashA)).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+				WithArgs(int64(44)).
+				WillReturnError(deadlockErr)
+			mock.ExpectRollback()
+		}
+
+		repo := &accountRepository{sql: db}
+		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(&hashA), nil)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.True(t, isPGDeadlockError(err))
+		require.Equal(t, maxSyncDeadlockRetries, sleeps)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("respects_context_cancel_during_deadlock_backoff", func(t *testing.T) {
+		origSleep := syncDeadlockSleep
+		syncDeadlockSleep = func(_ context.Context, _ time.Duration) error {
+			return context.Canceled
+		}
+		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+			WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hashA))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hashA)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+			WithArgs(int64(44)).
+			WillReturnError(&pq.Error{Code: "40P01", Message: "deadlock detected"})
+		mock.ExpectRollback()
+
+		repo := &accountRepository{sql: db}
+		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(&hashA), nil)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, isPGDeadlockError(err))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("deadlock_retry_counter_is_independent_from_advisory_lock_retries", func(t *testing.T) {
+		origSleep := syncDeadlockSleep
+		sleeps := 0
+		syncDeadlockSleep = func(_ context.Context, _ time.Duration) error {
+			sleeps++
+			return nil
+		}
+		t.Cleanup(func() { syncDeadlockSleep = origSleep })
+
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		// Deadlock attempt 0: first advisory attempt hits missing lock (rolls back, retries advisory);
+		// second advisory attempt hits 40P01 during reconcileCellSubjectConflictsWithLocked -> rolls back & triggers outer deadlock retry!
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+			WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hashA))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hashA)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"mixed"}).AddRow(false))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM accounts").
+			WithArgs(node, cellID).
+			WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
+		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
+			WithArgs(cellID, node, origin).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+			}).AddRow(
+				int64(101), "node-plr01/cell-01", node, origin, true, true,
+				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashB+`"}`),
+				"{44}", "digest", true, "hash", false,
+			))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectRollback()
+
+		// Advisory attempt 2 inside deadlock attempt 0: acquires lock for hashB, hits 40P01 in reconcile.
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT DISTINCT LOWER\\(TRIM\\(COALESCE\\(a\\.extra->>'subject_hash',''\\)\\)\\)").
+			WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hashB))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").
+			WithArgs(subjectHashLockKey(hashB)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
+			WithArgs(int64(44)).
+			WillReturnRows(sqlmock.NewRows([]string{"mixed"}).AddRow(false))
+		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM accounts").
+			WithArgs(node, cellID).
+			WillReturnRows(sqlmock.NewRows([]string{"reserved"}).AddRow(false))
+		mock.ExpectQuery("SELECT a\\.id,a\\.name.*FOR NO KEY UPDATE OF a").
+			WithArgs(cellID, node, origin).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "node", "origin", "same_origin", "schedulable", "extra", "groups", "digest", "sealed", "hash", "paused_on_expiry",
+			}).AddRow(
+				int64(101), "node-plr01/cell-01", node, origin, true, true,
+				[]byte(`{"tool_gateway_mode":true,"node_id":"node-plr01","cell_id":"cell-01","auth_mode":"login","node_schedulable":true,"subject_hash":"`+hashB+`"}`),
+				"{44}", "digest", true, "hash", false,
+			))
+		mock.ExpectExec("UPDATE accounts SET name=\\$2").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT\\s+a\\.id,\\s+a\\.status,\\s+a\\.schedulable.*FOR NO KEY UPDATE OF a").
+			WithArgs(hashB).
+			WillReturnError(&pq.Error{Code: "40P01", Message: "deadlock detected"})
+		mock.ExpectRollback()
+
+		// Deadlock retry 1 succeeds with fresh tx & advisory budget.
+		expectSuccessfulSyncAttempt(mock, hashB)
+
+		repo := &accountRepository{sql: db}
+		res, err := repo.ApplyToolGatewaySync(t.Context(), makeBatch(nil), nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Updated)
+		require.Equal(t, 1, sleeps)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

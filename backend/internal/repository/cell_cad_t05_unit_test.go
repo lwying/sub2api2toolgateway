@@ -70,7 +70,7 @@ func TestApplyToolGatewaySyncLocksSubjectHashesBeforeGroupAndAccountForUpdateAnd
 	for _, k := range keysAttempt1 {
 		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(k).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
-	mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR UPDATE").
+	mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
 		WithArgs(int64(44)).
 		WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
 	mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
@@ -102,7 +102,7 @@ func TestApplyToolGatewaySyncLocksSubjectHashesBeforeGroupAndAccountForUpdateAnd
 	for _, k := range keysAttempt2 {
 		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(k).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
-	mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR UPDATE").
+	mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
 		WithArgs(int64(44)).
 		WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
 	mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").
@@ -312,7 +312,7 @@ func TestApplyToolGatewaySyncFailsClosedOnAdvisoryLockRetryExhaustion(t *testing
 				WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 
-		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR UPDATE").
+		mock.ExpectQuery("SELECT platform, name, coalesce\\(description,''\\) FROM groups WHERE id=\\$1 AND deleted_at IS NULL FOR NO KEY UPDATE").
 			WithArgs(int64(44)).
 			WillReturnRows(sqlmock.NewRows([]string{"platform", "name", "description"}).AddRow("anthropic", "tg-prod", ""))
 		mock.ExpectQuery("SELECT EXISTS\\(SELECT 1 FROM account_groups").

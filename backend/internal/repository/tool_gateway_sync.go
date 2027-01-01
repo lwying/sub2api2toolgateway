@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/lib/pq"
 	"maps"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"time"
@@ -20,13 +21,64 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const maxSyncAdvisoryAttempts = 4
+const (
+	maxSyncAdvisoryAttempts = 4
+	maxSyncDeadlockRetries  = 3
+)
+
+var syncDeadlockBaseDelays = [maxSyncDeadlockRetries]time.Duration{
+	20 * time.Millisecond,
+	60 * time.Millisecond,
+	150 * time.Millisecond,
+}
+
+// syncDeadlockSleep is injectable in unit tests to verify bounded backoff
+// without real wall-clock sleeps.
+var syncDeadlockSleep = defaultSyncDeadlockSleep
+
+func defaultSyncDeadlockSleep(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func syncDeadlockBackoffDelay(retryIdx int) time.Duration {
+	if retryIdx < 0 {
+		retryIdx = 0
+	}
+	if retryIdx >= len(syncDeadlockBaseDelays) {
+		retryIdx = len(syncDeadlockBaseDelays) - 1
+	}
+	base := syncDeadlockBaseDelays[retryIdx]
+	jitterSpan := base / 4
+	if jitterSpan <= 0 {
+		return base
+	}
+	return base + time.Duration(rand.Int64N(int64(jitterSpan)+1))
+}
 
 // ApplyToolGatewaySync is a batch transaction. To eliminate PostgreSQL 40P01
-// AB-BA deadlocks across concurrent groups sharing a subject_hash, it pre-reads
-// existing subject_hash values by (node_id OR tool_gateway_sync_origin(base_url)),
-// merges them with inbound subject_hash values, and acquires pg_advisory_xact_lock
-// in ascending key order BEFORE locking groups FOR UPDATE or accounts FOR UPDATE.
+// AB-BA deadlocks across concurrent groups sharing a subject_hash or concurrent
+// usage_logs foreign-key FOR KEY SHARE checks, it pre-reads existing subject_hash
+// values by (node_id OR tool_gateway_sync_origin(base_url)), merges them with
+// inbound subject_hash values, acquires pg_advisory_xact_lock in ascending key
+// order BEFORE locking groups/accounts with FOR NO KEY UPDATE, and wraps the
+// full BeginTx..Commit cycle in bounded 40P01 exponential-backoff retries.
 func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *service.ToolGatewaySyncInput, cipher service.SecretEncryptor) (*service.ToolGatewaySyncResult, error) {
 	db, ok := r.sql.(*sql.DB)
 	if !ok {
@@ -51,12 +103,60 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 	var (
 		result        *service.ToolGatewaySyncResult
 		reconciledIDs []int64
+	)
+	for deadlockRetry := 0; ; deadlockRetry++ {
+		var err error
+		result, reconciledIDs, err = applyToolGatewaySyncTx(ctx, db, b, cipher, cellIDs, knownHashes)
+		if err == nil {
+			break
+		}
+		if !isPGDeadlockError(err) || deadlockRetry >= maxSyncDeadlockRetries {
+			return nil, err
+		}
+		delay := syncDeadlockBackoffDelay(deadlockRetry)
+		if sleepErr := syncDeadlockSleep(ctx, delay); sleepErr != nil {
+			return nil, fmt.Errorf("tool gateway sync deadlock retry canceled after %w: %w", err, sleepErr)
+		}
+	}
+
+	syncedIDs := make(map[int64]struct{}, len(result.Items)+len(reconciledIDs))
+	var stickyIDs []int64
+	for _, item := range result.Items {
+		if !item.Stale && (item.Action == "created" || item.Action == "updated") {
+			syncedIDs[item.AccountID] = struct{}{}
+			stickyIDs = append(stickyIDs, item.AccountID)
+			r.syncSchedulerAccountSnapshot(ctx, item.AccountID)
+		}
+	}
+	for _, id := range reconciledIDs {
+		if _, done := syncedIDs[id]; !done {
+			syncedIDs[id] = struct{}{}
+			r.syncSchedulerAccountSnapshot(ctx, id)
+		}
+	}
+	if r.redis != nil && len(stickyIDs) > 0 {
+		refreshAccountStickyLatches(ctx, db, r.redis, stickyIDs...)
+	}
+	return result, nil
+}
+
+func applyToolGatewaySyncTx(
+	ctx context.Context,
+	db *sql.DB,
+	b *service.ToolGatewaySyncInput,
+	cipher service.SecretEncryptor,
+	cellIDs []string,
+	knownHashes map[string]struct{},
+) (*service.ToolGatewaySyncResult, []int64, error) {
+	var (
+		result        *service.ToolGatewaySyncResult
+		reconciledIDs []int64
 		committed     bool
 	)
 	for attempt := 0; attempt < maxSyncAdvisoryAttempts; attempt++ {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		attemptHashes := make(map[string]struct{}, len(knownHashes)+len(cellIDs))
@@ -71,14 +171,14 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 				pq.Array(cellIDs), b.NodeID, b.IngressBaseURL)
 			if preErr != nil {
 				_ = tx.Rollback()
-				return nil, preErr
+				return nil, nil, preErr
 			}
 			for preRows.Next() {
 				var rawHash string
 				if scanErr := preRows.Scan(&rawHash); scanErr != nil {
 					_ = preRows.Close()
 					_ = tx.Rollback()
-					return nil, scanErr
+					return nil, nil, scanErr
 				}
 				if h := service.NormalizeCellSubjectHash(rawHash); h != "" {
 					attemptHashes[h] = struct{}{}
@@ -87,7 +187,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 			if rowsErr := preRows.Err(); rowsErr != nil {
 				_ = preRows.Close()
 				_ = tx.Rollback()
-				return nil, rowsErr
+				return nil, nil, rowsErr
 			}
 			_ = preRows.Close()
 		}
@@ -95,27 +195,27 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 		lockedKeys, err := acquireOrderedSubjectAdvisoryLocks(ctx, tx, attemptHashes)
 		if err != nil {
 			_ = tx.Rollback()
-			return nil, err
+			return nil, nil, err
 		}
 
 		var platform, groupName, groupDesc string
-		if err = tx.QueryRowContext(ctx, `SELECT platform, name, coalesce(description,'') FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, b.TargetGroupID).Scan(&platform, &groupName, &groupDesc); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT platform, name, coalesce(description,'') FROM groups WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE`, b.TargetGroupID).Scan(&platform, &groupName, &groupDesc); err != nil {
 			_ = tx.Rollback()
-			return nil, err
+			return nil, nil, err
 		}
 		if platform != service.PlatformAnthropic {
 			_ = tx.Rollback()
-			return nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_GROUP", "Anthropic group required")
+			return nil, nil, infraerrors.BadRequest("INVALID_TOOL_GATEWAY_GROUP", "Anthropic group required")
 		}
 		isProdGroup := service.IsToolGatewayProductionGroup(groupName, groupDesc)
 		var mixed bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_groups g JOIN accounts a ON a.id=g.account_id WHERE g.group_id=$1 AND a.deleted_at IS NULL AND NOT `+sqlCellMember+`)`, b.TargetGroupID).Scan(&mixed); err != nil {
 			_ = tx.Rollback()
-			return nil, err
+			return nil, nil, err
 		}
 		if mixed {
 			_ = tx.Rollback()
-			return nil, infraerrors.BadRequest("TOOL_GATEWAY_MIXED_GROUP_FORBIDDEN", "dedicated group required")
+			return nil, nil, infraerrors.BadRequest("TOOL_GATEWAY_MIXED_GROUP_FORBIDDEN", "dedicated group required")
 		}
 
 		result = &service.ToolGatewaySyncResult{NodeID: b.NodeID, Items: make([]service.ToolGatewaySyncItemResult, len(b.Cells))}
@@ -146,7 +246,7 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 		}
 		if cellErr != nil {
 			_ = tx.Rollback()
-			return nil, cellErr
+			return nil, nil, cellErr
 		}
 
 		missingAdvisoryLock := false
@@ -168,38 +268,19 @@ func (r *accountRepository) ApplyToolGatewaySync(parent context.Context, b *serv
 			reconciledIDs, err = reconcileCellSubjectConflictsWithLocked(ctx, tx, affectedSubjectHashes, lockedKeys, result)
 			if err != nil {
 				_ = tx.Rollback()
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err = tx.Commit(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		committed = true
 		break
 	}
 	if !committed {
-		return nil, errors.New("ApplyToolGatewaySync exceeded bounded advisory lock retry limit")
+		return nil, nil, errors.New("ApplyToolGatewaySync exceeded bounded advisory lock retry limit")
 	}
-
-	syncedIDs := make(map[int64]struct{}, len(result.Items)+len(reconciledIDs))
-	var stickyIDs []int64
-	for _, item := range result.Items {
-		if !item.Stale && (item.Action == "created" || item.Action == "updated") {
-			syncedIDs[item.AccountID] = struct{}{}
-			stickyIDs = append(stickyIDs, item.AccountID)
-			r.syncSchedulerAccountSnapshot(ctx, item.AccountID)
-		}
-	}
-	for _, id := range reconciledIDs {
-		if _, done := syncedIDs[id]; !done {
-			syncedIDs[id] = struct{}{}
-			r.syncSchedulerAccountSnapshot(ctx, id)
-		}
-	}
-	if r.redis != nil && len(stickyIDs) > 0 {
-		refreshAccountStickyLatches(ctx, db, r.redis, stickyIDs...)
-	}
-	return result, nil
+	return result, reconciledIDs, nil
 }
 
 func applySyncCell(ctx context.Context, tx *sql.Tx, b *service.ToolGatewaySyncInput, c service.ToolGatewaySyncCellInput, cipher service.SecretEncryptor) (service.ToolGatewaySyncItemResult, error) {
@@ -232,7 +313,7 @@ func applySyncCellWithGroupPolicy(ctx context.Context, tx *sql.Tx, b *service.To
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.name,coalesce(a.extra->>'node_id',''),coalesce(a.credentials->>'base_url',''),tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3),a.schedulable,a.extra,ARRAY(SELECT old.group_id FROM account_groups old JOIN groups og ON og.id=old.group_id AND og.deleted_at IS NULL WHERE old.account_id=a.id ORDER BY old.group_id)::text,coalesce(a.credentials->>'cell_target_digest',''),a.credentials ? 'cell_key_ciphertext',coalesce(a.credentials->>'cell_key_sha256',encode(sha256(convert_to(a.credentials->>'api_key','UTF8')),'hex'),''),
 		(a.auto_pause_on_expired AND a.expires_at IS NOT NULL AND a.expires_at <= now())
-		FROM accounts a WHERE a.deleted_at IS NULL AND `+sqlCellMember+` AND a.extra->>'cell_id'=$1 AND (a.extra->>'node_id'=$2 OR tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3)) ORDER BY a.id FOR UPDATE OF a`, c.CellID, b.NodeID, b.IngressBaseURL)
+		FROM accounts a WHERE a.deleted_at IS NULL AND `+sqlCellMember+` AND a.extra->>'cell_id'=$1 AND (a.extra->>'node_id'=$2 OR tool_gateway_sync_origin(a.credentials->>'base_url')=tool_gateway_sync_origin($3)) ORDER BY a.id FOR NO KEY UPDATE OF a`, c.CellID, b.NodeID, b.IngressBaseURL)
 	if err != nil {
 		return out, nil, err
 	}

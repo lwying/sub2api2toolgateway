@@ -199,7 +199,7 @@ func reconcileCellSubjectConflictsWithLocked(
 			  AND COALESCE(NULLIF(a.extra->>'auth_mode',''), 'login') = 'login'
 			  AND LOWER(TRIM(COALESCE(a.extra->>'subject_hash',''))) = $1
 			ORDER BY a.id
-			FOR UPDATE OF a`, hash)
+			FOR NO KEY UPDATE OF a`, hash)
 		if err != nil {
 			return nil, err
 		}

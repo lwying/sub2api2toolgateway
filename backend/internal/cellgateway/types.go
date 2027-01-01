@@ -34,20 +34,36 @@ const (
 	CarryoverIDPrefix           = "agw-carry:"
 )
 
+// CallTierUsage carries per-call context-window tier aggregated token counters
+// in frozen snake_case wire format across (0, 100000], (100000, 200000],
+// (200000, 272000], and (272000, +inf) buckets.
+type CallTierUsage struct {
+	MaxTotalInput            int64 `json:"max_total_input"`
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheCreation5mTokens    int64 `json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens    int64 `json:"cache_creation_1h_tokens"`
+}
+
 // CarryoverSettlementReceipt carries an out-of-band settled token summary for
 // a bound ToolGateway session whose deferred tool_use usage could not be
 // claimed on the next online HTTP hop (e.g., 95% strict 429 or abandoned run).
 type CarryoverSettlementReceipt struct {
-	CarryoverID              string `json:"carryover_id"`
-	SessionID                string `json:"session_id"`
-	Model                    string `json:"model"`
-	InputTokens              int64  `json:"input_tokens"`
-	OutputTokens             int64  `json:"output_tokens"`
-	CacheReadInputTokens     int64  `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64  `json:"cache_creation_input_tokens"`
-	CacheCreation5mTokens    int64  `json:"cache_creation_5m_tokens"`
-	CacheCreation1hTokens    int64  `json:"cache_creation_1h_tokens"`
-	ObservedAt               string `json:"observed_at,omitempty"`
+	CarryoverID              string          `json:"carryover_id"`
+	SessionID                string          `json:"session_id"`
+	Model                    string          `json:"model"`
+	InputTokens              int64           `json:"input_tokens"`
+	OutputTokens             int64           `json:"output_tokens"`
+	CacheReadInputTokens     int64           `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64           `json:"cache_creation_input_tokens"`
+	CacheCreation5mTokens    int64           `json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens    int64           `json:"cache_creation_1h_tokens"`
+	CallCount                int             `json:"call_count,omitempty"`
+	MaxCallInputTokens       int64           `json:"max_call_input_tokens,omitempty"`
+	CallTiers                []CallTierUsage `json:"call_tiers,omitempty"`
+	ObservedAt               string          `json:"observed_at,omitempty"`
 }
 
 const (
@@ -1107,9 +1123,10 @@ type SegmentRequest struct {
 }
 
 const (
-	BillingSourceAGWBillable  = "agw_billable"
-	BillingSourceSSEFallback  = "sse_fallback"
-	BillingSourceZeroBillable = "zero_billable"
+	BillingSourceAGWBillable       = "agw_billable"
+	BillingSourceSSEFallback       = "sse_fallback"
+	BillingSourceZeroBillable      = "zero_billable"
+	BillingSourceDeferredCarryover = "deferred_carryover"
 )
 
 // BillingUsage carries observed Anthropic token usage for mandatory Cell billing.
@@ -1120,6 +1137,10 @@ type BillingUsage struct {
 	CacheCreationInputTokens int
 	CacheCreation5mTokens    int
 	CacheCreation1hTokens    int
+	CallCount                int             `json:"call_count,omitempty"`
+	MaxCallInputTokens       int64           `json:"max_call_input_tokens,omitempty"`
+	CallTiers                []CallTierUsage `json:"call_tiers,omitempty"`
+	CallTiersMalformed       bool            `json:"-"`
 	DurationMs               int64
 	FirstTokenMs             int `json:"first_token_ms,omitempty"`
 	Model                    string

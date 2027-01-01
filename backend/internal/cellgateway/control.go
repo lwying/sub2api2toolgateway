@@ -306,6 +306,7 @@ type Gateway struct {
 	ecosystem            ecosystemTracker
 	modelNotFound        modelNotFoundTracker
 	drainTimeoutOverride time.Duration
+	drainAfterFunc       func(time.Duration, func()) func()
 	orphanReclaimMu      sync.Mutex
 	hardLimitRejects     map[int64]hardLimitRejectState
 	orphanStopCooldowns  map[string]time.Time
@@ -315,6 +316,14 @@ type Gateway struct {
 func (g *Gateway) SetDisconnectDrainTimeoutForTest(d time.Duration) {
 	if g != nil {
 		g.drainTimeoutOverride = d
+	}
+}
+
+// SetDisconnectDrainAfterFuncForTest injects a deterministic timer scheduler for
+// post-disconnect drain timeouts in tests (returning a stop function).
+func (g *Gateway) SetDisconnectDrainAfterFuncForTest(fn func(time.Duration, func()) func()) {
+	if g != nil {
+		g.drainAfterFunc = fn
 	}
 }
 

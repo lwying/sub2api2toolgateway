@@ -13,9 +13,11 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"go.uber.org/zap"
 )
 
 // APIKeyRateLimitCacheData holds rate limit usage data cached in Redis.
@@ -192,6 +194,17 @@ func pricingWithPriorityMultiplier(base *ModelPricing, multiplier float64) *Mode
 	return &cloned
 }
 
+// UsageCallTier 表示单次上游调用上下文分档桶（与跨仓冻结 call_tiers 线缆结构同构）。
+type UsageCallTier struct {
+	MaxTotalInput         int
+	InputTokens           int
+	OutputTokens          int
+	CacheCreationTokens   int
+	CacheReadTokens       int
+	CacheCreation5mTokens int
+	CacheCreation1hTokens int
+}
+
 // UsageTokens 使用的token数量
 type UsageTokens struct {
 	InputTokens            int
@@ -205,6 +218,11 @@ type UsageTokens struct {
 	CacheCreation30mTokens int
 	CacheCreation12hTokens int
 	ImageOutputTokens      int
+	CallCount              int
+	MaxCallInputTokens     int
+	CallTiers              []UsageCallTier
+	CallTiersMalformed     bool
+	ToolGatewayCoalesced   bool
 }
 
 // CostBreakdown 费用明细
@@ -2133,29 +2151,77 @@ func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, 
 
 // calculateTokenCost 按 token 区间计费
 func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input CostInput) (*CostBreakdown, error) {
-	totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
-
 	// 分组开关是统一入口；账号 API 开关保留为额外开启能力，但 false 不否决分组配置。
 	contextTierPricingEnabled := resolved.longContextPricingEnabled
 	if input.LongContextBillingEnabled != nil && *input.LongContextBillingEnabled {
 		contextTierPricingEnabled = true
 	}
 
-	pricingContext := totalContext
-	if !contextTierPricingEnabled {
-		// 渠道可能显式配置了第一档，也可能只配置高上下文档。用 1 token
-		// 选择最低档；未命中时自然回退到渠道基础价。
-		pricingContext = 1
-	}
-	pricing := input.Resolver.GetIntervalPricing(resolved, pricingContext)
-	if pricing == nil {
-		return nil, fmt.Errorf("no pricing available for model: %s: %w", input.Model, ErrModelPricingUnavailable)
-	}
-
 	// 峰谷计费时点：优先请求级 PricingAt，零值回退当前时刻。
 	pricingAt := input.PricingAt
 	if pricingAt.IsZero() {
 		pricingAt = timezone.Now()
+	}
+
+	mode, tiers := evaluateUsageCallTiers(input.Model, input.Tokens)
+	if mode == callTiersModePerBucket {
+		total := &CostBreakdown{}
+		timeMult := resolvedChannelTimeMultiplier(resolved, input.PricingAt)
+		for _, tier := range tiers {
+			bucketTokens := UsageTokens{
+				InputTokens:           tier.InputTokens,
+				OutputTokens:          tier.OutputTokens,
+				CacheCreationTokens:   tier.CacheCreationTokens,
+				CacheReadTokens:       tier.CacheReadTokens,
+				CacheCreation5mTokens: tier.CacheCreation5mTokens,
+				CacheCreation1hTokens: tier.CacheCreation1hTokens,
+			}
+			pricingContext := tier.MaxTotalInput
+			if !contextTierPricingEnabled {
+				pricingContext = 1
+			}
+			pricing, err := s.resolveTokenPricingForContext(resolved, input, pricingContext, pricingAt)
+			if err != nil {
+				return nil, err
+			}
+			applyLongCtx := len(resolved.Intervals) == 0 && contextTierPricingEnabled && !input.DisableModelLongContextPricing
+			bd := s.computeSingleTokenBreakdown(pricing, bucketTokens, input.RateMultiplier, input.ServiceTier, applyLongCtx, tier.MaxTotalInput)
+			applyCostBreakdownMultiplier(bd, timeMult)
+			applyCostBreakdownMultiplier(bd, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
+			addCostBreakdown(total, bd)
+		}
+		return total, nil
+	}
+
+	totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
+	pricingContext := totalContext
+	if !contextTierPricingEnabled || mode == callTiersModeExemptAggregate {
+		// 渠道可能显式配置了第一档，也可能只配置高上下文档。用 1 token
+		// 选择最低档；未命中时自然回退到渠道基础价。
+		pricingContext = 1
+	}
+	pricing, err := s.resolveTokenPricingForContext(resolved, input, pricingContext, pricingAt)
+	if err != nil {
+		return nil, err
+	}
+
+	// 官方长上下文阶梯仅在无区间定价时应用（区间定价已包含上下文分层）。
+	applyLongCtx := len(resolved.Intervals) == 0 && contextTierPricingEnabled && !input.DisableModelLongContextPricing && mode != callTiersModeExemptAggregate
+	breakdown := s.computeSingleTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx, totalContext)
+	applyCostBreakdownMultiplier(breakdown, resolvedChannelTimeMultiplier(resolved, input.PricingAt))
+	applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
+	return breakdown, nil
+}
+
+func (s *BillingService) resolveTokenPricingForContext(
+	resolved *ResolvedPricing,
+	input CostInput,
+	pricingContext int,
+	pricingAt time.Time,
+) (*ModelPricing, error) {
+	pricing := input.Resolver.GetIntervalPricing(resolved, pricingContext)
+	if pricing == nil {
+		return nil, fmt.Errorf("no pricing available for model: %s: %w", input.Model, ErrModelPricingUnavailable)
 	}
 
 	// 默认价卡（Source=LiteLLM）应用 DeepSeek 官方价强制覆盖（幂等，GetModelPricing
@@ -2185,14 +2251,156 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 			pricing = &cloned
 		}
 	}
+	return pricing, nil
+}
 
-	// 官方长上下文阶梯仅在无区间定价时应用（区间定价已包含上下文分层）。
-	applyLongCtx := len(resolved.Intervals) == 0 && contextTierPricingEnabled && !input.DisableModelLongContextPricing
+func addCostBreakdown(dst, src *CostBreakdown) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.InputCost += src.InputCost
+	dst.ImageInputCost += src.ImageInputCost
+	dst.OutputCost += src.OutputCost
+	dst.ImageOutputCost += src.ImageOutputCost
+	dst.CacheCreationCost += src.CacheCreationCost
+	dst.CacheReadCost += src.CacheReadCost
+	dst.TotalCost += src.TotalCost
+	dst.ActualCost += src.ActualCost
+	dst.LongContextBillingApplied = dst.LongContextBillingApplied || src.LongContextBillingApplied
+}
 
-	breakdown := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx)
-	applyCostBreakdownMultiplier(breakdown, resolvedChannelTimeMultiplier(resolved, input.PricingAt))
-	applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
-	return breakdown, nil
+type callTiersEvalMode uint8
+
+const (
+	callTiersModeStandard callTiersEvalMode = iota
+	callTiersModePerBucket
+	callTiersModeExemptAggregate
+)
+
+func warnMalformedCallTiers(model, reason string, bucketCount int) {
+	logger.L().Named("toolgateway.billing").Warn(
+		"invalid call_tiers; falling back to top-level totals without aggregate long-context surcharge",
+		zap.String("component", "toolgateway.billing"),
+		zap.String("model", strings.TrimSpace(model)),
+		zap.String("reason", reason),
+		zap.Int("bucket_count", bucketCount),
+	)
+}
+
+func evaluateUsageCallTiers(model string, tokens UsageTokens) (callTiersEvalMode, []UsageCallTier) {
+	if tokens.CallTiersMalformed {
+		warnMalformedCallTiers(model, "malformed_wire_payload", len(tokens.CallTiers))
+		return callTiersModeExemptAggregate, nil
+	}
+	if tokens.CallCount < 0 || tokens.MaxCallInputTokens < 0 {
+		warnMalformedCallTiers(model, "negative_call_metadata", len(tokens.CallTiers))
+		return callTiersModeExemptAggregate, nil
+	}
+	if len(tokens.CallTiers) == 0 {
+		// Legacy unsplit ToolGateway receipts (len(call_tiers) == 0 && call_count == 0)
+		// safely bypass session-aggregate long-context multiplication, whereas
+		// explicit single-call receipts (call_count == 1) evaluate normally.
+		if tokens.ToolGatewayCoalesced && tokens.CallCount == 0 {
+			return callTiersModeExemptAggregate, nil
+		}
+		return callTiersModeStandard, nil
+	}
+	if tokens.ImageInputTokens > 0 || tokens.ImageOutputTokens > 0 || tokens.ImageCacheReadTokens > 0 ||
+		tokens.CacheCreation30mTokens > 0 || tokens.CacheCreation12hTokens > 0 {
+		warnMalformedCallTiers(model, "unsupported_mixed_token_fields", len(tokens.CallTiers))
+		return callTiersModeExemptAggregate, nil
+	}
+
+	normalized := make([]UsageCallTier, len(tokens.CallTiers))
+	var sumIn, sumOut, sumCR, sumCW, sum5m, sum1h int64
+	for i, b := range tokens.CallTiers {
+		if b.MaxTotalInput < 0 || b.InputTokens < 0 || b.OutputTokens < 0 ||
+			b.CacheReadTokens < 0 || b.CacheCreationTokens < 0 ||
+			b.CacheCreation5mTokens < 0 || b.CacheCreation1hTokens < 0 {
+			warnMalformedCallTiers(model, "negative_bucket_tokens", len(tokens.CallTiers))
+			return callTiersModeExemptAggregate, nil
+		}
+		if b.CacheCreationTokens == 0 && (b.CacheCreation5mTokens > 0 || b.CacheCreation1hTokens > 0) {
+			b.CacheCreationTokens = b.CacheCreation5mTokens + b.CacheCreation1hTokens
+		}
+		if b.CacheCreationTokens > 0 && int64(b.CacheCreation5mTokens)+int64(b.CacheCreation1hTokens) > int64(b.CacheCreationTokens) {
+			warnMalformedCallTiers(model, "inconsistent_bucket_cache_split", len(tokens.CallTiers))
+			return callTiersModeExemptAggregate, nil
+		}
+		if int64(b.InputTokens)+int64(b.CacheReadTokens)+int64(b.CacheCreationTokens) > 0 && b.MaxTotalInput <= 0 {
+			warnMalformedCallTiers(model, "non_positive_bucket_max_total_input", len(tokens.CallTiers))
+			return callTiersModeExemptAggregate, nil
+		}
+		normalized[i] = b
+		sumIn += int64(b.InputTokens)
+		sumOut += int64(b.OutputTokens)
+		sumCR += int64(b.CacheReadTokens)
+		sumCW += int64(b.CacheCreationTokens)
+		sum5m += int64(b.CacheCreation5mTokens)
+		sum1h += int64(b.CacheCreation1hTokens)
+	}
+
+	if sumIn != int64(tokens.InputTokens) ||
+		sumOut != int64(tokens.OutputTokens) ||
+		sumCR != int64(tokens.CacheReadTokens) ||
+		sumCW != int64(tokens.CacheCreationTokens) {
+		warnMalformedCallTiers(model, "bucket_sum_mismatch", len(tokens.CallTiers))
+		return callTiersModeExemptAggregate, nil
+	}
+	if tokens.CacheCreation5mTokens > 0 || tokens.CacheCreation1hTokens > 0 {
+		if sum5m != int64(tokens.CacheCreation5mTokens) || sum1h != int64(tokens.CacheCreation1hTokens) {
+			warnMalformedCallTiers(model, "bucket_cache_ttl_sum_mismatch", len(tokens.CallTiers))
+			return callTiersModeExemptAggregate, nil
+		}
+	} else if sum1h != 0 || (sum5m != 0 && sum5m != int64(tokens.CacheCreationTokens)) {
+		warnMalformedCallTiers(model, "bucket_cache_ttl_sum_mismatch", len(tokens.CallTiers))
+		return callTiersModeExemptAggregate, nil
+	}
+
+	return callTiersModePerBucket, normalized
+}
+
+func reclassifyCacheCreationTTLInt(total, v5m, v1h *int, target string) bool {
+	eff := max(*total, 0)
+	if eff == 0 {
+		eff = max(*v5m, 0) + max(*v1h, 0)
+	}
+	if *total == 0 && eff > 0 {
+		*total = eff
+	}
+	switch target {
+	case "1h":
+		if *v1h == eff && *v5m == 0 {
+			return false
+		}
+		*v1h = eff
+		*v5m = 0
+		return true
+	default:
+		if *v5m == eff && *v1h == 0 {
+			return false
+		}
+		*v5m = eff
+		*v1h = 0
+		return true
+	}
+}
+
+// applyUsageCallTiersCacheTTLOverride rewrites 5m/1h cache creation counts
+// inside every non-negative call_tiers bucket to stay in lockstep with
+// top-level CacheTTLOverride.
+func applyUsageCallTiersCacheTTLOverride(tiers []UsageCallTier, target string) bool {
+	changed := false
+	for i := range tiers {
+		b := &tiers[i]
+		if b.CacheCreationTokens < 0 || b.CacheCreation5mTokens < 0 || b.CacheCreation1hTokens < 0 {
+			continue
+		}
+		if reclassifyCacheCreationTTLInt(&b.CacheCreationTokens, &b.CacheCreation5mTokens, &b.CacheCreation1hTokens, target) {
+			changed = true
+		}
+	}
+	return changed
 }
 
 // computeTokenBreakdown 是 token 计费的核心逻辑，由 calculateTokenCost 和 calculateCostInternal 共用。
@@ -2201,6 +2409,36 @@ func (s *BillingService) computeTokenBreakdown(
 	pricing *ModelPricing, tokens UsageTokens,
 	rateMultiplier float64, serviceTier string,
 	applyLongCtx bool,
+) *CostBreakdown {
+	mode, tiers := evaluateUsageCallTiers("", tokens)
+	switch mode {
+	case callTiersModePerBucket:
+		total := &CostBreakdown{}
+		for _, tier := range tiers {
+			bucketTokens := UsageTokens{
+				InputTokens:           tier.InputTokens,
+				OutputTokens:          tier.OutputTokens,
+				CacheCreationTokens:   tier.CacheCreationTokens,
+				CacheReadTokens:       tier.CacheReadTokens,
+				CacheCreation5mTokens: tier.CacheCreation5mTokens,
+				CacheCreation1hTokens: tier.CacheCreation1hTokens,
+			}
+			bd := s.computeSingleTokenBreakdown(pricing, bucketTokens, rateMultiplier, serviceTier, applyLongCtx, tier.MaxTotalInput)
+			addCostBreakdown(total, bd)
+		}
+		return total
+	case callTiersModeExemptAggregate:
+		return s.computeSingleTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, false, 0)
+	default:
+		totalInput := tokens.InputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
+		return s.computeSingleTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, applyLongCtx, totalInput)
+	}
+}
+
+func (s *BillingService) computeSingleTokenBreakdown(
+	pricing *ModelPricing, tokens UsageTokens,
+	rateMultiplier float64, serviceTier string,
+	applyLongCtx bool, contextTokensForLongCtx int,
 ) *CostBreakdown {
 	// 保存时强制 > 0；若仍有负数泄漏，按 0 处理避免按 1x 误扣。
 	if rateMultiplier < 0 {
@@ -2245,10 +2483,10 @@ func (s *BillingService) computeTokenBreakdown(
 		tierMultiplier = configuredServiceTierMultiplier(serviceTier, pricing)
 	}
 
-	longContextPricingEligible := applyLongCtx && s.shouldApplySessionLongContextPricing(tokens, pricing)
+	longContextPricingEligible := applyLongCtx && s.shouldApplyLongContextForInput(contextTokensForLongCtx, pricing)
 	var baselineCost *CostBreakdown
 	if longContextPricingEligible {
-		baselineCost = s.computeTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, false)
+		baselineCost = s.computeSingleTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, false, contextTokensForLongCtx)
 		// 倍率 ≤0 表示该项未配置（目录/覆写条目可能只写了 input 或 output 一侧），
 		// 按 1 计而不是乘 0：乘 0 会把超阈值请求的对应分项算成免费。
 		longCtxInputMultiplier := longContextMultiplierOrOne(pricing.LongContextInputMultiplier)
@@ -2587,14 +2825,13 @@ func longContextMultiplierOrOne(m float64) float64 {
 	return m
 }
 
-func (s *BillingService) shouldApplySessionLongContextPricing(tokens UsageTokens, pricing *ModelPricing) bool {
+func (s *BillingService) shouldApplyLongContextForInput(totalInputTokens int, pricing *ModelPricing) bool {
 	if pricing == nil || pricing.LongContextInputThreshold <= 0 {
 		return false
 	}
 	if pricing.LongContextInputMultiplier <= 1 && pricing.LongContextOutputMultiplier <= 1 {
 		return false
 	}
-	totalInputTokens := tokens.InputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
 	if pricing.LongContextThresholdInclusive {
 		return totalInputTokens >= pricing.LongContextInputThreshold
 	}

@@ -73,6 +73,15 @@ func validateCarryoverReceipts(raw []CarryoverSettlementReceipt) ([]CarryoverSet
 			}
 		}
 
+		var copiedTiers []CallTierUsage
+		if len(r.CallTiers) > maxCallTierBuckets {
+			// Sentinel negative bucket forces downstream billing to log WARN
+			// and fall back to top-level totals without rejecting the sync batch.
+			copiedTiers = []CallTierUsage{{MaxTotalInput: -1}}
+		} else if len(r.CallTiers) > 0 {
+			copiedTiers = append([]CallTierUsage(nil), r.CallTiers...)
+		}
+
 		out[i] = CarryoverSettlementReceipt{
 			CarryoverID:              id,
 			SessionID:                sess,
@@ -83,6 +92,9 @@ func validateCarryoverReceipts(raw []CarryoverSettlementReceipt) ([]CarryoverSet
 			CacheCreationInputTokens: r.CacheCreationInputTokens,
 			CacheCreation5mTokens:    r.CacheCreation5mTokens,
 			CacheCreation1hTokens:    r.CacheCreation1hTokens,
+			CallCount:                r.CallCount,
+			MaxCallInputTokens:       r.MaxCallInputTokens,
+			CallTiers:                copiedTiers,
 			ObservedAt:               obs,
 		}
 	}

@@ -362,6 +362,7 @@ func (h *GatewayHandler) submitCellBillingReceipt(
 			RequestPayloadHash: requestPayloadHash,
 			ForceCacheBilling:  false,
 			APIKeyService:      h.apiKeyService,
+			ToolGatewayUsage:   buildToolGatewayUsageMeta(receipt),
 			ChannelUsageFields: channelUsageFields,
 		}); err != nil {
 			logger.L().With(
@@ -374,6 +375,33 @@ func (h *GatewayHandler) submitCellBillingReceipt(
 			).Error("gateway.record_usage_failed", zap.Error(err))
 		}
 	})
+}
+
+func buildToolGatewayUsageMeta(receipt *cellgateway.BillingReceipt) *service.ToolGatewayUsageMeta {
+	if receipt == nil {
+		return nil
+	}
+	meta := &service.ToolGatewayUsageMeta{
+		CallCount:          receipt.Usage.CallCount,
+		MaxCallInputTokens: int(receipt.Usage.MaxCallInputTokens),
+		CallTiersMalformed: receipt.Usage.CallTiersMalformed,
+		Coalesced:          receipt.BillingSource == cellgateway.BillingSourceAGWBillable,
+	}
+	if len(receipt.Usage.CallTiers) > 0 {
+		meta.CallTiers = make([]service.UsageCallTier, len(receipt.Usage.CallTiers))
+		for i, tier := range receipt.Usage.CallTiers {
+			meta.CallTiers[i] = service.UsageCallTier{
+				MaxTotalInput:         int(tier.MaxTotalInput),
+				InputTokens:           int(tier.InputTokens),
+				OutputTokens:          int(tier.OutputTokens),
+				CacheCreationTokens:   int(tier.CacheCreationInputTokens),
+				CacheReadTokens:       int(tier.CacheReadInputTokens),
+				CacheCreation5mTokens: int(tier.CacheCreation5mTokens),
+				CacheCreation1hTokens: int(tier.CacheCreation1hTokens),
+			}
+		}
+	}
+	return meta
 }
 
 func redactSessionIDPrefix(sessionID string) string {

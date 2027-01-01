@@ -102,16 +102,46 @@ func CarryoverCandidateGroupIDs(groupIDs []int64) []int64 {
 	return out
 }
 
-// carryoverUsageTokens maps the wire receipt's 6 token counters into UsageTokens.
+// carryoverUsageTokens maps the wire receipt's 6 token counters and per-call
+// call_tiers metadata into UsageTokens.
 func carryoverUsageTokens(r CarryoverSettlementReceipt) UsageTokens {
-	return UsageTokens{
+	tokens := UsageTokens{
 		InputTokens:           int(r.InputTokens),
 		OutputTokens:          int(r.OutputTokens),
 		CacheCreationTokens:   int(r.CacheCreationInputTokens),
 		CacheReadTokens:       int(r.CacheReadInputTokens),
 		CacheCreation5mTokens: int(r.CacheCreation5mTokens),
 		CacheCreation1hTokens: int(r.CacheCreation1hTokens),
+		CallCount:             r.CallCount,
+		MaxCallInputTokens:    int(r.MaxCallInputTokens),
+		ToolGatewayCoalesced:  true,
 	}
+	if len(r.CallTiers) > 0 {
+		tokens.CallTiers = make([]UsageCallTier, len(r.CallTiers))
+		for i, tier := range r.CallTiers {
+			tokens.CallTiers[i] = UsageCallTier{
+				MaxTotalInput:         int(tier.MaxTotalInput),
+				InputTokens:           int(tier.InputTokens),
+				OutputTokens:          int(tier.OutputTokens),
+				CacheCreationTokens:   int(tier.CacheCreationInputTokens),
+				CacheReadTokens:       int(tier.CacheReadInputTokens),
+				CacheCreation5mTokens: int(tier.CacheCreation5mTokens),
+				CacheCreation1hTokens: int(tier.CacheCreation1hTokens),
+			}
+		}
+	}
+	return tokens
+}
+
+func applyUsageTokensCacheTTLOverride(tokens *UsageTokens, target string) bool {
+	if tokens == nil {
+		return false
+	}
+	changed := reclassifyCacheCreationTTLInt(&tokens.CacheCreationTokens, &tokens.CacheCreation5mTokens, &tokens.CacheCreation1hTokens, target)
+	if len(tokens.CallTiers) > 0 && applyUsageCallTiersCacheTTLOverride(tokens.CallTiers, target) {
+		changed = true
+	}
+	return changed
 }
 
 func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candidateGroupIDs []int64, accountID int64, r CarryoverSettlementReceipt) bool {
@@ -166,7 +196,23 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candid
 		accountRateMultiplier = 1.0
 	}
 
+	var acct *Account
+	if s.accountRepo != nil && accountID > 0 {
+		loadedAcct, acctErr := s.accountRepo.GetByID(ctx, accountID)
+		if acctErr == nil {
+			acct = loadedAcct
+		} else if !errors.Is(acctErr, ErrAccountNotFound) {
+			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: account lookup aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, acctErr)
+			return false
+		}
+	}
+
 	tokens := carryoverUsageTokens(r)
+	cacheTTLOverridden := false
+	if acct != nil && acct.IsCacheTTLOverrideEnabled() {
+		applyUsageTokensCacheTTLOverride(&tokens, acct.GetCacheTTLOverrideTarget())
+		cacheTTLOverridden = (tokens.CacheCreation5mTokens + tokens.CacheCreation1hTokens) > 0
+	}
 	resolver := s.pricingResolver
 	if resolver == nil {
 		resolver = NewModelPricingResolver(nil, s.billingService)
@@ -220,18 +266,13 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candid
 	}
 	cmd.APIKeyQuotaCost = cost.ActualCost
 	cmd.APIKeyRateLimitCost = cost.ActualCost
-	if s.accountRepo != nil && accountID > 0 {
-		if acct, acctErr := s.accountRepo.GetByID(ctx, accountID); acctErr == nil && acct != nil {
-			if cost.TotalCost > 0 && acct.SupportsAccountQuota() && acct.HasAnyQuotaLimit() {
-				cmd.AccountQuotaCost = cost.TotalCost * accountRateMultiplier
-				cmd.AccountQuotaHasDailyLimit = acct.GetQuotaDailyLimit() > 0
-				cmd.AccountQuotaHasWeeklyLimit = acct.GetQuotaWeeklyLimit() > 0
-			}
-		} else if acctErr != nil && !errors.Is(acctErr, ErrAccountNotFound) {
-			logger.LegacyPrintf("service.tool_gateway_sync", "[Carryover] Warning: account lookup aborted carryover_id=%s account_id=%d err=%v", r.CarryoverID, accountID, acctErr)
-			return false
+	if acct != nil {
+		if cost.TotalCost > 0 && acct.SupportsAccountQuota() && acct.HasAnyQuotaLimit() {
+			cmd.AccountQuotaCost = cost.TotalCost * accountRateMultiplier
+			cmd.AccountQuotaHasDailyLimit = acct.GetQuotaDailyLimit() > 0
+			cmd.AccountQuotaHasWeeklyLimit = acct.GetQuotaWeeklyLimit() > 0
 		}
-	} else if AccountTypeSupportsQuota(attr.AccountType) {
+	} else if (s.accountRepo == nil || accountID <= 0) && AccountTypeSupportsQuota(attr.AccountType) {
 		cmd.AccountQuotaCost = cost.TotalCost * accountRateMultiplier
 	}
 	cmd.Normalize()
@@ -282,6 +323,7 @@ func (s *adminServiceImpl) settleOneCarryoverReceipt(ctx context.Context, candid
 			ActualCost:                cost.ActualCost,
 			RateMultiplier:            rateMultiplier,
 			AccountRateMultiplier:     &arm,
+			CacheTTLOverridden:        cacheTTLOverridden,
 			LongContextBillingApplied: cost.LongContextBillingApplied,
 			BillingType:               attr.BillingType,
 			RequestType:               RequestTypeSync,

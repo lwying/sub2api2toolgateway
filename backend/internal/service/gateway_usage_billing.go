@@ -37,6 +37,16 @@ func (s *GatewayService) ResolveUserGroupRateMultiplier(ctx context.Context, use
 	return s.getUserGroupRateMultiplier(ctx, userID, groupID, groupDefaultMultiplier)
 }
 
+// ToolGatewayUsageMeta carries per-call context-window tier metadata from live
+// ToolGateway Cell receipts (: agw-billable-usage / X-AGW-Billable-Usage).
+type ToolGatewayUsageMeta struct {
+	CallCount          int
+	MaxCallInputTokens int
+	CallTiers          []UsageCallTier
+	CallTiersMalformed bool
+	Coalesced          bool
+}
+
 // RecordUsageInput 记录使用量的输入参数。
 // 异步 worker 只接收计费所需快照，不能持有 ParsedRequest/RequestBodyRef 这类大请求体引用。
 type RecordUsageInput struct {
@@ -44,18 +54,19 @@ type RecordUsageInput struct {
 	APIKey             *APIKey
 	User               *User
 	Account            *Account
-	Subscription       *UserSubscription  // 可选：订阅信息
-	PricingAt          time.Time          // token 售价固定时刻；零值保持既有的记录时刻语义
-	InboundEndpoint    string             // 入站端点（客户端请求路径）
-	UpstreamEndpoint   string             // 上游端点（标准化后的上游路径）
-	UserAgent          string             // 请求的 User-Agent
-	IPAddress          string             // 请求的客户端 IP 地址
-	SessionID          string             // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
-	RequestPayloadHash string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
-	ForceCacheBilling  bool               // 强制缓存计费：将 input_tokens 转为 cache_read 计费（用于粘性会话切换）
-	CyberBlocked       bool               // 上游安全策略/Safeguard 命中：写入 request_type=cyber
-	APIKeyService      APIKeyQuotaUpdater // 可选：用于更新API Key配额
-	QuotaPlatform      string             // user×platform 配额计量平台：handler 在请求 ctx 内经 QuotaPlatform() 算定后传入（后扣运行在 worker 池 background ctx 上，取不到 ForcePlatform）
+	Subscription       *UserSubscription     // 可选：订阅信息
+	PricingAt          time.Time             // token 售价固定时刻；零值保持既有的记录时刻语义
+	InboundEndpoint    string                // 入站端点（客户端请求路径）
+	UpstreamEndpoint   string                // 上游端点（标准化后的上游路径）
+	UserAgent          string                // 请求的 User-Agent
+	IPAddress          string                // 请求的客户端 IP 地址
+	SessionID          string                // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
+	RequestPayloadHash string                // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
+	ForceCacheBilling  bool                  // 强制缓存计费：将 input_tokens 转为 cache_read 计费（用于粘性会话切换）
+	CyberBlocked       bool                  // 上游安全策略/Safeguard 命中：写入 request_type=cyber
+	APIKeyService      APIKeyQuotaUpdater    // 可选：用于更新API Key配额
+	QuotaPlatform      string                // user×platform 配额计量平台：handler 在请求 ctx 内经 QuotaPlatform() 算定后传入（后扣运行在 worker 池 background ctx 上，取不到 ForcePlatform）
+	ToolGatewayUsage   *ToolGatewayUsageMeta // 可选：ToolGateway 逐跳上下文分档元数据
 
 	ChannelUsageFields // 渠道映射信息（由 handler 在 Forward 前解析）
 }
@@ -768,6 +779,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		CyberBlocked:       input.CyberBlocked,
 		APIKeyService:      input.APIKeyService,
 		QuotaPlatform:      input.QuotaPlatform,
+		ToolGatewayUsage:   input.ToolGatewayUsage,
 		ChannelUsageFields: input.ChannelUsageFields,
 	})
 }
@@ -790,6 +802,7 @@ type recordUsageCoreInput struct {
 	CyberBlocked       bool
 	APIKeyService      APIKeyQuotaUpdater
 	QuotaPlatform      string
+	ToolGatewayUsage   *ToolGatewayUsageMeta
 	ChannelUsageFields
 }
 
@@ -912,11 +925,23 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		result.Usage.InputTokens = 0
 	}
 
+	var tgMeta *ToolGatewayUsageMeta
+	if input.ToolGatewayUsage != nil {
+		copied := *input.ToolGatewayUsage
+		if len(input.ToolGatewayUsage.CallTiers) > 0 {
+			copied.CallTiers = append([]UsageCallTier(nil), input.ToolGatewayUsage.CallTiers...)
+		}
+		tgMeta = &copied
+	}
+
 	// Cache TTL Override: 确保计费时 token 分类与账号设置一致。
 	// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
 	cacheTTLOverridden := false
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
 		applyCacheTTLOverride(&result.Usage, overrideTarget)
+		if tgMeta != nil && len(tgMeta.CallTiers) > 0 {
+			applyUsageCallTiersCacheTTLOverride(tgMeta.CallTiers, overrideTarget)
+		}
 		cacheTTLOverridden = (result.Usage.CacheCreation5mTokens + result.Usage.CacheCreation1hTokens) > 0
 	}
 
@@ -931,7 +956,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}
 
 	// 计算费用
-	cost := s.calculateRecordUsageCost(ctx, result, apiKey, billingModel, multiplier, imageMultiplier, pricingAt)
+	cost := s.calculateRecordUsageCostWithMeta(ctx, result, apiKey, billingModel, multiplier, imageMultiplier, pricingAt, tgMeta)
 	// response_model：按上游成功响应自报的模型计费（渠道显式开启才生效）。
 	// 采纳条件见 responseModelBillingDeclaration + hasIdentifiedResponseModelPricing
 	// + responseModelBillingAdoptable。任一条件不满足都静默回落基线，即开启本模式前的
@@ -944,7 +969,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	); responseModel != "" && !strings.EqualFold(responseModel, strings.TrimSpace(billingModel)) {
 		if identified, responseChannelPriced := s.hasIdentifiedResponseModelPricing(ctx, responseModel, apiKey); identified &&
 			(!accountServesHostedModels(account) || !strings.Contains(strings.ToLower(responseModel), "claude") || responseChannelPriced) {
-			responseCost := s.calculateRecordUsageCost(ctx, result, apiKey, responseModel, multiplier, imageMultiplier, pricingAt)
+			responseCost := s.calculateRecordUsageCostWithMeta(ctx, result, apiKey, responseModel, multiplier, imageMultiplier, pricingAt, tgMeta)
 			baselineChannelPriced := s.resolveChannelPricing(ctx, billingModel, apiKey) != nil
 			if responseModelBillingAdoptable(cost, responseCost, baselineChannelPriced, responseChannelPriced) {
 				// billingModel 到此为止只是定价查表的入参，后续流程只消费 cost，
@@ -974,7 +999,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
-			result.Usage.billingUsageTokens(),
+			result.Usage.billingUsageTokensWithMeta(tgMeta),
 			cost.TotalCost-cacheStorageCost, pricingAt,
 			accountStatsLongContextPricingEnabled(nil), result.upstreamPriceFactor(),
 		)
@@ -1132,7 +1157,7 @@ func (s *GatewayService) QuoteUsageCost(ctx context.Context, input *RecordUsageI
 	}
 	multiplier, imageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, input.APIKey, user, input.PricingAt)
 	billingModel := s.recordUsageBillingModel(ctx, input.APIKey, input.Account, input.Result, input.ChannelUsageFields)
-	cost := s.calculateRecordUsageCost(ctx, input.Result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt)
+	cost := s.calculateRecordUsageCostWithMeta(ctx, input.Result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt, input.ToolGatewayUsage)
 	if cost == nil {
 		return 0
 	}
@@ -1176,13 +1201,26 @@ func (s *GatewayService) calculateRecordUsageCost(
 	imageMultiplier float64,
 	pricingAt time.Time,
 ) *CostBreakdown {
+	return s.calculateRecordUsageCostWithMeta(ctx, result, apiKey, billingModel, multiplier, imageMultiplier, pricingAt, nil)
+}
+
+func (s *GatewayService) calculateRecordUsageCostWithMeta(
+	ctx context.Context,
+	result *ForwardResult,
+	apiKey *APIKey,
+	billingModel string,
+	multiplier float64,
+	imageMultiplier float64,
+	pricingAt time.Time,
+	tgMeta *ToolGatewayUsageMeta,
+) *CostBreakdown {
 	// 图片生成：渠道定价为 token 计费时走 token 路径，否则走图片计费。
 	// 分组按张计费开关只对专用图片端点生效，混合请求仍按 token 计费。
 	if result.ImageCount > 0 {
 		if !imageCountBillingApplies(apiKey, result.ImageEndpoint) {
 			if resolved := s.resolveChannelPricing(ctx, billingModel, apiKey); resolved != nil && resolved.Mode == BillingModeToken {
 				// resolved 来自分组价或渠道价，是管理员配置的最终价，不叠加上游端点价格倍数。
-				cost := s.calculateTokenCost(ctx, result, apiKey, billingModel, multiplier, pricingAt)
+				cost := s.calculateTokenCostWithMeta(ctx, result, apiKey, billingModel, multiplier, pricingAt, tgMeta)
 				applyIndependentImageTokenRate(apiKey, cost, multiplier, imageMultiplier)
 				return cost
 			}
@@ -1214,7 +1252,7 @@ func (s *GatewayService) calculateRecordUsageCost(
 	if isCacheStorageOnlyResult(result) {
 		tokenCost = &CostBreakdown{}
 	} else {
-		tokenCost = s.calculateTokenCost(ctx, result, apiKey, billingModel, multiplier, pricingAt)
+		tokenCost = s.calculateTokenCostWithMeta(ctx, result, apiKey, billingModel, multiplier, pricingAt, tgMeta)
 		if s.upstreamPriceFactorApplies(ctx, result, apiKey, billingModel) {
 			applyUpstreamPriceFactor(tokenCost, result)
 		}
@@ -1499,17 +1537,30 @@ func (usage ClaudeUsage) billingUsageTokens() UsageTokens {
 	return tokens
 }
 
-// calculateTokenCost 计算 Token 计费：路径选择（分组/渠道定价 → 内置定价）
+func (usage ClaudeUsage) billingUsageTokensWithMeta(meta *ToolGatewayUsageMeta) UsageTokens {
+	tokens := usage.billingUsageTokens()
+	if meta != nil {
+		tokens.CallCount = meta.CallCount
+		tokens.MaxCallInputTokens = meta.MaxCallInputTokens
+		tokens.CallTiers = meta.CallTiers
+		tokens.CallTiersMalformed = meta.CallTiersMalformed
+		tokens.ToolGatewayCoalesced = meta.Coalesced
+	}
+	return tokens
+}
+
+// calculateTokenCostWithMeta 计算 Token 计费：路径选择（分组/渠道定价 → 内置定价）
 // 统一交给 BillingService.CalculateTokenCostForRequest，与模型广场的阶梯表查询同源。
-func (s *GatewayService) calculateTokenCost(
+func (s *GatewayService) calculateTokenCostWithMeta(
 	ctx context.Context,
 	result *ForwardResult,
 	apiKey *APIKey,
 	billingModel string,
 	multiplier float64,
 	pricingAt time.Time,
+	tgMeta *ToolGatewayUsageMeta,
 ) *CostBreakdown {
-	tokens := result.Usage.billingUsageTokens()
+	tokens := result.Usage.billingUsageTokensWithMeta(tgMeta)
 
 	var resolved *ResolvedPricing
 	if s.resolver != nil && apiKey.Group != nil {
