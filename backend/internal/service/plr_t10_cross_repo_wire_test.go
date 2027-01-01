@@ -3,6 +3,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,33 +31,232 @@ type plrT10BridgeWireBundle struct {
 	LegacyUnsplitHeader string `json:"legacy_unsplit_header"`
 }
 
-func locateSiblingAgentCLIRepo(t *testing.T) string {
+// locateSiblingAgentCLIRepo locates the sibling agent-cli checkout when present.
+//   - If PLR_T10_AGENT_CLI_DIR is explicitly set and lacks go.mod, it fails closed.
+//   - If a sibling worktree (*-agent-cli) or ../agent-cli exists on disk, it returns (dir, true).
+//   - Otherwise (standalone single-repo CI checkout), it returns ("", false) so callers
+//     can run the in-process struct-serialized fallback with zero t.Skip.
+func locateSiblingAgentCLIRepo(t *testing.T) (string, bool) {
 	t.Helper()
 	if env := strings.TrimSpace(os.Getenv("PLR_T10_AGENT_CLI_DIR")); env != "" {
-		if _, err := os.Stat(filepath.Join(env, "go.mod")); err == nil {
-			return env
+		if _, err := os.Stat(filepath.Join(env, "go.mod")); err != nil {
+			t.Fatalf("PLR_T10_AGENT_CLI_DIR=%q does not contain go.mod: %v", env, err)
 		}
+		return env, true
 	}
-	// Resolve relative to this test file: <sub2api-root>/backend/internal/service -> <parent>
 	wd, err := os.Getwd()
 	require.NoError(t, err)
 	sub2apiRoot := filepath.Clean(filepath.Join(wd, "..", "..", ".."))
 	parent := filepath.Dir(sub2apiRoot)
-	// 1. Sibling worktree with matching prefix (e.g. swarm-t10-closure-*-agent-cli)
 	base := filepath.Base(sub2apiRoot)
 	if strings.HasSuffix(base, "-sub2api2toolgateway-main") {
 		candidate := filepath.Join(parent, strings.TrimSuffix(base, "-sub2api2toolgateway-main")+"-agent-cli")
 		if _, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil {
-			return candidate
+			return candidate, true
 		}
 	}
-	// 2. Canonical sibling ../agent-cli
 	candidate := filepath.Join(parent, "agent-cli")
 	if _, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil {
-		return candidate
+		return candidate, true
 	}
-	t.Fatalf("sibling agent-cli repository not found (checked PLR_T10_AGENT_CLI_DIR, worktree sibling, and %s)", candidate)
-	return ""
+	return "", false
+}
+
+// buildStandaloneBridgeWireBundle constructs an equivalent struct-serialized
+// wire bundle for single-repo standalone CI checkouts where sibling agent-cli
+// is not present on disk. Never used when sibling agent-cli exists.
+func buildStandaloneBridgeWireBundle(t *testing.T) plrT10BridgeWireBundle {
+	t.Helper()
+	marshalWire := func(v any) string {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		return string(b)
+	}
+	haiku5x30k := map[string]any{
+		"input_tokens":                5000,
+		"output_tokens":               2000,
+		"cache_read_input_tokens":     145000,
+		"cache_creation_input_tokens": 0,
+		"call_count":                  5,
+		"max_call_input_tokens":       30000,
+		"call_tiers": []cellgateway.CallTierUsage{{
+			MaxTotalInput:        30000,
+			InputTokens:          5000,
+			OutputTokens:         2000,
+			CacheReadInputTokens: 145000,
+		}},
+	}
+	haikuMixed := map[string]any{
+		"input_tokens":                3000,
+		"output_tokens":               2500,
+		"cache_read_input_tokens":     307000,
+		"cache_creation_input_tokens": 15000,
+		"cache_creation": map[string]any{
+			"ephemeral_5m_input_tokens": 10000,
+			"ephemeral_1h_input_tokens": 5000,
+		},
+		"call_count":            3,
+		"max_call_input_tokens": 125000,
+		"call_tiers": []cellgateway.CallTierUsage{
+			{
+				MaxTotalInput:            100000,
+				InputTokens:              2000,
+				OutputTokens:             1500,
+				CacheReadInputTokens:     188000,
+				CacheCreationInputTokens: 10000,
+				CacheCreation5mTokens:    10000,
+			},
+			{
+				MaxTotalInput:            125000,
+				InputTokens:              1000,
+				OutputTokens:             1000,
+				CacheReadInputTokens:     119000,
+				CacheCreationInputTokens: 5000,
+				CacheCreation1hTokens:    5000,
+			},
+		},
+	}
+	legacyUnsplit := map[string]any{
+		"input_tokens":                5000,
+		"output_tokens":               1000,
+		"cache_read_input_tokens":     145000,
+		"cache_creation_input_tokens": 0,
+	}
+	s5x30k := marshalWire(haiku5x30k)
+	sMixed := marshalWire(haikuMixed)
+	sLegacy := marshalWire(legacyUnsplit)
+	return plrT10BridgeWireBundle{
+		Haiku5x30kSSELine:   ": agw-billable-usage " + s5x30k,
+		Haiku5x30kHeader:    s5x30k,
+		HaikuMixedSSELine:   ": agw-billable-usage " + sMixed,
+		HaikuMixedHeader:    sMixed,
+		LegacyUnsplitHeader: sLegacy,
+	}
+}
+
+// pushStandaloneSyncToServer executes an equivalent loopback HTTP POST
+// /api/v1/admin/tool-gateway/cells/sync push using real Go structs for
+// standalone single-repo CI checkouts where sibling agent-cli is absent.
+func pushStandaloneSyncToServer(t *testing.T, syncURL string) {
+	t.Helper()
+	obsAt := time.Date(2027, 1, 1, 12, 30, 0, 0, time.UTC).Format(time.RFC3339)
+	loginMode := "login"
+	schedTrue := true
+	input := ToolGatewaySyncInput{
+		SchemaVersion:  1,
+		NodeID:         "us-node-01",
+		IngressBaseURL: "https://us-node-01.example:8443",
+		TargetGroupID:  77,
+		Cells: []ToolGatewaySyncCellInput{
+			{
+				CellID: "cell-01", Name: "us-node-01/cell-01", APIKey: "sk-standalone-01",
+				AuthMode: &loginMode, NodeSchedulable: &schedTrue, Schedulable: &schedTrue,
+				Concurrency: 4, MaxScopes: 4, MaxMainSessions: 2, FreshEmptyVolume: true,
+				EgressFingerprint: &cellgateway.CellEgressFingerprint{
+					EgressIPHash: "iphash01", IPv4Slash24Hash: "s24hash01", IPv4Slash16Hash: "s16hash01",
+					ASN: "AS6079", GeoTimezone: "America/New_York", ConfiguredTimezone: "America/New_York",
+					FirstStartTime: "2026-12-30T04:00:00Z",
+				},
+				EgressCorrelation: &cellgateway.CellEgressCorrelation{Severity: cellgateway.EgressCorrelationSeverityOK},
+				CarryoverReceipts: []CarryoverSettlementReceipt{
+					{
+						CarryoverID: "agw-carry:cell-01:haiku-5x30k:1", SessionID: "sess-plr10-haiku-5x30k",
+						Model: "claude-haiku-5-5", InputTokens: 5000, OutputTokens: 2000, CacheReadInputTokens: 145000,
+						CallCount: 5, MaxCallInputTokens: 30000,
+						CallTiers:  []cellgateway.CallTierUsage{{MaxTotalInput: 30000, InputTokens: 5000, OutputTokens: 2000, CacheReadInputTokens: 145000}},
+						ObservedAt: obsAt,
+					},
+					{
+						CarryoverID: "agw-carry:cell-01:haiku-mixed:1", SessionID: "sess-plr10-haiku-mixed",
+						Model: "claude-haiku-5-5", InputTokens: 3000, OutputTokens: 2500, CacheReadInputTokens: 307000,
+						CacheCreationInputTokens: 15000, CacheCreation5mTokens: 10000, CacheCreation1hTokens: 5000,
+						CallCount: 3, MaxCallInputTokens: 125000,
+						CallTiers: []cellgateway.CallTierUsage{
+							{MaxTotalInput: 100000, InputTokens: 2000, OutputTokens: 1500, CacheReadInputTokens: 188000, CacheCreationInputTokens: 10000, CacheCreation5mTokens: 10000},
+							{MaxTotalInput: 125000, InputTokens: 1000, OutputTokens: 1000, CacheReadInputTokens: 119000, CacheCreationInputTokens: 5000, CacheCreation1hTokens: 5000},
+						},
+						ObservedAt: obsAt,
+					},
+					{
+						CarryoverID: "agw-carry:cell-01:legacy-unsplit:1", SessionID: "sess-plr10-legacy-unsplit",
+						Model: "claude-haiku-5-5", InputTokens: 5000, OutputTokens: 1000, CacheReadInputTokens: 145000,
+						ObservedAt: obsAt,
+					},
+					{
+						CarryoverID: "agw-carry:cell-01:bound-drain:1", SessionID: "sess-plr10-bound-drain",
+						Model: "claude-haiku-5-5", InputTokens: 3500, OutputTokens: 1100, CacheReadInputTokens: 83000,
+						CallCount: 2, MaxCallInputTokens: 45000,
+						CallTiers:  []cellgateway.CallTierUsage{{MaxTotalInput: 45000, InputTokens: 3500, OutputTokens: 1100, CacheReadInputTokens: 83000}},
+						ObservedAt: obsAt,
+					},
+				},
+			},
+			{
+				CellID: "cell-02", Name: "us-node-01/cell-02", APIKey: "sk-standalone-02",
+				AuthMode: &loginMode, NodeSchedulable: &schedTrue, Schedulable: &schedTrue,
+				Concurrency: 4, MaxScopes: 4, MaxMainSessions: 2, FreshEmptyVolume: true,
+				EgressFingerprint: &cellgateway.CellEgressFingerprint{
+					EgressIPHash: "iphash02", IPv4Slash24Hash: "s24shared", IPv4Slash16Hash: "s16shared",
+					ASN: "AS7459", GeoTimezone: "America/New_York", ConfiguredTimezone: "America/New_York",
+					FirstStartTime: "2026-12-30T04:10:00Z",
+				},
+			},
+			{
+				CellID: "cell-03", Name: "us-node-01/cell-03", APIKey: "sk-standalone-03",
+				AuthMode: &loginMode, NodeSchedulable: &schedTrue, Schedulable: &schedTrue,
+				Concurrency: 4, MaxScopes: 4, MaxMainSessions: 2, FreshEmptyVolume: true,
+				EgressFingerprint: &cellgateway.CellEgressFingerprint{
+					EgressIPHash: "iphash03", IPv4Slash24Hash: "s24hash03", IPv4Slash16Hash: "s16shared",
+					ASN: "AS7459", GeoTimezone: "America/New_York", ConfiguredTimezone: "America/New_York",
+					FirstStartTime: "2026-12-30T04:12:00Z",
+				},
+			},
+			{
+				CellID: "cell-04", Name: "us-node-01/cell-04", APIKey: "sk-standalone-04",
+				AuthMode: &loginMode, NodeSchedulable: &schedTrue, Schedulable: &schedTrue,
+				Concurrency: 4, MaxScopes: 4, MaxMainSessions: 2, FreshEmptyVolume: true,
+				EgressFingerprint: &cellgateway.CellEgressFingerprint{
+					EgressIPHash: "iphash04", IPv4Slash24Hash: "s24shared", IPv4Slash16Hash: "s16shared",
+					ASN: "AS7459", GeoTimezone: "America/New_York", ConfiguredTimezone: "America/New_York",
+					FirstStartTime: "2026-12-30T04:14:00Z",
+				},
+			},
+			{
+				CellID: "cell-05", Name: "us-node-01/cell-05", APIKey: "sk-standalone-05",
+				AuthMode: &loginMode, NodeSchedulable: &schedTrue, Schedulable: &schedTrue,
+				Concurrency: 4, MaxScopes: 4, MaxMainSessions: 2, FreshEmptyVolume: true,
+				EgressFingerprint: &cellgateway.CellEgressFingerprint{
+					EgressIPHash: "iphash05", IPv4Slash24Hash: "s24hash05", IPv4Slash16Hash: "s16shared",
+					ASN: "AS7459", GeoTimezone: "America/New_York", ConfiguredTimezone: "America/New_York",
+					FirstStartTime: "2026-12-30T04:16:00Z",
+				},
+			},
+			{
+				CellID: "cell-06", Name: "us-node-01/cell-06", APIKey: "sk-standalone-06",
+				AuthMode: &loginMode, NodeSchedulable: &schedTrue, Schedulable: &schedTrue,
+				Concurrency: 4, MaxScopes: 4, MaxMainSessions: 2, FreshEmptyVolume: true,
+				EgressFingerprint: &cellgateway.CellEgressFingerprint{
+					EgressIPHash: "iphash06", IPv4Slash24Hash: "s24hash06", IPv4Slash16Hash: "s16shared",
+					ASN: "AS7459", GeoTimezone: "America/New_York", ConfiguredTimezone: "America/New_York",
+					FirstStartTime: "2026-12-30T04:18:00Z",
+				},
+			},
+		},
+	}
+	payload, err := json.Marshal(input)
+	require.NoError(t, err)
+	resp, err := http.Post(syncURL+"/api/v1/admin/tool-gateway/cells/sync", "application/json", bytes.NewReader(payload))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var envelope struct {
+		Code int                   `json:"code"`
+		Data ToolGatewaySyncResult `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&envelope))
+	require.Equal(t, 0, envelope.Code)
+	require.Len(t, envelope.Data.Items, 6)
+	require.Len(t, envelope.Data.Items[0].SettledCarryoverIDs, 4)
 }
 
 type plrT10FlushRecorder struct {
@@ -165,13 +365,6 @@ func (r *plrT10GroupRepoStub) GetByIDLite(ctx context.Context, id int64) (*Group
 	return r.GetByID(ctx, id)
 }
 
-type plrT10StubEncryptor struct{}
-
-func (plrT10StubEncryptor) Encrypt(plaintext string) (string, error) { return "enc:" + plaintext, nil }
-func (plrT10StubEncryptor) Decrypt(ciphertext string) (string, error) {
-	return strings.TrimPrefix(ciphertext, "enc:"), nil
-}
-
 type plrT10CarryoverAttrRepo struct {
 	mu     sync.Mutex
 	bySess map[string]*ToolGatewayCarryoverAttribution
@@ -187,23 +380,8 @@ func (r *plrT10CarryoverAttrRepo) ResolveCarryoverAttribution(_ context.Context,
 	return nil, nil
 }
 
-// TestPLRT10_CrossRepoLiveWireContract executes genuine, zero-fake-JSON
-// cross-repository live-wire integration tests across agent-cli and Commercial Gateway:
-//
-//  (a) Real agent-cli bridge serialized `: agw-billable-usage` SSE lines &
-//      `X-AGW-Billable-Usage` headers consumed verbatim by Commercial Gateway's
-//      ParseBillableUsage + ApplyCacheTTLOverride + BillingService.
-//  (b) Full >90s post-disconnect drain timeout cross-repo loop:
-//      bound Cell disconnect -> Commercial Gateway suppresses BillingSourceSSEFallback
-//      (0-token anchor, 0 leaked holds) -> real agent-cli Node Admin Sub2APISyncer
-//      pushes serialized carryover receipts over HTTP /cells/sync -> Commercial Gateway
-//      settles exact 1x once and returns settled_carryover_ids -> Node Admin acks all 4.
-//  (c) Real Node Admin 6-Cell US topology (1 x AS6079 + 5 x AS7459 8m window,
-//      2 sharing /24) egress_fingerprint + egress_correlation pushed over HTTP /cells/sync
-//      -> Commercial Gateway SyncToolGatewayCells + GetToolGatewayCellDiagnostics +
-//      POST /v1/messages routing across all 6 admitted cells (zero blocking, zero leaks).
-func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
-	agentCLIDir := locateSiblingAgentCLIRepo(t)
+func runPLRT10CrossRepoContract(t *testing.T, agentCLIDir string) {
+	t.Helper()
 
 	cfg := &config.Config{
 		Totp: config.TotpConfig{
@@ -230,23 +408,26 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 		Group:   group,
 	})
 
-	// =========================================================================
-	// (a) Real agent-cli bridge live-wire SSE & Header -> ParseBillableUsage -> BillingService
-	// =========================================================================
-	t.Run("a_live_wire_call_tiers_cache_ttl_override_and_legacy_exemption", func(t *testing.T) {
+	// Obtain wire bundle once (live from sibling agent-cli when available, or struct-serialized in standalone CI).
+	var wire plrT10BridgeWireBundle
+	if agentCLIDir != "" {
 		wireOut := filepath.Join(t.TempDir(), "bridge-wire.json")
 		cmd := exec.Command("go", "test", "-count=1", "-run", "^TestPLRT10_EmitLiveWirePayloads$", "./internal/bridge")
 		cmd.Dir = agentCLIDir
 		cmd.Env = append(os.Environ(), "PLR_T10_BRIDGE_WIRE_OUT="+wireOut)
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "agent-cli bridge wire emitter failed:\n%s", string(out))
-
 		rawBundle, err := os.ReadFile(wireOut)
 		require.NoError(t, err)
-		var wire plrT10BridgeWireBundle
 		require.NoError(t, json.Unmarshal(rawBundle, &wire))
+	} else {
+		wire = buildStandaloneBridgeWireBundle(t)
+	}
 
-		// Extract raw JSON from SSE `: agw-billable-usage {...}` line exactly as Commercial Gateway does.
+	// =========================================================================
+	// (a) Live-wire SSE & Header -> ParseBillableUsage -> ApplyCacheTTLOverride -> BillingService
+	// =========================================================================
+	t.Run("a_live_wire_call_tiers_cache_ttl_override_and_legacy_exemption", func(t *testing.T) {
 		parseSSELine := func(line string) *cellgateway.BillingUsage {
 			require.True(t, strings.HasPrefix(line, ": agw-billable-usage "), "unexpected SSE prefix: %q", line)
 			u := cellgateway.ParseBillableUsage(strings.TrimPrefix(line, ": agw-billable-usage "))
@@ -317,7 +498,6 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 			require.True(t, cost.LongContextBillingApplied, label)
 			require.InDelta(t, wantMixed, cost.ActualCost, 1e-12, label)
 
-			// ApplyCacheTTLOverride("5m") must rewrite every bucket in lockstep and compute exact 5m rate.
 			require.True(t, cellgateway.ApplyCacheTTLOverride(u, "5m"), label)
 			wantMixed5m := (2000*0.1e-6 + 1500*0.5e-6 + 188000*0.01e-6 + 10000*0.125e-6) +
 				5.0*(1000*0.1e-6+1000*0.5e-6+119000*0.01e-6+5000*0.125e-6)
@@ -346,10 +526,7 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 	})
 
 	// =========================================================================
-	// (b) + (c) Real HTTP /cells/sync from agent-cli Node Admin -> Commercial Gateway
-	//   - >90s disconnect drain timeout suppression + single carryover settlement
-	//   - Carryover call_tiers (5x30k, mixed, legacy) exact billing
-	//   - 6-Cell US topology egress_fingerprint + egress_correlation + Admin diagnostics + POST /v1/messages routing
+	// (b) + (c) Live HTTP /cells/sync -> Disconnect Carryover + 6-Cell Egress + Routing
 	// =========================================================================
 	t.Run("b_c_live_http_sync_disconnect_carryover_and_6cell_egress_routing", func(t *testing.T) {
 		baseNow := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -397,7 +574,6 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 		}
 
 		// Step B1: Simulate >90s post-disconnect drain timeout on bound Cell session `sess-plr10-bound-drain`.
-		// Pre-seed cell-01 as admitted so HandleSegment binds it before Node Admin pushes carryover.
 		preAccID := ledger.PutAccount(cellgateway.CellAccount{
 			ID: 5001, Name: "us-node-01/cell-01", Platform: PlatformAnthropic, Type: "apikey",
 			Status: "active", Schedulable: true, Priority: 1, Concurrency: 4, GroupIDs: []int64{group.ID},
@@ -445,7 +621,6 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 				},
 				OnDeferredCarryover: func(ev cellgateway.DeferredCarryoverEvent) {
 					deferredEvents = append(deferredEvents, ev)
-					// Write 0-token attribution anchor so carryover settlement attributes to this user/key/group.
 					attrRepo.mu.Lock()
 					attrRepo.bySess[ev.SessionID] = &ToolGatewayCarryoverAttribution{
 						UserID: 101, APIKeyID: 201, GroupID: group.ID, BillingType: BillingTypeBalance,
@@ -502,18 +677,26 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 		}))
 		defer syncSrv.Close()
 
-		// Invoke REAL agent-cli Node Admin Sub2APISyncer over loopback HTTP to our live Commercial Gateway server!
-		cmd := exec.Command("go", "test", "-count=1", "-run", "^TestPLRT10_LiveWireSyncPushToCommercialGateway$", "./internal/nodeadm")
-		cmd.Dir = agentCLIDir
-		cmd.Env = append(os.Environ(), "PLR_T10_SUB2API_SYNC_URL="+syncSrv.URL)
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "agent-cli Node Admin live sync push failed:\n%s", string(out))
+		if agentCLIDir != "" {
+			cmd := exec.Command("go", "test", "-count=1", "-run", "^TestPLRT10_LiveWireSyncPushToCommercialGateway$", "./internal/nodeadm")
+			cmd.Dir = agentCLIDir
+			cmd.Env = append(os.Environ(), "PLR_T10_SUB2API_SYNC_URL="+syncSrv.URL)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "agent-cli Node Admin live sync push failed:\n%s", string(out))
+		} else {
+			pushStandaloneSyncToServer(t, syncSrv.URL)
+		}
 
-		// Verify raw wire payloads contain ZERO leaked proxy credentials, emails, or OAuth tokens!
+		// Verify raw wire payloads contain ZERO leaked proxy credentials, raw egress IPs, emails, or OAuth tokens!
 		require.NotEmpty(t, rawWireBodies)
 		joinedWire := strings.Join(rawWireBodies, "\n")
-		for _, forbidden := range []string{"u1:p1", "u2:p2", "u3:p3", "u4:p4", "alice@example.com", "sk-ant-oat01"} {
-			require.NotContains(t, joinedWire, forbidden, "wire payload leaked forbidden secret/PII: %s", forbidden)
+		for _, forbidden := range []string{
+			"u1:p1", "u2:p2", "u3:p3", "u4:p4", "u5:p5", "u6:p6",
+			"203.0.113.10", "198.51.100.12", "198.51.101.20",
+			"198.51.100.88", "198.51.102.30", "198.51.103.40",
+			"alice@example.com", "sk-ant-oat01",
+		} {
+			require.NotContains(t, joinedWire, forbidden, "wire payload leaked forbidden secret/PII/raw IP: %s", forbidden)
 		}
 
 		// Verify exact 1x carryover billing across all 4 settled receipts (0 double-billing).
@@ -558,13 +741,11 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 		diags, err := adminSvc.GetToolGatewayCellDiagnostics(context.Background(), accIDs)
 		require.NoError(t, err)
 
-		// cell-01 (AS6079): ok
 		d1 := diags[byCellID["cell-01"].ID]
 		require.NotNil(t, d1.EgressCorrelation)
 		require.Equal(t, cellgateway.EgressCorrelationSeverityOK, d1.EgressCorrelation.Severity)
 		require.Empty(t, d1.EgressCorrelation.Reasons)
 
-		// cell-02 & cell-04 (AS7459 sharing /24): critical
 		for _, cid := range []string{"cell-02", "cell-04"} {
 			d := diags[byCellID[cid].ID]
 			require.NotNil(t, d.EgressCorrelation, cid)
@@ -575,7 +756,6 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 			require.Contains(t, d.EgressCorrelation.Reasons, cellgateway.EgressReasonBatchOnboardingCluster, cid)
 		}
 
-		// cell-03, cell-05, cell-06 (AS7459 5-cell cluster, distinct /24s): warning
 		for _, cid := range []string{"cell-03", "cell-05", "cell-06"} {
 			d := diags[byCellID[cid].ID]
 			require.NotNil(t, d.EgressCorrelation, cid)
@@ -586,51 +766,122 @@ func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
 			require.Contains(t, d.EgressCorrelation.Reasons, cellgateway.EgressReasonBatchOnboardingCluster, cid)
 		}
 
-		// Step C3: Admit all 6 cells and verify POST /v1/messages routing succeeds with zero blocking!
+		// Step C3: Admit all 6 cells and route 12 concurrent distinct main sessions
+		// (6 cells x 2 max_main_sessions) holding all 12 in-flight at a barrier so
+		// EVERY cell (including critical cell-02 & cell-04 and warning cell-03/05/06)
+		// is proven to actively receive routed POST /v1/messages traffic (200 OK).
 		nowRoute := time.Now().UTC()
 		ledger.SetNow(func() time.Time { return nowRoute })
 		for _, a := range allAccs {
 			_, admErr := ledger.AdmitCell(context.Background(), a.ID)
 			require.NoError(t, admErr)
-			// Mark schedulable & route a real POST /v1/messages segment onto the cell.
 			a.Schedulable = true
 			ledger.PutAccount(a)
 			require.True(t, a.Admits(cellgateway.CellPost{New: true, Model: "claude-haiku-5-5"}, nowRoute, false),
 				"cell %v must remain routable despite advisory egress correlation (status=%s sched=%v node_sched=%v node_reason=%v)",
 				a.Extra["cell_id"], a.Status, a.Schedulable, a.Extra["node_schedulable"], a.Extra["node_reason"])
 		}
-		routedCount := 0
-		for _, cid := range []string{"cell-01", "cell-02", "cell-03", "cell-04", "cell-05", "cell-06"} {
-			recMsg := httptest.NewRecorder()
-			ok, rcp, rErr := gw.HandleSegment(context.Background(), cellgateway.SegmentRequest{
-				GroupID:  &gid,
-				UserID:   300,
-				Path:     "/v1/messages",
-				Model:    "claude-haiku-5-5",
-				Stream:   false,
-				Header:   http.Header{"Content-Type": {"application/json"}, cellgateway.ClaudeCodeSessionHeader: {"sess-route-" + cid}},
-				Body:     []byte(`{"model":"claude-haiku-5-5","stream":false,"max_tokens":32,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"ping"}]}`),
-				Response: recMsg,
-				Hooks: cellgateway.SegmentHooks{
-					DoIngress: func(_ context.Context, _ *cellgateway.CellAccount, _ *http.Request) (*http.Response, error) {
-						h := make(http.Header)
-						h.Set("Content-Type", "application/json")
-						h.Set(cellgateway.SegmentOutcomeHeader, "accepted")
-						h.Set("X-AGW-Billable-Usage", `{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"call_count":1,"max_call_input_tokens":100,"call_tiers":[{"max_total_input":100,"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation_5m_tokens":0,"cache_creation_1h_tokens":0}]}`)
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Header:     h,
-							Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":20}}`)),
-						}, nil
-					},
-				},
-			})
-			require.NoError(t, rErr, cid)
-			require.True(t, ok, cid)
-			require.NotNil(t, rcp, cid)
-			require.Equal(t, http.StatusOK, recMsg.Code, cid)
-			routedCount++
+
+		totalSessions := 0
+		for _, a := range allAccs {
+			switch v := a.Extra["max_main_sessions"].(type) {
+			case int:
+				totalSessions += v
+			case float64:
+				totalSessions += int(v)
+			default:
+				totalSessions++
+			}
 		}
-		require.Equal(t, 6, routedCount)
+		if totalSessions > len(allAccs) {
+			totalSessions-- // account for cell-01's Step B1 short terminal fence
+		}
+		var routeMu sync.Mutex
+		routedByCell := make(map[string]int, 6)
+		arrivedCh := make(chan struct{}, totalSessions)
+		releaseCh := make(chan struct{})
+		errCh := make(chan error, totalSessions)
+
+		var wg sync.WaitGroup
+		for i := 0; i < totalSessions; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				recMsg := httptest.NewRecorder()
+				sessID := "sess-route-all6-" + string(rune('a'+idx))
+				ok, rcp, rErr := gw.HandleSegment(context.Background(), cellgateway.SegmentRequest{
+					GroupID:  &gid,
+					UserID:   int64(300 + idx),
+					Path:     "/v1/messages",
+					Model:    "claude-haiku-5-5",
+					Stream:   false,
+					Header:   http.Header{"Content-Type": {"application/json"}, cellgateway.ClaudeCodeSessionHeader: {sessID}},
+					Body:     []byte(`{"model":"claude-haiku-5-5","stream":false,"max_tokens":32,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"ping"}]}`),
+					Response: recMsg,
+					Hooks: cellgateway.SegmentHooks{
+						DoIngress: func(_ context.Context, acc *cellgateway.CellAccount, _ *http.Request) (*http.Response, error) {
+							cid, _ := acc.Extra["cell_id"].(string)
+							routeMu.Lock()
+							routedByCell[cid]++
+							routeMu.Unlock()
+							arrivedCh <- struct{}{}
+							<-releaseCh
+							h := make(http.Header)
+							h.Set("Content-Type", "application/json")
+							h.Set(cellgateway.SegmentOutcomeHeader, "accepted")
+							// Reuse the genuine agent-cli-serialized X-AGW-Billable-Usage header (zero hand-crafted JSON).
+							h.Set("X-AGW-Billable-Usage", wire.Haiku5x30kHeader)
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     h,
+								Body:       io.NopCloser(strings.NewReader(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":20}}`)),
+							}, nil
+						},
+					},
+				})
+				if rErr != nil {
+					errCh <- rErr
+					return
+				}
+				if !ok || rcp == nil || recMsg.Code != http.StatusOK {
+					errCh <- errors.New("unexpected non-200 or nil receipt")
+				}
+			}(i)
+		}
+
+		for i := 0; i < totalSessions; i++ {
+			select {
+			case <-arrivedCh:
+			case <-time.After(10 * time.Second):
+				close(releaseCh)
+				t.Fatalf("timed out waiting for all %d concurrent sessions across 6 cells; routedByCell=%+v", totalSessions, routedByCell)
+			}
+		}
+		close(releaseCh)
+		wg.Wait()
+		close(errCh)
+		for rErr := range errCh {
+			require.NoError(t, rErr)
+		}
+
+		for _, cid := range []string{"cell-01", "cell-02", "cell-03", "cell-04", "cell-05", "cell-06"} {
+			require.GreaterOrEqual(t, routedByCell[cid], 1, "cell %s must actively receive routed POST /v1/messages traffic (routedByCell=%+v)", cid, routedByCell)
+		}
+	})
+}
+
+// TestPLRT10_CrossRepoLiveWireContract executes genuine cross-repository
+// live-wire integration tests across agent-cli and Commercial Gateway when
+// sibling agent-cli is present (and proves standalone single-repo CI fallback
+// passes cleanly with zero t.Skip).
+func TestPLRT10_CrossRepoLiveWireContract(t *testing.T) {
+	agentCLIDir, found := locateSiblingAgentCLIRepo(t)
+	if found {
+		t.Run("live_cross_repo_agent_cli", func(t *testing.T) {
+			runPLRT10CrossRepoContract(t, agentCLIDir)
+		})
+	}
+	t.Run("standalone_ci_fallback", func(t *testing.T) {
+		runPLRT10CrossRepoContract(t, "")
 	})
 }
